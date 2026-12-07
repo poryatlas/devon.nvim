@@ -1,0 +1,139 @@
+#!/bin/sh
+# Enable these hooks with git config --local core.hooksPath .githooks.
+set -eu
+
+fail() {
+  printf 'devon.nvim: %s\n' "$1" >&2
+  exit 1
+}
+
+check_paths() {
+  # Check .env files separately so .env.example stays forbidden in runtime directories.
+  forbidden=$(
+    "$@" -- \
+      ':(top)plugin' ':(top)plugin/**' \
+      ':(top)doc/tags' ':(glob)**/doc/tags' \
+      ':(glob)**/tmp/**' ':(glob)**/temp/**' ':(glob)**/scratch/**' \
+      ':(glob)**/*.tmp' ':(glob)**/*.temp' ':(glob)**/*.bak' ':(glob)**/*.orig' ':(glob)**/*.rej' \
+      ':(glob)**/local.lua' ':(glob)**/devon.local.*' \
+      ':(glob)**/*.local' ':(glob)**/*.local/**' ':(glob)**/*.local.*' ':(glob)**/*.local.*/**' \
+      ':(glob)**/.nvimlog' ':(glob)**/*.log' ':(glob)**/nvim-pack-lock.json' \
+      ':(glob)**/*.pid' ':(glob)**/*.sock' ':(glob)**/*.shada' ':(glob)**/*.shada.tmp.*' \
+      ':(glob)**/Session.vim' ':(glob)**/.acceptance/**' \
+      ':(glob)**/.backups/**' ':(glob)**/state/**' ':(glob)**/cache/**' \
+      ':(glob)**/*.sw[a-p]' ':(glob)**/*~' \
+      ':(glob)**/*.key' ':(glob)**/*.pem' ':(glob)**/*.crt' \
+      ':(glob)**/*.secret' ':(glob)**/*.secret.*' ':(glob)**/*.token' &&
+      "$@" -- ':(glob)**/.env' ':(glob)**/.env.*' ':(exclude,glob)**/.env.example'
+  )
+  if [ -n "$forbidden" ]; then
+    fail "Forbidden paths (including top-level plugin/ and generated doc/tags). Remove them from the Git index:
+$forbidden"
+  fi
+}
+
+secret_pattern='BEGIN (RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY'
+secret_pattern="$secret_pattern"'|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+secret_pattern="$secret_pattern"'|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}'
+secret_pattern="$secret_pattern"'|https?://hooks[.]slack(-gov)?[.]com/services/[^[:space:]<>]+'
+secret_pattern="$secret_pattern"'|https?://([a-z0-9-]+[.])?discord(app)?[.]com/api(/v[0-9]+)?/webhooks/[^[:space:]<>]+'
+secret_pattern="$secret_pattern"'|https?://oapi[.]dingtalk[.]com/robot/send[?]([^[:space:]<>]*&)?access_token=[^[:space:]<>]+'
+secret_pattern="$secret_pattern"'|https?://open[.](feishu[.]cn|larksuite[.]com)/open-apis/bot/v[0-9]+/hook/[^[:space:]<>]+'
+secret_pattern="$secret_pattern"'|(http|https|socks5|socks5h)://[^[:space:]:/@<>]+:[^[:space:]@<>]{6,}@'
+
+scan_diff_for_secrets() {
+  diff_tmp=$(mktemp "${TMPDIR:-/tmp}/devon-diff.XXXXXX")
+  trap 'rm -f "$diff_tmp"' EXIT INT TERM HUP
+  "$@" >"$diff_tmp" || fail 'Could not generate Git diff for secret scanning.'
+  if LC_ALL=C awk '
+    /^diff --git / { in_hunk = 0; next }
+    /^@@ / { in_hunk = 1; next }
+    in_hunk && /^\+/ { print substr($0, 2) }
+  ' "$diff_tmp" | LC_ALL=C grep -Eq -e "$secret_pattern"; then
+    rm -f "$diff_tmp"
+    trap - EXIT INT TERM HUP
+    return 1
+  else
+    grep_status=$?
+  fi
+  rm -f "$diff_tmp"
+  trap - EXIT INT TERM HUP
+  [ "$grep_status" -eq 1 ] || fail 'Could not scan diff additions for secrets.'
+  return 0
+}
+
+# CI uses the same rules for the complete tracked tree and PR commit ranges.
+case "${1:-}" in
+  --check-tracked-paths)
+    check_paths git ls-files --cached
+    exit 0
+    ;;
+  --check-tracked-secrets)
+    if LC_ALL=C git grep --cached -En --text --files-with-matches -e "$secret_pattern" -- .; then
+      fail 'Potential secret found in the tracked files listed above.'
+    else
+      [ "$?" -eq 1 ] || fail 'Could not scan tracked files for secrets.'
+    fi
+    exit 0
+    ;;
+  --check-commit-range-secrets)
+    [ -n "${2:-}" ] || fail 'Pass a Git commit range (e.g. <base>..<head>) to --check-commit-range-secrets.'
+    if ! scan_diff_for_secrets git log -m -p -U0 --diff-filter=ACMRT \
+      --no-renames --no-ext-diff --no-textconv --no-color --text "$2" -- .; then
+      fail "Potential secret found in commit range $2."
+    fi
+    exit 0
+    ;;
+esac
+
+branch=$(git symbolic-ref --quiet HEAD || :)
+if [ -z "$branch" ]; then
+  fail 'Detached HEAD commits are blocked. Switch to or create a topic branch with git checkout -b feat/your-topic.'
+fi
+case "$branch:${DEVON_ALLOW_MAIN:-}" in
+  refs/heads/main:1|refs/heads/master:1) ;;
+  refs/heads/main:*|refs/heads/master:*)
+    fail 'Direct commits to main or master require DEVON_ALLOW_MAIN=1. Start a topic branch with git checkout -b feat/your-topic.'
+    ;;
+esac
+
+if allowed_email_pattern=$(git config --get devon.allowedEmailPattern); then
+  :
+else
+  [ "$?" -eq 1 ] || fail 'Could not read the devon.allowedEmailPattern setting.'
+  unset allowed_email_pattern
+fi
+
+check_identity() {
+  ident=$(git var "$1") || fail "Set a valid Git identity for $1."
+  name=${ident% <*}
+  email=${ident##*<}
+  email=${email%%>*}
+
+  if printf '%s\n' "$name" | LC_ALL=C grep -Eiq '^[[:space:]]*(root|unknown|your[[:space:]]+name|user)?[[:space:]]*$'; then
+    fail "$1 requires a non-placeholder name."
+  fi
+
+  email_atom="[[:alnum:]!#\$%&'*+/=?^_\`{|}~-]+"
+  email_label='[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?'
+  if ! printf '%s\n' "$email" | LC_ALL=C grep -Eq "^$email_atom(\.$email_atom)*@$email_label(\.$email_label)+$"; then
+    fail "$1 requires a valid email address."
+  fi
+  if printf '%s\n' "$email" | LC_ALL=C grep -Eiq '^root@|@localhost$|\.(localhost|localdomain|local|invalid)$|@example\.(com|org|net)$'; then
+    fail "$1 uses a host-local or placeholder email address."
+  fi
+  if [ "${allowed_email_pattern+x}" = x ] &&
+    ! printf '%s\n' "$email" | grep -Eiq -e "$allowed_email_pattern"; then
+    fail "$1 must match your configured devon.allowedEmailPattern setting."
+  fi
+}
+
+check_identity GIT_AUTHOR_IDENT
+check_identity GIT_COMMITTER_IDENT
+git diff --cached --check
+check_paths git diff --cached --name-only --diff-filter=ACMRT --no-renames
+
+if ! scan_diff_for_secrets git diff --cached -U0 --diff-filter=ACMRT \
+  --no-renames --no-ext-diff --no-textconv --no-color --text -- .; then
+  fail 'Potential secret found in staged changes. Remove it from the Git index and stage the replacement.'
+fi

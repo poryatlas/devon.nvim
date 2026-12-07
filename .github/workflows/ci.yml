@@ -1,0 +1,642 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan tracked files for secrets
+        run: .githooks/pre-commit --check-tracked-secrets
+
+      - name: Scan pull request commit range for secrets
+        if: github.event_name == 'pull_request'
+        run: .githooks/pre-commit --check-commit-range-secrets "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+
+      - name: Check tracked paths
+        run: .githooks/pre-commit --check-tracked-paths
+
+      - name: Check shell syntax, hook modes, and repository whitespace
+        shell: sh
+        run: |
+          set -eu
+          for hook in .githooks/pre-commit .githooks/commit-msg .githooks/pre-push; do
+            sh -n "$hook"
+            test -x "$hook"
+          done
+          if [ -f tests/run.sh ]; then
+            sh -n tests/run.sh
+          fi
+          empty_tree=$(git hash-object -t tree --stdin </dev/null)
+          ws_log=$(mktemp "${TMPDIR:-/tmp}/devon-ws.XXXXXX")
+          trap 'rm -f "$ws_log"' EXIT
+          if ! LC_ALL=C git diff-tree --no-color --check -r "$empty_tree" HEAD >"$ws_log" 2>&1; then
+            # Emit only Git's diagnostic headers and skip flagged content lines so source text is never logged.
+            LC_ALL=C awk '
+              skip_next { skip_next = 0; next }
+              /^[^+][^:]*:[0-9]+: (trailing whitespace\.|space before tab in indent\.|indent with spaces\.|leftover conflict marker)$/ {
+                print
+                skip_next = 1
+                next
+              }
+              /^[^+][^:]*:[0-9]+: new blank line at EOF\.$/ {
+                print
+                next
+              }
+            ' "$ws_log" >&2
+            exit 1
+          fi
+
+      - name: Smoke-test Git hooks
+        shell: sh
+        run: |
+          set -eu
+          project=$PWD
+          hooks=$project/.githooks
+          scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-hooks.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          cd "$scratch"
+
+          mkdir -p "$scratch/empty-home" "$scratch/policy-home"
+          export HOME="$scratch/empty-home"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE XDG_CONFIG_HOME
+          unset DEVON_ALLOW_MAIN GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+          git init --quiet
+          git symbolic-ref HEAD refs/heads/main
+          fixture_domain=$(printf '%s.%s' devon test)
+          invalid_domain=$(printf '%s.%s' fixture invalid)
+          git config --local user.name 'Devon CI'
+          git config --local user.email "devon-ci@$fixture_domain"
+          cp "$project/.gitignore" .gitignore
+
+          expect_rejection() {
+            expected=$1
+            shift
+            if output=$("$@" 2>&1); then
+              printf 'Expected rejection from %s\n' "$*" >&2
+              return 1
+            fi
+            case "$output" in
+              *"$expected"*) ;;
+              *)
+                printf 'Expected %s from %s. Received:\n%s\n' "$expected" "$*" "$output" >&2
+                return 1
+                ;;
+            esac
+          }
+
+          # Commit-msg checks: valid ASCII/CJK, length cap, format, and malformed UTF-8 in header and body.
+          for header in 'docs(prd): add product requirements' 'feat(layout/split)!: update pane rebind API' \
+            'Merge topic branch' 'Revert a change' 'fixup! fix: restore behavior' 'squash! docs: fix a link'; do
+            printf '%s\n' "$header" >commit-message
+            "$hooks/commit-msg" commit-message
+          done
+          printf 'docs: %094d\n' 0 >commit-message
+          "$hooks/commit-msg" commit-message
+          printf 'docs(design): 同步双语架构设计与原生组件接口契约文档\n\nBody with\ttab and UTF-8 中文.\n' >commit-message
+          LC_ALL=C "$hooks/commit-msg" commit-message
+          printf '%s\n' 'update the docs' >commit-message
+          expect_rejection 'Conventional Commit header' "$hooks/commit-msg" commit-message
+          printf 'docs: %095d\n' 0 >commit-message
+          expect_rejection '100 characters or fewer' "$hooks/commit-msg" commit-message
+          printf 'docs: bad \377\376 utf8\n' >commit-message
+          expect_rejection 'valid UTF-8' "$hooks/commit-msg" commit-message
+          printf 'docs: split \344\015\270\255 utf8\n' >commit-message
+          expect_rejection 'valid UTF-8' "$hooks/commit-msg" commit-message
+          printf 'docs: valid header\n\nbad body \377\376 utf8\n' >commit-message
+          expect_rejection 'valid UTF-8' "$hooks/commit-msg" commit-message
+
+          # Pre-commit branch, identity, and allowedEmailPattern checks.
+          expect_rejection 'Direct commits to main' "$hooks/pre-commit"
+          DEVON_ALLOW_MAIN=1 "$hooks/pre-commit"
+          git symbolic-ref HEAD refs/heads/feat/hook-smoke
+          expect_rejection 'GIT_AUTHOR_IDENT' env GIT_AUTHOR_NAME=unknown "$hooks/pre-commit"
+          expect_rejection 'GIT_COMMITTER_IDENT' \
+            env GIT_COMMITTER_EMAIL="$(printf '%s@%s.%s' ci fixture local)" "$hooks/pre-commit"
+          expect_rejection 'GIT_AUTHOR_IDENT' \
+            env GIT_AUTHOR_EMAIL="ci@$invalid_domain" "$hooks/pre-commit"
+
+          cat >"$scratch/policy-home/.gitconfig-devon" <<'EOF'
+          [devon]
+            allowedEmailPattern = ^allowed@
+          EOF
+          cat >"$scratch/policy-home/.gitconfig" <<EOF
+          [includeIf "gitdir:$scratch/"]
+            path = $scratch/policy-home/.gitconfig-devon
+          EOF
+          expect_rejection 'devon.allowedEmailPattern' \
+            env HOME="$scratch/policy-home" GIT_CONFIG_GLOBAL="$scratch/policy-home/.gitconfig" "$hooks/pre-commit"
+          env HOME="$scratch/policy-home" GIT_CONFIG_GLOBAL="$scratch/policy-home/.gitconfig" \
+            GIT_AUTHOR_EMAIL="allowed@$fixture_domain" \
+            GIT_COMMITTER_EMAIL="allowed@$fixture_domain" \
+            "$hooks/pre-commit"
+
+          # Forbidden path checks: staged and tracked, including doc/tags and top-level plugin/.
+          for path in .nvimlog local.lua editor.swp editor.swn doc/tags plugin/devon.lua \
+            machine.local/override.lua devon.local.lua state/runtime.log; do
+            mkdir -p "$(dirname "$path")"
+            printf 'local data\n' >"$path"
+            case "$path" in
+              plugin/*) ;;
+              *) git check-ignore --quiet -- "$path" ;;
+            esac
+            git add -f -- "$path"
+            expect_rejection 'Forbidden paths' "$hooks/pre-commit"
+            expect_rejection 'Forbidden paths' "$hooks/pre-commit" --check-tracked-paths
+            git rm --quiet --cached -- "$path"
+            rm -- "$path"
+          done
+          rm -rf doc plugin machine.local state
+
+          # Staged secret checks, including encrypted PKCS#8 private keys and symlink typechanges.
+          printf '++ %s%s\n' 'sk-' '12345678901234567890' >notes.txt
+          git add -- notes.txt
+          rm -- notes.txt
+          expect_rejection 'Potential secret found in staged changes' "$hooks/pre-commit"
+          git rm --quiet --cached -- notes.txt
+
+          printf '%s %s %s\n' '-----BEGIN' 'ENCRYPTED PRIVATE' 'KEY-----' >enc.txt
+          git add -- enc.txt
+          rm -- enc.txt
+          expect_rejection 'Potential secret found in staged changes' "$hooks/pre-commit"
+          git rm --quiet --cached -- enc.txt
+
+          mkdir -p .github/workflows
+          printf 'token: %s%s\n' 'ghp_' '12345678901234567890' >.github/workflows/leak.yml
+          git add -- .github/workflows/leak.yml
+          expect_rejection 'Potential secret found in staged changes' "$hooks/pre-commit"
+          git rm --quiet --cached -- .github/workflows/leak.yml
+          rm -- .github/workflows/leak.yml
+
+          printf 'example: %s%s\n' 'AKIA' '1234567890ABCDEF' >CONTRIBUTING.md
+          git add -- CONTRIBUTING.md
+          expect_rejection 'Potential secret found in staged changes' "$hooks/pre-commit"
+          git rm --quiet --cached -- CONTRIBUTING.md
+          rm -- CONTRIBUTING.md
+
+          printf 'safe\n' >target.txt
+          ln -s target.txt link.txt
+          git add -- target.txt link.txt
+          git commit --quiet --no-verify -m 'chore(test): add baseline symlink'
+          base_sha=$(git rev-parse HEAD)
+          rm -- link.txt
+          printf 'secret=%s%s\n' 'sk-' '12345678901234567890' >link.txt
+          git add -- link.txt
+          expect_rejection 'Potential secret found in staged changes' "$hooks/pre-commit"
+          git checkout HEAD -- link.txt
+          "$hooks/pre-commit"
+
+          # Detached HEAD commits are blocked.
+          git checkout --quiet --detach "$base_sha"
+          expect_rejection 'Detached HEAD' "$hooks/pre-commit"
+          git checkout --quiet feat/hook-smoke
+
+          # Commit-range secret check catches secrets introduced only during merge resolution.
+          git checkout --quiet -b feat/merge-side "$base_sha"
+          printf 'side\n' >conflict.txt
+          git add -- conflict.txt
+          git commit --quiet --no-verify -m 'chore(test): side branch change'
+          git checkout --quiet feat/hook-smoke
+          printf 'mainline\n' >conflict.txt
+          git add -- conflict.txt
+          git commit --quiet --no-verify -m 'chore(test): mainline change'
+          if git merge --no-commit --no-ff feat/merge-side >/dev/null 2>&1; then
+            printf 'Expected merge conflict in fixture\n' >&2
+            exit 1
+          fi
+          printf 'resolved=%s%s\n' 'sk-' '12345678901234567890' >conflict.txt
+          git add -- conflict.txt
+          git commit --quiet --no-verify -m 'Merge feat/merge-side into feat/hook-smoke'
+          printf 'clean\n' >conflict.txt
+          git add -- conflict.txt
+          git commit --quiet --no-verify -m 'chore(test): remove leaked line'
+          expect_rejection 'Potential secret found in commit range' \
+            "$hooks/pre-commit" --check-commit-range-secrets "$base_sha..HEAD"
+
+          # Pre-push checks: protected branches, force-pushes, and immutable published tags.
+          zero_sha='0000000000000000000000000000000000000000'
+          head_sha=$(git rev-parse HEAD)
+          side_sha=$(git rev-parse feat/merge-side)
+
+          for branch in main master; do
+            printf '%s %s %s %s\n' refs/heads/feat/hook-smoke "$head_sha" "refs/heads/$branch" "$base_sha" >push-input
+            expect_rejection 'Direct pushes to' "$hooks/pre-push" <push-input
+            DEVON_ALLOW_MAIN=1 "$hooks/pre-push" <push-input
+            printf '%s %s %s %s\n' '(delete)' "$zero_sha" "refs/heads/$branch" "$base_sha" >push-input
+            expect_rejection 'Deleting' env DEVON_ALLOW_MAIN=1 "$hooks/pre-push" <push-input
+            printf '%s %s %s %s\n' refs/heads/feat/merge-side "$side_sha" "refs/heads/$branch" "$head_sha" >push-input
+            expect_rejection 'Force-pushes' env DEVON_ALLOW_MAIN=1 "$hooks/pre-push" <push-input
+          done
+          printf '%s %s %s %s\n' refs/heads/feat/hook-smoke "$head_sha" refs/heads/feat/hook-smoke "$base_sha" >push-input
+          "$hooks/pre-push" <push-input
+          printf '%s %s %s %s\n' refs/heads/feat/merge-side "$side_sha" refs/heads/feat/hook-smoke "$head_sha" >push-input
+          expect_rejection 'Force-pushes' "$hooks/pre-push" <push-input
+
+          # Published tags: creating a new tag passes, while moving (even to a descendant) or deleting fails.
+          printf '%s %s %s %s\n' refs/tags/v0.1.0 "$base_sha" refs/tags/v0.1.0 "$zero_sha" >push-input
+          "$hooks/pre-push" <push-input
+          printf '%s %s %s %s\n' refs/tags/v0.1.0 "$head_sha" refs/tags/v0.1.0 "$base_sha" >push-input
+          expect_rejection 'Replacing or moving published tag' env DEVON_ALLOW_MAIN=1 "$hooks/pre-push" <push-input
+          printf '%s %s %s %s\n' '(delete)' "$zero_sha" refs/tags/v0.1.0 "$base_sha" >push-input
+          expect_rejection 'Deleting published tag' env DEVON_ALLOW_MAIN=1 "$hooks/pre-push" <push-input
+
+          # SHA-256 repository object-format check for initial topic branch push.
+          if git init --quiet --object-format=sha256 "$scratch/sha256-repo" 2>/dev/null; then
+            (
+              cd "$scratch/sha256-repo"
+              git config --local user.name 'Devon CI'
+              git config --local user.email "devon-ci@$fixture_domain"
+              git symbolic-ref HEAD refs/heads/feat/sha256-test
+              printf 'sha256\n' >README.md
+              git add README.md
+              git commit --quiet --no-verify -m 'docs: initial sha256 fixture'
+              s256_head=$(git rev-parse HEAD)
+              s256_zero='0000000000000000000000000000000000000000000000000000000000000000'
+              printf '%s %s %s %s\n' refs/heads/feat/sha256-test "$s256_head" refs/heads/feat/sha256-test "$s256_zero" >push-input
+              "$hooks/pre-push" <push-input
+            )
+          fi
+
+          printf '%s\n' 'Git hook smoke tests passed.'
+
+      - name: Verify Markdown links
+        run: |
+          python3 - <<'PY'
+          import html
+          from html.parser import HTMLParser
+          import os
+          import re
+          import string
+          import subprocess
+          import unicodedata
+          from functools import lru_cache
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+
+          root = Path.cwd()
+          quote_prefix = re.compile(r"^(?: {0,3}>[ \t]?)+")
+          fence_line = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+          code_span = re.compile(
+              r"(?<![\\`])(?P<ticks>`+)(?!`)(?P<code>(?:[^\n]|\n(?![ \t]*\n))*?)(?<!`)(?P=ticks)(?!`)"
+          )
+          markdown_link = re.compile(
+              r"""(?<!\\)!?\[(?P<label>(?:\\.|[^\[\]\\\n]|\[[^\[\]\n]*\])*)\]\(\s*"""
+              r"""(?:<(?P<angle>[^>\n]*)>|(?P<bare>(?:\\.|[^\s()\\]|\([^()\s]*\))*))"""
+              r"""(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)"""
+          )
+          ref_definition = re.compile(
+              r"""^ {0,3}\[(?P<id>(?:\\.|[^\[\]\\\n])+)\]:[ \t]*(?:\n[ \t]*)?"""
+              r"""(?:<(?P<angle>[^>\n]*)>|(?P<bare>[^\s<>]+))"""
+              r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$""",
+              re.M,
+          )
+          ref_usage = re.compile(
+              r"""(?<!\\)!?\[(?P<label>(?:\\.|[^\[\]\\\n])+)\](?:\[(?P<ref>(?:\\.|[^\[\]\\\n])*)\])?"""
+          )
+          markdown_escape = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
+          atx_heading = re.compile(r" {0,3}#{1,6}(?:[ \t]+(.*)|$)")
+          setext_underline = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
+
+          class TagAttrExtractor(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.links = []
+                  self.anchors = set()
+
+              def _record(self, attrs):
+                  line, _ = self.getpos()
+                  for key, value in attrs:
+                      if value is None:
+                          continue
+                      attr = key.lower()
+                      if attr in ("href", "src"):
+                          self.links.append((line, value))
+                      elif attr in ("id", "name"):
+                          self.anchors.add(value)
+
+              def handle_starttag(self, tag, attrs):
+                  self._record(attrs)
+
+              def handle_startendtag(self, tag, attrs):
+                  self._record(attrs)
+
+          def extract_html(text):
+              parser = TagAttrExtractor()
+              parser.feed(text)
+              parser.close()
+              return parser.links, parser.anchors
+
+          def blank(match):
+              return re.sub(r"[^\n]", " ", match[0])
+
+          def normalize_ref(label):
+              return re.sub(r"\s+", " ", label.strip()).casefold()
+
+          @lru_cache(maxsize=None)
+          def markdown_text(path):
+              lines = []
+              fence = None
+              fence_quote_depth = 0
+              for line in path.read_text(encoding="utf-8-sig").splitlines():
+                  quote = quote_prefix.match(line)
+                  depth = quote[0].count(">") if quote else 0
+                  if fence and depth < fence_quote_depth:
+                      fence = None
+                  if quote:
+                      line = line[quote.end():]
+                  marker = fence_line.fullmatch(line)
+                  if fence:
+                      if (marker and marker[1][0] == fence[0]
+                              and len(marker[1]) >= len(fence) and not marker[2].strip()):
+                          fence = None
+                      lines.append("")
+                  elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+                      fence = marker[1]
+                      fence_quote_depth = depth
+                      lines.append("")
+                  else:
+                      lines.append(line)
+              return re.sub(r"<!--.*?-->", blank, "\n".join(lines), flags=re.S)
+
+          def heading_slug(title):
+              code_parts = []
+
+              def keep_code(match):
+                  code_parts.append(match["code"])
+                  return f"\0{len(code_parts) - 1}\0"
+
+              title = code_span.sub(keep_code, title)
+              title = markdown_link.sub(lambda match: match["label"], title)
+              title = re.sub(r"</?[A-Za-z][^>]*>", "", title)
+              title = re.sub(r"(?<![\w\\])(_+)(\S(?:.*?\S)?)\1(?!\w)", r"\2", title)
+              title = html.unescape(markdown_escape.sub(r"\1", title))
+              title = re.sub(r"\0([0-9]+)\0", lambda match: code_parts[int(match[1])], title)
+              return "".join(
+                  "-" if char == " " else char
+                  for char in title.strip().lower()
+                  if char in " _-" or unicodedata.category(char)[0] in "LMN"
+              )
+
+          @lru_cache(maxsize=None)
+          def anchors(path):
+              text = markdown_text(path)
+              heading_ids = set()
+              previous = ""
+              for line in text.splitlines():
+                  heading = atx_heading.fullmatch(line)
+                  if heading:
+                      title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[1] or "")
+                  elif previous and setext_underline.fullmatch(line):
+                      title = previous
+                  else:
+                      previous = line if re.match(r" {0,3}\S", line) else ""
+                      continue
+                  previous = ""
+                  base = heading_slug(title)
+                  slug = base
+                  suffix = 1
+                  while slug in heading_ids:
+                      slug = f"{base}-{suffix}"
+                      suffix += 1
+                  heading_ids.add(slug)
+
+              outside_code = code_span.sub(blank, text)
+              _, html_anchors = extract_html(outside_code)
+              return heading_ids | html_anchors
+
+          def destinations(text):
+              ref_defs = {}
+              for match in ref_definition.finditer(text):
+                  key = normalize_ref(match["id"])
+                  dest = match["angle"] if match["angle"] is not None else match["bare"]
+                  line_no = text.count("\n", 0, match.start()) + 1
+                  ref_defs.setdefault(key, (line_no, dest))
+                  yield line_no, dest
+
+              inline_spans = []
+              for match in markdown_link.finditer(text):
+                  inline_spans.append((match.start(), match.end()))
+                  line_no = text.count("\n", 0, match.start()) + 1
+                  yield line_no, match["angle"] if match["angle"] is not None else match["bare"]
+
+              def inside_inline(pos):
+                  return any(start <= pos < end for start, end in inline_spans)
+
+              for match in ref_usage.finditer(text):
+                  if inside_inline(match.start()):
+                      continue
+                  if match.end() < len(text) and text[match.end()] in "(:":
+                      continue
+                  ref_key = normalize_ref(match["ref"] or match["label"])
+                  if ref_key in ref_defs:
+                      line_no = text.count("\n", 0, match.start()) + 1
+                      yield line_no, ref_defs[ref_key][1]
+
+              html_links, _ = extract_html(text)
+              for line_no, dest in html_links:
+                  yield line_no, dest
+
+          errors = []
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"])
+          for filename in filter(None, tracked.split(b"\0")):
+              source = root / os.fsdecode(filename)
+              text = code_span.sub(blank, markdown_text(source))
+              for line_number, raw in destinations(text):
+                  url = urlsplit(html.unescape(markdown_escape.sub(r"\1", raw)))
+                  if url.scheme or url.netloc:
+                      continue
+                  relative = unquote(url.path)
+                  target = source
+                  if relative.startswith("/"):
+                      target = root / relative.lstrip("/")
+                  elif relative:
+                      target = source.parent / relative
+                  target = target.resolve()
+                  location = f"{source.relative_to(root)}:{line_number}"
+                  if (target != root and root not in target.parents) or not target.exists():
+                      errors.append(f"{location}: missing relative link target {raw!r}")
+                  elif url.fragment and target.suffix.lower() == ".md" and unquote(url.fragment) not in anchors(target):
+                      errors.append(f"{location}: missing heading anchor in {raw!r}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          PY
+
+      - name: Check Lua formatting
+        if: hashFiles('**/*.lua', 'stylua.toml') != ''
+        uses: JohnnyMorganz/stylua-action@v4
+        with:
+          token: ${{ github.token }}
+          version: v2.1.0
+          args: --check .
+
+      - name: Note pre-implementation Lua skip (docs-only scaffold)
+        if: hashFiles('**/*.lua') == ''
+        shell: sh
+        run: |
+          printf '%s\n' 'devon.nvim: No tracked *.lua files yet (pre-v0.1.0 specification phase); Neovim runtime smoke tests activate once Lua sources land.'
+
+      - name: Smoke-test Lua and offline contracts on Neovim 0.11.0, 0.12.0, and 0.12.6
+        if: hashFiles('**/*.lua') != ''
+        shell: sh
+        run: |
+          set -eu
+          test -f lua/devon/init.lua || {
+            printf '%s\n' 'devon.nvim: Tracked *.lua files exist, so lua/devon/init.lua is required.' >&2
+            exit 1
+          }
+          test -f tests/run.sh || {
+            printf '%s\n' 'devon.nvim: Tracked *.lua files exist, so offline test runner tests/run.sh is required.' >&2
+            exit 1
+          }
+
+          scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-nvim-ci.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+
+          # Pinned official release SHA-256 digests for nvim-linux-x86_64.tar.gz.
+          for spec in \
+            '0.11.0:fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6' \
+            '0.12.0:160b69125defb16e60b283b69be112fd4850d67ac8f9a752328c20ad43ec34af' \
+            '0.12.6:474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'; do
+            version=${spec%%:*}
+            expected_sha=${spec#*:}
+            tarball="nvim-linux-x86_64.tar.gz"
+            url="https://github.com/neovim/neovim/releases/download/v${version}/${tarball}"
+            curl -fsSL "$url" -o "$scratch/${tarball}"
+            printf '%s  %s\n' "$expected_sha" "$scratch/${tarball}" | sha256sum -c -
+            rm -rf "$scratch/nvim-${version}"
+            mkdir -p "$scratch/nvim-${version}"
+            tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-${version}" --strip-components=1
+            nvim_bin="$scratch/nvim-${version}/bin/nvim"
+
+            "$nvim_bin" --version | head -n 1
+
+            # 1. Syntax-check every tracked Lua file across the entire repository (NUL-delimited for UTF-8 paths).
+            git ls-files -z -- '*.lua' >"$scratch/lua-files.bin"
+            cat >"$scratch/syntax.lua" <<'LUA'
+          local list_path = assert(arg[1])
+          local fh = assert(io.open(list_path, "rb"))
+          local data = fh:read("*a")
+          fh:close()
+          for path in data:gmatch("([^%z]+)") do
+            assert(vim.fn.filereadable(path) == 1, "unreadable tracked Lua file: " .. path)
+            assert(loadfile(path))
+          end
+          LUA
+            "$nvim_bin" --headless -u NONE -i NONE --noplugin -l "$scratch/syntax.lua" "$scratch/lua-files.bin"
+
+            # 2. Verify zero-side-effect require("devon"), lazy highlight/ColorScheme init, and test runner under network isolation.
+            cat >"$scratch/smoke_require.lua" <<'LUA'
+          vim.opt.rtp:prepend(vim.fn.getcwd())
+
+          local canonical_hl = {
+            "DevonNormal", "DevonBorder", "DevonBorderActive",
+            "DevonTitle", "DevonTitleActive", "DevonFooter",
+            "DevonCursorLine", "DevonHeader", "DevonAccent",
+            "DevonKey", "DevonDim", "DevonMatch",
+            "DevonOk", "DevonWarn", "DevonError", "DevonInfo",
+            "DevonMuted", "DevonStale", "DevonUnknown",
+            "DevonEstimated", "DevonMark",
+          }
+
+          local function devon_hl_groups()
+            local groups = {}
+            for _, name in ipairs(vim.fn.getcompletion("Devon", "highlight")) do
+              if name:match("^Devon") then
+                groups[name] = true
+              end
+            end
+            return groups
+          end
+
+          local orig_winborder = vim.o.winborder
+          local orig_mouse = vim.o.mouse
+          local orig_clipboard = vim.o.clipboard
+          local orig_input = vim.ui.input
+          local orig_select = vim.ui.select
+          local orig_notify = vim.notify
+          local before_hl = devon_hl_groups()
+          local before_autocmds = #vim.api.nvim_get_autocmds({})
+          local before_colorscheme = #vim.api.nvim_get_autocmds({ event = "ColorScheme" })
+
+          local devon = require("devon")
+          assert(type(devon) == "table", "require('devon') must return a module table")
+          assert(type(devon.api_level) == "number" and devon.api_level >= 0, "devon.api_level must be >= 0")
+          assert(type(devon.has) == "function", "devon.has must be a function")
+          assert(devon.has("__nonexistent_feature__") == false, "devon.has(unknown) must return false")
+          assert(vim.o.winborder == orig_winborder, "require('devon') must not mutate winborder")
+          assert(vim.o.mouse == orig_mouse, "require('devon') must not mutate mouse")
+          assert(vim.o.clipboard == orig_clipboard, "require('devon') must not mutate clipboard")
+          assert(vim.ui.input == orig_input, "require('devon') must not override vim.ui.input")
+          assert(vim.ui.select == orig_select, "require('devon') must not override vim.ui.select")
+          assert(vim.notify == orig_notify, "require('devon') must not override vim.notify")
+
+          -- Pure formatters must also stay side-effect free (no eager highlight/ColorScheme init).
+          assert(
+            type(devon.text) == "table" and type(devon.text.compile) == "function",
+            "devon.text.compile must be exported as a pure Layer 0 formatter"
+          )
+          local compiled = devon.text.compile({ { "ok", "DevonOk" } })
+          if type(devon.text.fit) == "function" then
+            devon.text.fit({ { "ok", "DevonOk" } }, 4)
+          end
+          if type(devon.kv) == "table" and type(devon.kv.format) == "function" then
+            devon.kv.format({ { label = "state", value = "ok" } })
+          end
+          local after_hl = devon_hl_groups()
+          for name in pairs(after_hl) do
+            assert(before_hl[name], "require('devon')/has()/pure formatters eagerly defined highlight group: " .. name)
+          end
+          assert(
+            #vim.api.nvim_get_autocmds({}) == before_autocmds,
+            "require('devon')/has()/pure formatters must not register any autocmds"
+          )
+
+          -- Trigger the first highlight-applying buffer operation (without setup()) and verify single lazy init.
+          assert(
+            type(devon.render) == "table" and type(devon.render.apply) == "function",
+            "devon.render.apply must be exported as the Layer 0 document patcher"
+          )
+          local buf = vim.api.nvim_create_buf(false, true)
+          local ns = vim.api.nvim_create_namespace("devon_ci_smoke")
+          devon.render.apply(buf, ns, { lines = { compiled } })
+          for _, name in ipairs(canonical_hl) do
+            assert(vim.fn.hlexists(name) == 1, "lazy init did not register canonical highlight group: " .. name)
+          end
+          local after_first_cs = #vim.api.nvim_get_autocmds({ event = "ColorScheme" })
+          assert(
+            after_first_cs == before_colorscheme + 1,
+            "first highlight-applying render must register exactly one ColorScheme autocmd"
+          )
+
+          -- Calling render.apply a second time must remain idempotent and not duplicate the augroup.
+          local compiled2 = devon.text.compile({ { "warn", "DevonWarn" } })
+          devon.render.apply(buf, ns, { lines = { compiled2 } })
+          assert(
+            #vim.api.nvim_get_autocmds({ event = "ColorScheme" }) == after_first_cs,
+            "subsequent highlight-applying calls must not duplicate the ColorScheme autocmd"
+          )
+          vim.api.nvim_buf_delete(buf, { force = true })
+          LUA
+
+            if unshare -rn true >/dev/null 2>&1; then
+              timeout -k 5 30 unshare -rn -- "$nvim_bin" --headless -u NONE -i NONE --noplugin \
+                -l "$scratch/smoke_require.lua"
+              NVIM_BIN="$nvim_bin" timeout -k 5 120 unshare -rn -- sh tests/run.sh
+            else
+              printf '%s\n' 'devon.nvim: unshare -rn unavailable; refusing to skip offline network isolation.' >&2
+              exit 1
+            fi
+          done

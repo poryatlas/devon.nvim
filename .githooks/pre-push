@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+object_format=$(git rev-parse --show-object-format 2>/dev/null || printf 'sha1')
+case "$object_format" in
+  sha256) zero_sha='0000000000000000000000000000000000000000000000000000000000000000' ;;
+  *) zero_sha='0000000000000000000000000000000000000000' ;;
+esac
+
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "${remote_ref:-}" ]; do
+  [ -n "${remote_ref:-}" ] || continue
+
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      if [ "$local_sha" = "$zero_sha" ]; then
+        printf '%s\n' "devon.nvim: Deleting $remote_ref is forbidden." >&2
+        exit 1
+      fi
+      if [ "${DEVON_ALLOW_MAIN:-}" != 1 ]; then
+        printf '%s\n' \
+          "devon.nvim: Direct pushes to $remote_ref require DEVON_ALLOW_MAIN=1." \
+          'Push a topic branch with git push -u origin HEAD and open a pull request.' >&2
+        exit 1
+      fi
+      ;;
+    refs/tags/*)
+      if [ "$remote_sha" != "$zero_sha" ]; then
+        if [ "$local_sha" = "$zero_sha" ]; then
+          printf '%s\n' "devon.nvim: Deleting published tag $remote_ref is forbidden." >&2
+          exit 1
+        fi
+        if [ "$local_sha" != "$remote_sha" ]; then
+          printf '%s\n' "devon.nvim: Replacing or moving published tag $remote_ref is forbidden." >&2
+          exit 1
+        fi
+      fi
+      ;;
+  esac
+
+  if [ "$local_sha" != "$zero_sha" ] && [ "$remote_sha" != "$zero_sha" ]; then
+    if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+      printf '%s\n' \
+        "devon.nvim: Force-pushes (non-fast-forward updates) to $remote_ref are forbidden." >&2
+      exit 1
+    fi
+  fi
+done

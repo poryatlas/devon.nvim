@@ -1,0 +1,63 @@
+# Temporary and scratch files
+tmp/
+temp/
+scratch/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+
+# Local machine overrides
+local.lua
+**/local.lua
+devon.local.*
+*.local
+*.local/
+*.local.*
+*.local.*/
+
+# Secrets, tokens, and credentials
+.env
+.env.*
+!.env.example
+*.secret
+*.secret.*
+*.key
+*.pem
+*.crt
+*.token
+
+# Neovim and test runtime state
+.nvimlog
+nvim.log
+*.log
+*.pid
+*.sock
+nvim-pack-lock.json
+.acceptance/
+.backups/
+state/
+cache/
+*.shada
+*.shada.tmp.*
+Session.vim
+doc/tags
+
+# Build and dependency caches
+dist/
+build/
+coverage/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.sw[a-p]
+*~
