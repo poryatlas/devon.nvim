@@ -10,7 +10,7 @@
   <a href="docs/PRD.zh-CN.md">产品需求</a> · <a href="docs/DESIGN.zh-CN.md">架构与接口</a> · <a href="docs/ROADMAP.zh-CN.md">路线图</a> · <a href="CONTRIBUTING.zh-CN.md">贡献指南</a> · <a href="LICENSE">MIT 许可证</a>
 </p>
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。图标描绘了得文公司总部与探头的铁哑铃。当前处于 `v0.0.x` 底座验证与 `v0.1.0` 实现前的规格、架构设计与路线图阶段。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。图标描绘了得文公司总部与探头的铁哑铃。当前已完成并验证 `v0.0.x`（`api_level = 0`）预发布底座，正准备推进 `v0.1.0`（`api_level = 1`）Layer 2 控件实现。
 
 <a name="readme-design"></a>
 

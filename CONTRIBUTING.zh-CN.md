@@ -116,7 +116,7 @@ fix(prompt): dispatch on_change outside textlock
 
 | 验证层级 | 覆盖范围 |
 | --- | --- |
-| 离线无头（`0.11` / `0.12`） | `require("devon")`/`has()`/纯格式化器（`text.compile`、`text.fit`、`kv.format`）零副作用、单次惰性高亮与 ColorScheme 初始化、覆盖 3 种形态的迟到 `setup()` 高亮优先级、6 点多分辨率矩阵 + `notermguicolors` + `ambiwidth=double`、`0.12` `ui2`（`vim._extui`）+ `cmdheight = 0`、确定性渲染开销与标记保护门禁、双窗口同缓冲与乱序 `detach()`、`WinResized`/`VimResized`、过滤框文本锁安全、默认取消确认与被覆盖刷新令牌、日志行数/字节/半行上限、状态栏纯 getter 与 `%` 转义及 `:checkhealth devon`。 |
+| 离线无头（`0.11` / `0.12`） | `require("devon")`/`has()`/纯格式化器（`text.compile`、`text.fit`、`kv.format`）零副作用、单次惰性高亮与 ColorScheme 初始化、覆盖 3 种形态的迟到 `setup()` 高亮优先级、6 点多分辨率矩阵 + `notermguicolors` + `ambiwidth=double`、`0.12` `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0`、确定性渲染开销与标记保护门禁、双窗口同缓冲与乱序 `detach()`、`WinResized`/`VimResized`、过滤框文本锁安全、默认取消确认与被覆盖刷新令牌、日志行数/字节/半行上限、状态栏纯 getter 与 `%` 转义及 `:checkhealth devon`。 |
 | 网格快照（`experimental`） | 经 `devon.testing.grid()` 执行屏幕单元布局与 chrome 适配断言；在 `devon.testing` 保持 `experimental` 期间与稳定契约套件分开报告。 |
 | PTY / SSH（`mouse = ""` 与重绘） | 纯键盘导航、同批括号粘贴 + `<CR>` 提示框提交、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、窗口方向/缩放折叠与恢复、无隐式剪贴板查询的 `yank()`，以及 SSH 输出字节指标。 |
 | 宿主 / 独立客户端集成 | 分别在无宿主独立模式（直接 `require("devon")` 不调 `setup()`）与宿主桥接模式（`azalea.nvim` + `hoopa-ring.nvim` 单次 `devon.setup()`、语义主题链接与状态栏/进度集成）下运行同一控制台夹具。 |

@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**，当前处于 `v0.0.x` 底座验证与 `v0.1.0` 实现前的规格、架构设计与路线图阶段。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**，当前已完成并验证 `v0.0.x`（`api_level = 0`）预发布底座，正准备推进 `v0.1.0`（`api_level = 1`）Layer 2 控件实现。
 
 本路线图遵循三条治理规则：
 
@@ -77,8 +77,8 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 ### 验收条件
 
-- 在网络隔离 CI 中通过 Neovim `0.11.0`、`0.12.0`、`0.12.6` 以及新增的 **`0.12` `ui2`（`vim._extui`）+ `cmdheight = 0` 检查行**：`require("devon")`/`has()`/纯 `text.compile` & `text.fit` 零副作用、无顶层 `plugin/`、单次惰性高亮与 ColorScheme 初始化、先独立客户端后宿主 `setup()` 覆盖 3 种高亮形态的优先级、StyLua 格式检查及全套离线契约测试。
-- 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（fit rescue + L4/L5 chrome、零崩溃）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
+- 在网络隔离 CI 中通过 Neovim `0.11.0`、`0.12.0`、`0.12.6` 以及新增的 **`0.12` `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0` 检查行**：`require("devon")`/`has()`/纯 `text.compile` & `text.fit` 零副作用、无顶层 `plugin/`、单次惰性高亮与 ColorScheme 初始化、先独立客户端后宿主 `setup()` 覆盖 3 种高亮形态的优先级、StyLua 格式检查及全套离线契约测试。
+- 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（普通单窗格夹紧为正内径并保留已配置边框、零崩溃；配套受限矩形夹具使带边框内径归零以验收 fit rescue `border -> "none"` + L4/L5 chrome）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
 - 通过**确定性渲染开销与状态保护门禁**：500 行无变更渲染执行 **0** 次文本写入；单行单元格或仅高亮更新不触碰无关行、extmark 与命名标记；有界 `log` 同时约束行数、待刷字节与未换行半行。
 - 通过**多窗口、焦点与 PTY 门禁**：双窗口同缓冲独立视口与乱序 `detach()`；后台关闭不抢焦点；自定义 `DevonWidget` 详情窗格经历隐藏/显示/缩放/方向切换无损恢复；真实本地 PTY 验证同批括号粘贴 + `<CR>`、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、`mouse = ""` 以及无隐式剪贴板查询的 `yank()`。
 - 分别以独立无宿主模式（不调 `setup()`）与 `azalea.nvim` 宿主桥接模式（涵盖 `setup()` 前后加载顺序）运行同一 level-1 控制台夹具，并在后续版本中保持该夹具零改动通过。
@@ -190,5 +190,5 @@ Devon.nvim 拒绝破坏 SSH 字节克制、16 色可读性或内核体积纪律�
 - **滚动两小版本底线：** 从 **Neovim >= 0.11.0**（`0.11.x` 与 `0.12.x`）起步；当 Neovim `0.13` 发布后，最低版本顺延至 `0.12` 并清理 `0.11` 兼容层。
 - **`status` 兼容层退场：** Devon 内部 MRU 进度表（`status.lua`）用于在缺少原生 `Progress` 的 Neovim `0.11` 上提供桥接；当底线升至 `0.12+` 且原生 `nvim_echo({ kind = "progress" })` 与 `Progress` autocmd 覆盖宿主需求后，`0.11` 兼容层进入退场路径。
 - **只读尊重 `'winborder'`：** 永不修改 `vim.o.winborder`，自动将用户非空 `vim.o.winborder` 作为宿主 `setup({ border })` 与 `"rounded"` 之间的回落值。
-- **Neovim `0.12` `ui2`（`vim._extui`）与 `cmdheight = 0` 就绪：** 自 `v0.1.0` 起在 CI 中保留 `0.12` `ui2` + `cmdheight = 0` 检查行，确保浮窗层级、提示框 `<CR>` 与动态高度几何持续适配 Neovim 新消息 UI。
+- **Neovim `0.12` `ui2`（`vim._core.ui2`）与 `cmdheight = 0` 就绪：** 自 `v0.1.0` 起在 CI 中保留 `0.12` `ui2`（附着本地 stdio UI）+ `cmdheight = 0` 检查行，确保浮窗层级、提示框 `<CR>` 与动态高度几何持续适配 Neovim 新消息 UI。
 - **单一 `chrome` 归属：** 将标题、底栏、焦点提示与溢出计数统一收口至 Layer 1 `chrome`，使未来上游原生浮窗表面演进可在 Layer 1 内部平滑替换而不破坏调用方。[产品需求](PRD.zh-CN.md)

@@ -1,43 +1,60 @@
 # Contract: Layer 1 Windows, Chrome, Actions, and 2-Pane Layout
 
-**Feature**: `001-v0-substrate-spike` | **Target**: `api_level = 0` | **Layering**: Imports Layer 0 only (NEVER Layer 2)
+**Feature**: `001-v0-substrate-spike` | **Target**: `api_level = 0` | **Layering**: Imports Layer 0 only (NEVER Layer 2 or Layer 3)
 
 ## `lua/devon/win.lua` (Backs `devon.popup` & `devon.split`)
 
 - `win.new(mode, opts) -> DevonWin` (`mode = "float" | "split"`):
-  - `open() -> integer | nil`: opens window (applying explicit `border` on floats, baseline UI `win_opts` + `winfixbuf = true` ONLY when `role ~= "code"` and `win_opts ~= "inherit"`), records originating `(tabpage, winid)` for modal focus unwind, registers instance with `init` registry for `close_all(opts?)`.
-  - `hide()` / `show()`: hides floats via `nvim_win_set_config({ hide = true })` preserving `winid`; restores visibility cleanly without leaking autocmds.
+  - Registers instance with Layer 0 `guard.register_instance(...)` so `close_all(opts?)` can dispose it whether open, hidden, or reversibly closed.
+  - `open() -> integer | nil`:
+    - If already open, returns the existing live `winid` (idempotent).
+    - Preflights geometry via `style.popup_opts` / `style.split_opts` BEFORE creating windows, initializing theme highlights, or installing watchers. If `fits == false`, returns `nil` silently (`is_open() == false`, zero window/autocmd/highlight/notification deltas).
+    - Opens window (passing explicit `border` on floats; applying baseline UI `win_opts` + `winfixbuf = true` ONLY when `role ~= "code"` and `win_opts ~= "inherit"`), unlocks `owned_editable` buffer to `modifiable = true` if applicable, and records originating `(tabpage, winid)` for modal focus unwind.
+  - `hide() -> boolean` / `show() -> boolean` (temporary single-window hide preserving `winid`):
+    - Returns `true` when hidden (or already hidden). Floats use `nvim_win_set_config({ hide = true })` / `{ hide = false }`.
+    - Non-last splits convert temporarily to a hidden, borderless, non-focusable structural float (recording split anchor, direction, and size) and restore adjacent to their saved ordinary sibling on `show() -> boolean`, preserving `winid`. If `parked_split.anchor_win` was closed while hidden, `show()` falls back to a surviving ordinary window (`relative == ""`) in the same tabpage (preferring the current window if ordinary, else the first ordinary window in that tabpage) to restore beside with saved `direction`/`size`, preserving `winid` and returning `true`; if no ordinary window remains in that tabpage, `show()` returns `false` safely without errors. Whenever a split is the sole ordinary window (`relative == ""`) in its tabpage (no ordinary sibling window in that tabpage to anchor split parking, regardless of whether other tabpages exist), `hide()` returns `false` as a safe no-op rather than attempting a float conversion.
+  - `close()` (reversible close): physically closes the native window (with `E444` sole-ordinary-window guard if Devon-initiated), clears public `winid` to `nil`, sets `is_open() == false`, locks `owned_editable` to `modifiable = false`, and retains owned scratch buffer and `guard` registration for subsequent `open()`.
   - `update(cfg)`: updates geometry, title, or chrome in place via `nvim_win_set_config` / `nvim_win_set_width` / `nvim_win_set_height`, preserving `winid`.
-  - `set_buf(bufnr, opts?)`: unlocks/restores `winfixbuf` safely inside `pcall`, executes `nvim_win_set_buf`, revalidates `winid` and active `bufnr` after autocmds, and reapplies Devon chrome only when still owned.
-  - `focus() -> boolean`, `is_open() -> boolean`, `bufnr() -> integer`, `winid() -> integer | nil`, `set_chrome(slot, fragments)`, `scroll(delta)`, `destroy()`.
-  - Focus restoration on close/destroy restores originating `(tabpage, winid)` ONLY if the closing window currently owns focus and the origin window/tabpage remains valid.
+  - `set_buf(bufnr, opts?) -> boolean`: checks `winfixbuf` safely inside `pcall`, relinquishes Devon UI pin/focus styling before entering `borrowed_readonly`, refuses swaps that would alter an existing user-pinned `role = "code"`/`inherit` window, executes `nvim_win_set_buf`, revalidates `winid`, actual `nvim_win_get_buf(winid)` (against `BufEnter` redirects), and ownership before restoring `winfixbuf` or reapplying Devon chrome.
+  - `focus() -> boolean`, `is_open() -> boolean`, `bufnr() -> integer`, `winid() -> integer | nil`, `set_chrome(slot, fragments)`, `scroll(delta)`, `destroy()` (permanent disposal; unregisters from `guard`, deletes owned buffers, restores focus ONLY if the closing window still holds focus and both recorded origin handles remain valid).
 
 ## `lua/devon/chrome.lua`
 
-- `chrome.fit(slots, width, opts?) -> { level: integer, left: DevonFragment[], center: DevonFragment[], right: DevonFragment[], omit_winbar: boolean }` — strictly pure L0–L5 degradation ladder.
-- `chrome.apply(win_handle, slots, opts?)` — automatically routes bordered floats to native `title` + `title_pos` + `footer` (fitted via `text.fit`) and borderless floats/splits to `winbar` (escaping `%` -> `%%`, collapsing array `DevonHl` to its last element for `%#Group#`, and inserting native `%l/%L` or `%P` only when content exceeds window height). Never emits `%{%v:lua...%}`.
+- `chrome.fit(slots, width, opts?) -> ChromeFitResult` (`{ level: 0|1|2|3|4|5, left: DevonFragment[], center: DevonFragment[], right: DevonFragment[], omit_winbar: boolean }`) — strictly pure L0–L5 degradation ladder.
+- `chrome.apply(win_handle, slots, opts?)` — automatically routes bordered floats to native `title` + `title_pos` + `footer` (fitted via `text.fit()`, passing native `DevonHl` arrays directly in chunks) and borderless floats/splits to `winbar` (escaping `%` -> `%%`, collapsing array `DevonHl` to its last remapped element for `%#Group#`, and inserting native `%l/%L` or `%P` only when content exceeds window height). On bordered floats whose buffer line count exceeds `inner_height`, attaches a coalesced buffer-local `CursorMoved` watcher (`buffer = bufnr` on the window's disposable augroup) to display a compact text position counter (e.g., `12/80`) in the float `footer`, updating on cursor movement and omitting the counter once content fits. Never emits `%{%v:lua...%}`.
 - `chrome.set_focus(win_handle, active: boolean)` — applies coalesced active/inactive styling (`FloatBorder:DevonBorder[Active]`, `FloatTitle:DevonTitle[Active]` on floats; `WinBar`/`WinBarNC` + `DevonTitleActive` on splits); strictly no-ops on `role = "code"` windows.
-- `chrome.restore(winid, owner_token)` — clears `winbar` ONLY if `winid` is valid and still carries Devon's recorded `winbar` value.
+- `chrome.restore(winid, owner_token)` — restores prior local `winbar` ONLY if `winid` is valid and live `winbar` still equals Devon's recorded value.
 
 ## `lua/devon/actions.lua` (Backs `devon.help`)
 
-- `actions.attach(bufnr, specs, opts?) -> DevonActionsHandle` (`opts`: `{ source?: DevonSelectionSource, winid?: integer, pane?: string, widget?: DevonWidget, layout?: DevonLayout, help_key?: string, role?: string }`):
-  - Validates uniqueness of `(mode, key)` across `specs` before modifying any keymaps (errors on duplicates).
-  - Binds buffer-local mappings with `nowait = false` by default (`opts.nowait` opt-in), respecting global `help_key` (default `g?`, skipped by default on borrowed editable `role = "code"` buffers).
-  - Dispatches shared-buffer keymaps by active `nvim_get_current_win()`, resolving `DevonActionCtx` (`id`, `ids`, `item`, `col_id`, `count`, `pane`, `bufnr`, `winid`, `widget`, `layout`) via `DevonSelectionSource`.
-  - Records prior local vs. inherited mappings; `detach()` restores ONLY mappings Devon still owns (never deleting mappings later overwritten by another plugin/user).
+- `actions.attach(bufnr, specs, opts?) -> DevonActionsHandle` (`opts`: `{ source?: DevonSelectionSource, winid?: integer, pane?: string, widget?: DevonWidget, layout?: DevonLayout, help_key?: string, role?: string }`; returned handle exposes `:detach()` and `:open_help() -> DevonWin`):
+  - Validates uniqueness of `(mode, key)` across `specs` AND verifies effective `nowait` compatibility (`(spec.nowait == true) == existing_slot.nowait`) against any existing slot on `(bufnr, mode, lhs)` BEFORE modifying any keymaps (errors atomically on duplicates or conflicting `nowait` values, leaving all existing slots and native mappings intact).
+  - Binds buffer-local mappings with `spec.nowait` defaulting to `false` (`spec.nowait == true` opts in), recording `ActionSlot.nowait` and respecting global `help_key` (default `g?`, skipped by default on borrowed editable `role = "code"` buffers).
+  - Snapshots each prior per-mode mapping via `nvim_buf_call(bufnr, function() return vim.fn.maparg(lhs, mode, false, true) end)` and installs **one** Devon dispatcher closure per `(bufnr, mode, lhs)` with per-window subscribers (`subscribers[winid]` for explicit `opts.winid > 0`, and buffer-default fallback slot `subscribers[0]` when `opts.winid` is omitted; registering a second buffer-default attachment on the same `(bufnr, mode, lhs)` errors as duplicate).
+  - Dispatches shared-buffer keymaps by active `cur_win = nvim_get_current_win()`, selecting `subscribers[cur_win] or subscribers[0]` (so two-argument `actions.attach(bufnr, specs)` works pre-open and across multiple windows displaying `bufnr`, while explicit `opts.winid` entries take precedence in their window, and `ctx.winid` is always live `cur_win`), resolving committed core `DevonActionCtx` (`id`, `item`, `count`, `pane`, `bufnr`, `winid`, `widget`, `layout`) via committed 1-based `DevonSelectionSource` (`id_at`, `item_at`); Candidate Pool `ctx.ids` and `ctx.col_id` runtime population (`ids_in_range` / `marked_ids` / `col_at`) is strictly deferred (type-only in `lua/devon/types.lua`) until promoted by a named consumer issue.
+  - On `detach()` of the last subscriber in a slot, verifies live local mapping still holds Devon's exact dispatcher closure (`live.buffer == 1 and live.callback == dispatcher`); restores prior local mappings via `vim.fn.mapset(mode, false, saved)` inside `nvim_buf_call`, or deletes Devon's local dispatcher for previously inherited/absent mappings so the current global mapping is re-exposed. Leaves later user/plugin replacements untouched.
 - `actions.hints(specs, opts?) -> DevonFragment[]` — builds compact `{ key, "DevonKey" }` + `{ " " .. desc, "DevonMuted" }` pairs joined by `icons.hint_sep` in `DevonDim`.
 - `actions.open_help(specs, opts?) -> DevonWin` — renders the `g?` multi-column cheat-sheet float at `help` zindex (`80`, `< 100`) with `DevonStyle` clamping (`max = 100`) and safe focus restoration.
 
 ## `lua/devon/layout.lua`
 
 - `layout.new(spec: DevonLayoutSpec) -> DevonLayout`:
-  - Rejects reserved `spec.root` in `v0.0.x` with an explicit error (`nested root boxes are reserved for v0.2.0`).
+  - Rejects reserved `spec.root` in `v0.0.x` with an explicit validation error (`nested root boxes are reserved for v0.2.0`).
+  - Registers instance with Layer 0 `guard.register_instance(...)` (retained across reversible `close()` until `destroy()` or matching `close_all()`).
   - Supports 2-pane `mode = "float" | "split"`, `orientation = "auto" | "horizontal" | "vertical" | "single"`, `breakpoints?`, `hysteresis` (default `4`), `close_keys` (default `{ "q" }`), `on_pane_rebind`, `on_close`.
-  - Exposes `open()`, `close()`, `destroy()`, `is_open()`, `pane(name) -> DevonPane?`, `winid(name) -> integer?`, `focus(name) -> boolean`, `orientation() -> "horizontal"|"vertical"|"single"`, `switch_pane(name)`, `cycle_pane(step?)`, `on(event, fn) -> unsubscribe`.
-  - Installs ONE disposable augroup per layout listening to `VimResized`, `WinResized`, `WinEnter`, and `WinClosed` (always using `buffer` when buffer-local, never `buf`).
-  - Separates internal relayout closures from external closures via `expected_winids` + `relayout_gen`.
-  - Guards `E444` ONLY when Devon initiates closing the last ordinary window of the sole tabpage.
+  - `open() -> boolean`:
+    - Returns `true` if already open.
+    - Preflights ALL visible panes before creating windows, initializing theme highlights, attaching widgets, or installing watchers. If `fits == false`, returns `false` silently (`is_open() == false`, zero window/autocmd/highlight/notification deltas).
+    - Rolls back pane 1 cleanly if opening pane 2 fails; preserves genuine configuration errors (`error()`).
+    - On reopen after reversible `close()`, recreates windows and rebinds the retained buffers and `DevonWidget` instances.
+  - `close()` (and `close_keys` `q`): transitions `open -> closing -> closed`, physically closes member windows, sets every public pane `winid` to `nil` and `is_open() == false`, locks `owned_editable` buffers to `modifiable = false`, retains owned buffers, mounted `DevonWidget` objects, and `guard` registration, and invokes `on_close()` once.
+  - Unexpected `WinClosed` (`tonumber(ev.match)` not in `expected_winids`): transitions `open -> closing -> closed` immediately, records retiring native IDs privately, finishes sibling closure via `vim.schedule`, handles external `:only` sole-ordinary-window hand-back in place within the affected tabpage (even when other tabpages exist, so the user's active tabpage is never closed, releasing Devon ownership/options/chrome and restoring host/blank buffer without spawning a replacement split), and emits `on_close()` at most once per real open-to-closed transition.
+  - `destroy()`: permanent disposal from any non-destroyed state (`open` OR `closed`); calls `widget:destroy()` once per mounted widget, deletes owned scratch buffers, releases caller attachments without deleting their buffers, deletes the layout augroup, and unregisters from `guard`.
+  - Installs ONE disposable augroup per layout listening globally to `VimResized`, `WinResized` (filtering every ID copied from `vim.v.event.windows`), `WinEnter`, and `WinClosed` — do NOT pass `buffer = bufnr` to these editor/window-scoped watchers (or resizes/closes initiated outside a pane buffer would be missed); filter member `winid`s inside handlers. Any buffer-local autocmds (`BufWipeout`, etc.) MUST pass `buffer = bufnr` (never `buf`) and never mix `buffer` with `pattern`.
+  - Guards `E444` ONLY when Devon itself initiates closing the sole ordinary window (`nvim_win_get_config(w).relative == ""`) of the sole tabpage.
+  - Exposes `open()`, `close()`, `destroy()`, `is_open()`, `pane(name)`, `winid(name)`, `focus(name)`, `orientation()`, `switch_pane(name)`, `cycle_pane(step?)`, `on(event, fn) -> unsubscribe`.
 - `DevonPane`:
-  - Exposes `name`, `bufnr()`, `winid()`, `is_visible()`, `set_buf(bufnr, opts?)`, `mount(widget: DevonWidget)`, `focus()`, `scroll(delta)`, `set_chrome(slot, fragments)`.
-  - Calls `widget:attach(ctx)` with `{ pane, bufnr, winid, generation, on_dispose }`, `widget:on_resize(ctx)` on resize/rebind, `widget:detach()` on unmount/replace, and `widget:destroy()` on layout destroy.
+  - Exposes `name`, `bufnr()`, `winid()`, `is_visible()`, `set_buf(bufnr, opts?) -> boolean`, `mount(widget: DevonWidget)`, `focus()`, `scroll(delta)`, `set_chrome(slot, fragments)`.
+  - Preserves per-window cursor/view independently (`winsaveview()` / `winrestview()`) when multiple windows display one buffer.
+  - Calls `on_dispose` hooks + `widget:detach()` + `widget:attach(new_ctx)` on binding/window changes, `widget:on_resize(ctx)` on same-binding resize, and `widget:destroy()` once on layout `destroy()`.
+  - **Caller-rendered `DevonWidget` writer-grant protocol**: `layout` creates owned pane scratch buffers via `buf.create_scratch()` (`owned = true`, `text_writer = nil`) without pre-claiming a writer namespace. Inside `widget:attach(ctx)`, a caller-rendered widget claims the exclusive writer grant via `local tok = devon.buf.attach(ctx.bufnr, mode, { ns = widget_ns })`, renders via `devon.render.apply(ctx.bufnr, widget_ns, doc)`, and releases the grant inside `ctx.on_dispose(function() devon.buf.detach(ctx.bufnr, tok) end)`. Releasing the writer token on `close()`/rebind preserves `owned = true` so subsequent `layout:open()` cleanly re-claims the writer grant and `layout:destroy()` deletes the scratch buffer.

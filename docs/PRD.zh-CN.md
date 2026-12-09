@@ -8,7 +8,7 @@
 
 ## 1. 产品范围与当前状态
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。当前仓库处于 `v0.0.x` 验证与 `v0.1.0` 实现前的规格、架构设计与路线图阶段。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。当前已完成并验证 `v0.0.x`（`api_level = 0`）预发布底座，正准备推进 `v0.1.0`（`api_level = 1`）Layer 2 控件实现。
 
 Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**（首批具名消费方为编辑器宿主 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的独立控制前端 `hoopa-ring.nvim`）：
 
@@ -164,7 +164,7 @@ Devon.nvim 严格以**具名真实消费方**为第一拉动力，同时保持�
 
 | 验证层级 | 必选证据 |
 | --- | --- |
-| 离线无头（`0.11` / `0.12`） | 在网络隔离的 CI 验证目标 Neovim `0.11.0`、`0.12.0`、`0.12.6`（外加一条 `0.12` `ui2`/`vim._extui` + `cmdheight = 0` 验证行）上验证 Lua 语法、`require("devon")`/`has()`/纯格式化器零副作用、单次惰性高亮与 ColorScheme 初始化、迟到 `setup()` 高亮优先级、**6 档多分辨率矩阵**（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`、`220×65`/`320×80`，含 `notermguicolors` 与 `ambiwidth=double` 下的 `"unicode"` / `"nerd"` 预设）、确定性渲染开销门禁（500 行无变更 0 写入、单行更新保留无关标记）、双窗口同缓冲与乱序 `detach()`、`WinResized`/`VimResized`、过滤框文本锁安全、默认取消确认与被覆盖刷新令牌、日志行数/字节/半行上限、状态栏纯 getter 与 `%` 转义及 `:checkhealth devon`。 |
+| 离线无头（`0.11` / `0.12`） | 在网络隔离的 CI 验证目标 Neovim `0.11.0`、`0.12.0`、`0.12.6`（外加一条 `0.12` `ui2`/`vim._core.ui2` 附着 UI + `cmdheight = 0` 验证行）上验证 Lua 语法、`require("devon")`/`has()`/纯格式化器零副作用、单次惰性高亮与 ColorScheme 初始化、迟到 `setup()` 高亮优先级、**6 档多分辨率矩阵**（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`、`220×65`/`320×80`，含 `notermguicolors` 与 `ambiwidth=double` 下的 `"unicode"` / `"nerd"` 预设）、确定性渲染开销门禁（500 行无变更 0 写入、单行更新保留无关标记）、双窗口同缓冲与乱序 `detach()`、`WinResized`/`VimResized`、过滤框文本锁安全、默认取消确认与被覆盖刷新令牌、日志行数/字节/半行上限、状态栏纯 getter 与 `%` 转义及 `:checkhealth devon`。 |
 | PTY / SSH（`mouse = ""` 与重绘） | 在真实伪终端中验证同批括号粘贴 + `<CR>` 提交、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、方向切换与缩放恢复、无隐式剪贴板查询的 `yank()` 以及 SSH 输出字节指标。 |
 | 宿主 / 独立客户端集成 | 分别以无宿主独立模式与真实/模拟宿主桥接模式（`azalea.nvim` + `hoopa-ring.nvim`）运行同一控制台测试夹具，验证单次 `setup()`、加载顺序无关性、共享 `Devon*` 主题链接及状态栏进度集成。 |
 
