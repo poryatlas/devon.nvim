@@ -10,7 +10,7 @@
   <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
 </p>
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. The project is in the specification, architecture, and roadmap phase before `v0.0.x` spike and `v0.1.0` implementation.
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. The `v0.0.x` (`api_level = 0`) pre-release substrate spike is implemented and qualified ahead of `v0.1.0` (`api_level = 1`) Layer 2 widgets.
 
 <a name="readme-design"></a>
 

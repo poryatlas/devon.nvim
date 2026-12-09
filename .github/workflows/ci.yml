@@ -583,18 +583,26 @@ jobs:
           assert(vim.ui.select == orig_select, "require('devon') must not override vim.ui.select")
           assert(vim.notify == orig_notify, "require('devon') must not override vim.notify")
 
-          -- Pure formatters must also stay side-effect free (no eager highlight/ColorScheme init).
+          -- Pure formatters must also stay side-effect free (no eager highlight/ColorScheme init or global mutations).
           assert(
             type(devon.text) == "table" and type(devon.text.compile) == "function",
             "devon.text.compile must be exported as a pure Layer 0 formatter"
           )
+          assert(
+            type(devon.text.fit) == "function",
+            "devon.text.fit must be exported as a pure Layer 0 formatter"
+          )
           local compiled = devon.text.compile({ { "ok", "DevonOk" } })
-          if type(devon.text.fit) == "function" then
-            devon.text.fit({ { "ok", "DevonOk" } }, 4)
-          end
+          devon.text.fit({ { "ok", "DevonOk" } }, 4)
           if type(devon.kv) == "table" and type(devon.kv.format) == "function" then
             devon.kv.format({ { label = "state", value = "ok" } })
           end
+          assert(vim.o.winborder == orig_winborder, "pure formatters must not mutate winborder")
+          assert(vim.o.mouse == orig_mouse, "pure formatters must not mutate mouse")
+          assert(vim.o.clipboard == orig_clipboard, "pure formatters must not mutate clipboard")
+          assert(vim.ui.input == orig_input, "pure formatters must not override vim.ui.input")
+          assert(vim.ui.select == orig_select, "pure formatters must not override vim.ui.select")
+          assert(vim.notify == orig_notify, "pure formatters must not override vim.notify")
           local after_hl = devon_hl_groups()
           for name in pairs(after_hl) do
             assert(before_hl[name], "require('devon')/has()/pure formatters eagerly defined highlight group: " .. name)

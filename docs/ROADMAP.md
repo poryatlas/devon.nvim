@@ -4,7 +4,7 @@
 
 # Devon.nvim Roadmap
 
-Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**, currently in the specification, architecture, and roadmap phase before `v0.0.x` spike and `v0.1.0` implementation.
+Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**, with the `v0.0.x` (`api_level = 0`) pre-release substrate spike implemented and qualified ahead of `v0.1.0` (`api_level = 1`) Layer 2 widgets.
 
 This roadmap follows three governance rules:
 
@@ -77,8 +77,8 @@ This roadmap follows three governance rules:
 
 ### Exit Criteria
 
-- Pass network-isolated CI on Neovim `0.11.0`, `0.12.0`, and `0.12.6`, plus a **`0.12` `ui2` (`vim._extui`) + `cmdheight = 0` check row**: zero-side-effect `require("devon")` / `has()` / pure `text.compile` & `text.fit`, no top-level `plugin/`, single lazy highlight/ColorScheme init, standalone-before-host `setup()` precedence across all 3 highlight forms, StyLua formatting, and full offline contract suite.
-- Pass the **6-point multi-resolution & terminal-capability matrix**: `40×12` (fit rescue + L4/L5 chrome, zero crash), `60×20` (single-pane + column drop `+N cols`), `80×24` (classic SSH baseline), `70×55` (portrait tmux split -> vertical orientation), `120×40` (standard horizontal 2-pane), and `220×65` / `320×80` (4K ultrawide -> clamped float `max = 180` centered), plus `notermguicolors` (16-color legibility) and `ambiwidth=double` with `"unicode"` (automatic ASCII fallback) and `"nerd"` (uniform runtime width-group alignment + `:checkhealth` advisory).
+- Pass network-isolated CI on Neovim `0.11.0`, `0.12.0`, and `0.12.6`, plus a **`0.12` `ui2` (`vim._core.ui2`, attached UI) + `cmdheight = 0` check row**: zero-side-effect `require("devon")` / `has()` / pure `text.compile` & `text.fit`, no top-level `plugin/`, single lazy highlight/ColorScheme init, standalone-before-host `setup()` precedence across all 3 highlight forms, StyLua formatting, and full offline contract suite.
+- Pass the **6-point multi-resolution & terminal-capability matrix**: `40×12` (ordinary single-pane clamped positive interior with configured border retained, zero crash — paired with a constrained-rectangle fixture where bordered interior collapses to `0` to qualify fit rescue `border -> "none"` + L4/L5 chrome), `60×20` (single-pane + column drop `+N cols`), `80×24` (classic SSH baseline), `70×55` (portrait tmux split -> vertical orientation), `120×40` (standard horizontal 2-pane), and `220×65` / `320×80` (4K ultrawide -> clamped float `max = 180` centered), plus `notermguicolors` (16-color legibility) and `ambiwidth=double` with `"unicode"` (automatic ASCII fallback) and `"nerd"` (uniform runtime width-group alignment + `:checkhealth` advisory).
 - Pass **deterministic render-cost and preservation gates**: a no-op 500-row render performs **0** buffer text writes; a 1-row cell or highlight-only update leaves unrelated lines, extmarks, and named marks untouched; bounded `log` caps lines, queued bytes, and unterminated partial lines.
 - Pass **multi-window, focus, and PTY gates**: 2 windows displaying 1 buffer with independent views and out-of-order `detach()`; background closure without stealing focus; caller-rendered custom `DevonWidget` detail pane surviving hide/show/resize/orientation switch; real local PTY fixtures for same-burst bracketed-paste + `<CR>`, completion-menu `<CR>`, `i_<C-c>`/`<Esc>`, `mouse = ""`, and `yank()` without implicit clipboard queries.
 - Run an identical level-1 console fixture both standalone (no `setup()`) and with an `azalea.nvim` host bridge (both before and after `setup()`), preserving that fixture unchanged across future releases.
@@ -190,5 +190,5 @@ Devon.nvim refuses features that violate SSH thrift, 16-color legibility, or ker
 - **Rolling two-minor floor:** Start at **Neovim >= 0.11.0** (`0.11.x` and `0.12.x`). Once Neovim `0.13` releases, advance the floor to `0.12` and retire `0.11` compatibility polyfills cleanly.
 - **`status` polyfill sunset:** Devon's internal MRU progress store (`status.lua`) bridges Neovim `0.11` hosts lacking native `Progress` support. Once the floor reaches `0.12+`, native `nvim_echo({ kind = "progress" })` and `Progress` autocmd become the primary path and the `0.11` polyfill becomes eligible for retirement.
 - **Read-only `'winborder'` alignment:** Never mutate `vim.o.winborder`; automatically honor a user's non-empty `vim.o.winborder` as the fallback between host `setup({ border })` and `"rounded"`.
-- **Neovim `0.12` `ui2` (`vim._extui`) & `cmdheight = 0` readiness:** Track a dedicated `0.12` `ui2` + `cmdheight = 0` CI row starting in `v0.1.0` so float z-index, prompt `<CR>`, and dynamic height geometry stay verified against Neovim's evolving message UI.
+- **Neovim `0.12` `ui2` (`vim._core.ui2`) & `cmdheight = 0` readiness:** Track a dedicated `0.12` `ui2` (attached local stdio UI) + `cmdheight = 0` CI row starting in `v0.1.0` so float z-index, prompt `<CR>`, and dynamic height geometry stay verified against Neovim's evolving message UI.
 - **Single `chrome` owner:** Routing all titles, footers, focus cues, and overflow counters through Layer 1 `chrome` lets Devon adopt future native Neovim float/surface primitives internally without breaking callers. [Product requirements](PRD.md)

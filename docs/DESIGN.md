@@ -265,6 +265,25 @@ All examples below use `local ui = require("devon")`. Implementation MUST codify
 ---@field nowait? boolean         -- Default false (prevents shadowing multi-key maps like gg / g?)
 ---@field visible? boolean        -- Show in compact chrome footer/winbar (default true)
 
+---@class DevonActionsHandle
+---@field detach fun(self: DevonActionsHandle)
+---@field open_help fun(self: DevonActionsHandle): DevonWin
+
+---@class DevonWin
+---@field open fun(self: DevonWin): integer | nil
+---@field hide fun(self: DevonWin): boolean
+---@field show fun(self: DevonWin): boolean
+---@field close fun(self: DevonWin)
+---@field update fun(self: DevonWin, cfg: table)
+---@field set_buf fun(self: DevonWin, bufnr: integer, opts?: { attachment?: DevonAttachmentMode }): boolean
+---@field focus fun(self: DevonWin): boolean
+---@field is_open fun(self: DevonWin): boolean
+---@field bufnr fun(self: DevonWin): integer
+---@field winid fun(self: DevonWin): integer | nil
+---@field set_chrome fun(self: DevonWin, slot: "left" | "center" | "right", fragments: DevonFragment[] | nil)
+---@field scroll fun(self: DevonWin, delta: integer)
+---@field destroy fun(self: DevonWin)
+
 ---@class DevonWinOpts: DevonStyle
 ---@field role? string            -- Built-in presets: "panel" | "detail" | "prompt" | "confirm" | "select" | "help" | "composer" | "code"
 ---@field position? "left" | "right" | "above" | "below"
@@ -285,7 +304,7 @@ All examples below use `local ui = require("devon")`. Implementation MUST codify
 ---@field bufnr fun(self: DevonPane): integer
 ---@field winid fun(self: DevonPane): integer | nil
 ---@field is_visible fun(self: DevonPane): boolean
----@field set_buf fun(self: DevonPane, bufnr: integer, opts?: { attachment?: DevonAttachmentMode })
+---@field set_buf fun(self: DevonPane, bufnr: integer, opts?: { attachment?: DevonAttachmentMode }): boolean
 ---@field mount fun(self: DevonPane, widget: DevonWidget)
 ---@field focus fun(self: DevonPane): boolean
 ---@field scroll fun(self: DevonPane, delta: integer)
@@ -302,7 +321,7 @@ All examples below use `local ui = require("devon")`. Implementation MUST codify
 ---@field actions? DevonActionSpec[]
 
 ---@class DevonLayout
----@field open fun(self: DevonLayout)
+---@field open fun(self: DevonLayout): boolean
 ---@field close fun(self: DevonLayout)
 ---@field destroy fun(self: DevonLayout)
 ---@field is_open fun(self: DevonLayout): boolean
