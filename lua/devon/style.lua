@@ -1,0 +1,391 @@
+local M = {}
+
+local zindex_offsets = { prompt = 10, composer = 15, confirm = 20, select = 20, help = 30 }
+
+local popup_widths = {
+  panel = { ratio = 0.85, min = 60, max = 180 },
+  prompt = { ratio = 0.5, min = 30, max = 80 },
+  confirm = { min = 40, max = 80 },
+  select = { min = 30, max = 72 },
+  help = { max = 100 },
+}
+local popup_heights = {
+  panel = { ratio = 0.85, min = 16, max = 60 },
+  prompt = 1,
+  select = { ratio = 0.6 },
+}
+local split_width = { ratio = 0.3, min = 30, max = 60 }
+local split_height = { ratio = 0.3 }
+
+local ui_win_opts = {
+  number = false,
+  relativenumber = false,
+  cursorline = false,
+  cursorcolumn = false,
+  signcolumn = "no",
+  foldcolumn = "0",
+  colorcolumn = "",
+  statuscolumn = "",
+  list = false,
+  spell = false,
+  wrap = false,
+  winfixbuf = true,
+}
+
+---@param opts? table
+---@param setup_opts? table
+---@param is_structural? boolean
+---@return string | table
+function M.resolve_border(opts, setup_opts, is_structural)
+  if is_structural == true then
+    return "none"
+  end
+  if opts and opts.border ~= nil then
+    return opts.border
+  end
+  if setup_opts and setup_opts.border ~= nil then
+    return setup_opts.border
+  end
+  local winborder = vim.o.winborder
+  return type(winborder) == "string" and winborder ~= "" and winborder or "rounded"
+end
+
+-- Neovim 0.12 accepts a comma list in 'winborder'. Pass that list as an explicit API array.
+local function native_border(border)
+  if type(border) == "string" and border:find(",", 1, true) then
+    local slots = vim.split((border:gsub("\\,", "\0")), ",", { plain = true })
+    if #slots == 8 then
+      for i, slot in ipairs(slots) do
+        slots[i] = slot:gsub("%z", ",")
+      end
+      return slots
+    end
+  end
+  return border
+end
+
+local function edge_cells(border, slot, is_side)
+  local entry = border[(slot - 1) % #border + 1]
+  local char = type(entry) == "table" and entry[1] or entry
+  if char == "" then
+    return 0
+  end
+  return is_side and math.max(1, vim.fn.strdisplaywidth(char)) or 1
+end
+
+---@param border string | table
+---@return { top: integer, right: integer, bottom: integer, left: integer }
+function M.border_edges(border)
+  border = native_border(border)
+  if type(border) == "table" and #border > 0 then
+    return {
+      top = edge_cells(border, 2, false),
+      right = edge_cells(border, 4, true),
+      bottom = edge_cells(border, 6, false),
+      left = edge_cells(border, 8, true),
+    }
+  end
+  if border == "shadow" then
+    return { top = 0, right = 1, bottom = 1, left = 0 }
+  end
+  local cells = type(border) == "string" and border ~= "none" and border ~= "" and 1 or 0
+  return { top = cells, right = cells, bottom = cells, left = cells }
+end
+
+---@param size? DevonSize
+---@param avail? number
+---@param role_default? DevonSize
+---@return integer
+function M.resolve_size(size, avail, role_default)
+  avail = math.max(0, math.floor(avail or 0))
+  if avail == 0 then
+    return 0
+  end
+  if size == nil or size == "auto" then
+    size, role_default = role_default, nil
+  end
+
+  local cells = avail
+  if type(size) == "number" then
+    cells = size
+  elseif type(size) == "table" then
+    if size.cells ~= nil then
+      cells = size.cells
+    elseif size.ratio ~= nil then
+      cells = math.floor(avail * size.ratio)
+    else
+      cells = M.resolve_size(role_default, avail)
+    end
+    if size.max ~= nil then
+      cells = math.min(cells, size.max)
+    end
+    if size.min ~= nil then
+      cells = math.max(cells, math.min(size.min, avail))
+    end
+  end
+  return math.max(1, math.min(avail, math.floor(cells)))
+end
+
+---@param role? string
+---@param opts? table
+---@param setup_opts? table
+---@param owner_zindex? integer
+---@return integer
+function M.resolve_zindex(role, opts, setup_opts, owner_zindex)
+  local base = (opts and opts.zindex_base) or (setup_opts and setup_opts.zindex_base) or 50
+  local zindex = base + (zindex_offsets[role] or 0)
+  if owner_zindex ~= nil then
+    zindex = math.max(zindex, owner_zindex + 1)
+  end
+  return math.max(1, math.min(99, math.floor(zindex)))
+end
+
+local function resolve_win_opts(role, overrides)
+  if overrides == "inherit" or (role == "code" and overrides == nil) then
+    return "inherit"
+  end
+  local win_opts = vim.tbl_extend("force", role == "code" and {} or ui_win_opts, overrides or {})
+  win_opts.winblend = nil
+  if role == "code" then
+    win_opts.winfixbuf = nil
+  end
+  return win_opts
+end
+
+local function target_window(opts)
+  local win = opts.win or opts.owner_win or opts.anchor or opts.owner
+  if type(win) == "number" then
+    return win
+  end
+end
+
+local function available_area(opts, win)
+  local width, height = opts.avail_width, opts.avail_height
+  local row = opts.avail_row
+  if win and win >= 0 then
+    width = width or vim.fn.winwidth(win)
+    height = height or vim.fn.winheight(win)
+  else
+    local showtabline = vim.o.showtabline
+    local has_tabline = showtabline == 2 or (showtabline == 1 and #vim.api.nvim_list_tabpages() > 1)
+    local tabline = has_tabline and 1 or 0
+    row = row or tabline
+    width = width or vim.o.columns
+    if height == nil then
+      local laststatus = vim.o.laststatus
+      local has_statusline = laststatus >= 2
+        or (laststatus == 1 and vim.fn.winlayout()[1] ~= "leaf")
+      height = vim.o.lines - vim.o.cmdheight - (has_statusline and 1 or 0) - tabline
+    end
+  end
+  return math.max(0, math.floor(width)),
+    math.max(0, math.floor(height)),
+    row or 0,
+    opts.avail_col or 0
+end
+
+---@param opts? table
+---@param setup_opts? table
+---@return table
+function M.popup_opts(opts, setup_opts)
+  opts = opts or {}
+  local role = opts.role or "panel"
+  local relative = opts.relative or "editor"
+  local target = target_window(opts)
+  local win = relative == "win" and (target or 0) or nil
+  local avail_width, avail_height, avail_row, avail_col = available_area(opts, win)
+  local border = native_border(M.resolve_border(opts, setup_opts, opts.is_structural))
+  local edges = M.border_edges(border)
+  local width_budget = avail_width - edges.left - edges.right
+  local height_budget = avail_height - edges.top - edges.bottom
+  local fits = avail_width > 0 and avail_height > 0
+  local degraded_border = fits and (width_budget < 1 or height_budget < 1)
+  if degraded_border then
+    border = "none"
+    width_budget, height_budget = avail_width, avail_height
+  end
+
+  local width, height = 0, 0
+  if fits then
+    width = M.resolve_size(opts.width, width_budget, popup_widths[role] or popup_widths.panel)
+    height = M.resolve_size(opts.height, height_budget, popup_heights[role] or popup_heights.panel)
+  end
+
+  local row = avail_row + math.floor(math.max(0, height_budget - height) / 2)
+  local col = avail_col + math.floor(math.max(0, width_budget - width) / 2)
+  if relative == "cursor" then
+    row, col = opts.avail_row or 1, avail_col
+  end
+
+  local owner_zindex = opts.owner_zindex
+  local owner = opts.owner_win or target or win or (relative == "cursor" and 0)
+  if owner_zindex == nil and owner and vim.api.nvim_win_is_valid(owner) then
+    owner_zindex = vim.api.nvim_win_get_config(owner).zindex
+  end
+  local zindex = M.resolve_zindex(role, opts, setup_opts, owner_zindex)
+  local win_opts = resolve_win_opts(role, opts.win_opts)
+
+  return {
+    config = {
+      relative = relative,
+      win = win,
+      row = opts.row or row,
+      col = opts.col or col,
+      width = width,
+      height = height,
+      border = border,
+      zindex = zindex,
+      style = role ~= "code" and win_opts ~= "inherit" and "minimal" or nil,
+      focusable = opts.focusable ~= false,
+      noautocmd = opts.noautocmd,
+    },
+    fits = fits,
+    degraded_border = degraded_border,
+    border = border,
+    inner_width = width,
+    inner_height = height,
+    zindex = zindex,
+    role = role,
+    padding = opts.padding or (role == "code" and 0 or 1),
+    win_opts = win_opts,
+  }
+end
+
+local function is_ordinary_win(win)
+  if type(win) ~= "number" or win <= 0 or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  return cfg.relative == "" and not cfg.external
+end
+
+local function edge_window(node, trailing)
+  while node[1] ~= "leaf" do
+    local children = node[2]
+    node = children[trailing and #children or 1]
+  end
+  return node[2]
+end
+
+-- The second result is the space reserved along the path to the split target.
+-- Frames sharing a dimension can reuse that space, while adjacent frames add to it.
+local function layout_axis_size(node, axis, window_size, target)
+  local kind = node[1]
+  if kind == "leaf" then
+    local win = node[2]
+    local size = window_size(win)
+    return size, win == target and size or nil
+  end
+  local children = node[2]
+  local adjacent = kind == axis
+  local total = adjacent and #children - 1 or 0
+  local reserved, target_frame_size
+  for _, child in ipairs(children) do
+    local size, child_reserved = layout_axis_size(child, axis, window_size, target)
+    total = adjacent and total + size or math.max(total, size)
+    if child_reserved then
+      reserved, target_frame_size = child_reserved, size
+    end
+  end
+  if reserved and adjacent then
+    reserved = reserved + total - target_frame_size
+  end
+  return total, reserved
+end
+
+---@param opts? table
+---@param _setup_opts? table
+---@return table
+function M.split_opts(opts, _setup_opts)
+  opts = opts or {}
+  local role = opts.role or "panel"
+  local position = opts.position or "below"
+  local side = position == "left" or position == "right"
+  assert(side or position == "above" or position == "below", "invalid split position")
+
+  local api = vim.api
+  local current = api.nvim_get_current_win()
+  local target = target_window(opts) or 0
+  local win = target == 0 and current or target
+  local ordinary = is_ordinary_win(win)
+  local tab = ordinary and api.nvim_win_get_tabpage(win) or api.nvim_get_current_tabpage()
+  local tree = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
+  if target == 0 and not ordinary and vim.fn.has("nvim-0.12") == 1 then
+    -- An implicit split from a float uses the last ordinary window in layout order.
+    win = edge_window(tree, true)
+    ordinary = true
+  end
+  local target_ok = target == -1 or ordinary
+
+  local width, height
+  if ordinary then
+    width = math.max(0, math.floor(opts.avail_width or api.nvim_win_get_width(win)))
+    height = math.max(0, math.floor(opts.avail_height or api.nvim_win_get_height(win)))
+  else
+    width, height = available_area(opts)
+  end
+
+  -- The first split under laststatus=1 adds a bottom statusline to the tab.
+  if vim.o.laststatus == 1 and tree[1] == "leaf" then
+    height = math.max(0, height - 1)
+  end
+
+  local axis = side and "row" or "col"
+  local dimension = side and "width" or "height"
+  local has_avail_axis = opts["avail_" .. dimension] ~= nil
+  local available = side and width or height
+  local minimum = side and vim.o.winminwidth or vim.o.winminheight
+  local function minimum_size(winid)
+    return minimum + (not side and vim.wo[winid].winbar ~= "" and 1 or 0)
+  end
+
+  local native_minimum = math.max(1, minimum)
+  local new_minimum, sibling_minimum = native_minimum, minimum
+  if target_ok and not side then
+    -- The room check uses the affected frame. Top-level and implicit splits copy
+    -- window options from the current window, which can be a different window.
+    local frame = target == -1 and edge_window(tree, position == "below") or win
+    local source = target <= 0 and current or win
+    sibling_minimum = minimum_size(frame)
+    native_minimum = native_minimum + sibling_minimum - minimum
+    new_minimum = new_minimum + minimum_size(source) - minimum
+  end
+  if target == -1 then
+    sibling_minimum = layout_axis_size(tree, axis, minimum_size)
+  end
+
+  -- Neovim puts a separator between the panes even under laststatus=0 or 3.
+  local maximum = available - 1 - sibling_minimum
+  if ordinary and not has_avail_axis and tree[1] ~= "leaf" and vim.o.equalalways then
+    local direction = vim.o.eadirection
+    local equalizes_axis = direction == "both" or direction == (side and "hor" or "ver")
+    -- When the target alone cannot fit, Neovim can equalize the split axis to make room.
+    if equalizes_axis or maximum < native_minimum then
+      local _, reserved = layout_axis_size(tree, axis, minimum_size, win)
+      local window_size = side and api.nvim_win_get_width or api.nvim_win_get_height
+      local total = layout_axis_size(tree, axis, window_size)
+      available = math.max(available, total - reserved + sibling_minimum)
+      maximum = available - 1 - sibling_minimum
+    end
+  end
+
+  local size = 0
+  if target_ok and maximum >= native_minimum then
+    local desired = M.resolve_size(opts[dimension], available, side and split_width or split_height)
+    size = math.min(maximum, math.max(native_minimum, new_minimum, desired))
+  end
+  width, height = side and size or width, side and height or size
+  return {
+    position = position,
+    width = side and width or nil,
+    height = not side and height or nil,
+    fits = target_ok and width > 0 and height > 0,
+    inner_width = width,
+    inner_height = height,
+    role = role,
+    padding = opts.padding or 0,
+    win_opts = resolve_win_opts(role, opts.win_opts),
+  }
+end
+
+return M

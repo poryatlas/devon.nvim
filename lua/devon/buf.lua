@@ -1,0 +1,525 @@
+local M = {}
+local api = vim.api
+
+---@class BufferOwnership
+---@field owned boolean
+---@field mode? DevonAttachmentMode
+---@field text_writer? integer
+---@field writer_token? table
+---@field borrow_tokens table<table, boolean>
+---@field decor_ns table<integer, table<table, boolean>>
+---@field role? string
+---@field client? string
+
+---@class DevonScratchOpts
+---@field role? string
+---@field client? string
+---@field attachment? "owned_display" | "owned_editable"
+---@field filetype? string
+---@field listed? boolean
+---@field modifiable? boolean
+
+---@type table<integer, { record?: BufferOwnership, wipeout: integer }>
+local tracked = {}
+local scratch_id = 0
+local borrow_guard_ns
+
+---@type table<integer, fun(bufnr: integer): boolean>
+local window_bindings = {}
+
+local function is_positive_integer(value)
+  return type(value) == "number" and value > 0 and value < math.huge and value == math.floor(value)
+end
+
+local function resolve_bufnr_readonly(bufnr)
+  if bufnr == 0 then
+    bufnr = api.nvim_get_current_buf()
+  end
+  if not is_positive_integer(bufnr) or not api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  return bufnr
+end
+
+local function resolve_bufnr(bufnr)
+  if bufnr == 0 then
+    bufnr = api.nvim_get_current_buf()
+  end
+  if not is_positive_integer(bufnr) then
+    return nil
+  end
+  if not api.nvim_buf_is_valid(bufnr) then
+    local stale = tracked[bufnr]
+    if stale then
+      tracked[bufnr] = nil
+      pcall(api.nvim_del_autocmd, stale.wipeout)
+    end
+    return nil
+  end
+  return bufnr
+end
+
+local function is_owned_mode(mode)
+  return mode == "owned_display" or mode == "owned_editable"
+end
+
+local function get_record(bufnr)
+  local entry = tracked[bufnr]
+  return entry and entry.record
+end
+
+local function clone_record(rec)
+  if not rec then
+    return nil
+  end
+  local borrow_tokens = {}
+  for tok, active in pairs(rec.borrow_tokens) do
+    borrow_tokens[tok] = active
+  end
+  local decor_ns = {}
+  for ns, tokens in pairs(rec.decor_ns) do
+    local bucket = {}
+    for tok, active in pairs(tokens) do
+      bucket[tok] = active
+    end
+    decor_ns[ns] = bucket
+  end
+  return {
+    owned = rec.owned,
+    mode = rec.mode,
+    text_writer = rec.text_writer,
+    writer_token = rec.writer_token,
+    borrow_tokens = borrow_tokens,
+    decor_ns = decor_ns,
+    role = rec.role,
+    client = rec.client,
+  }
+end
+
+local function has_wipeout_autocmd(bufnr, id)
+  local ok, list = pcall(api.nvim_get_autocmds, { event = "BufWipeout", buffer = bufnr })
+  if not ok then
+    return false
+  end
+  for _, item in ipairs(list) do
+    if item.id == id then
+      return true
+    end
+  end
+  return false
+end
+
+local function arm_wipeout(bufnr, entry)
+  local function schedule_verify(attempt)
+    vim.schedule(function()
+      if tracked[bufnr] ~= entry then
+        return
+      end
+      if not api.nvim_buf_is_valid(bufnr) then
+        tracked[bufnr] = nil
+        pcall(api.nvim_del_autocmd, entry.wipeout)
+        return
+      end
+      -- A later BufWipeout handler calling vim.wait() can drain vim.schedule before wipe finishes.
+      if has_wipeout_autocmd(bufnr, entry.wipeout) then
+        if attempt < 4 then
+          local handle = vim.uv.new_idle()
+          if handle then
+            handle:start(function()
+              if not handle:is_closing() then
+                pcall(handle.stop, handle)
+                pcall(handle.close, handle)
+              end
+              schedule_verify(attempt + 1)
+            end)
+          end
+        end
+        return
+      end
+      -- Neovim strips buffer-local BufWipeout autocmds even when a wipe is vetoed; re-arm it.
+      arm_wipeout(bufnr, entry)
+    end)
+  end
+
+  entry.wipeout = api.nvim_create_autocmd("BufWipeout", {
+    buffer = bufnr,
+    callback = function()
+      schedule_verify(1)
+    end,
+  })
+end
+
+local function track(bufnr, rec)
+  assert(not tracked[bufnr], "buffer is being destroyed")
+  rec = rec or { owned = false, borrow_tokens = {}, decor_ns = {} }
+  local entry = { record = rec, wipeout = 0 }
+  -- Defer pruning until wipeout finishes so an aborted BufWipeout retains active grants.
+  arm_wipeout(bufnr, entry)
+  tracked[bufnr] = entry
+  return rec
+end
+
+local function untrack(bufnr)
+  local entry = tracked[bufnr]
+  if entry then
+    tracked[bufnr] = nil
+    pcall(api.nvim_del_autocmd, entry.wipeout)
+  end
+end
+
+local function read_metadata(opts)
+  local role, client = opts.role, opts.client
+  assert(role == nil or type(role) == "string", "buffer role must be a string")
+  assert(client == nil or type(client) == "string", "buffer client must be a string")
+  return role, client
+end
+
+local function next_scratch_name(role)
+  local name
+  repeat
+    scratch_id = scratch_id + 1
+    name = ("devon://%s#%d"):format(role, scratch_id)
+  until vim.fn.bufexists(name) == 0
+  return name
+end
+
+---@param opts? DevonScratchOpts
+---@return integer
+function M.create_scratch(opts)
+  opts = opts or {}
+  local mode = opts.attachment
+  if mode == nil then
+    mode = "owned_display"
+  end
+  assert(is_owned_mode(mode), "scratch attachment must be owned_display or owned_editable")
+
+  local role, client = read_metadata(opts)
+  role = role or "scratch"
+  local bufnr = api.nvim_create_buf(opts.listed or false, true)
+  local created_track = false
+  local mutated_owned = false
+
+  local ok, err = pcall(function()
+    local rec = get_record(bufnr)
+    -- BufNew or BufAdd may already have registered decorations on the scratch buffer.
+    assert(not rec or rec.mode == nil, "new scratch buffer already has an attachment")
+    if not rec then
+      rec = track(bufnr)
+      created_track = true
+    end
+    rec.owned = true
+    rec.mode = mode
+    rec.role = role
+    rec.client = client
+    mutated_owned = true
+
+    local bo = vim.bo[bufnr]
+    bo.buftype = "nofile"
+    bo.bufhidden = "hide"
+    bo.swapfile = false
+    bo.modifiable = mode == "owned_editable" and opts.modifiable == true
+    vim.b[bufnr].devon_role = role
+    vim.b[bufnr].devon_client = client or ""
+    api.nvim_buf_set_name(bufnr, next_scratch_name(role))
+    if opts.filetype ~= nil then
+      bo.filetype = opts.filetype
+    end
+    assert(api.nvim_buf_is_valid(bufnr), "scratch buffer was wiped during setup")
+  end)
+  if not ok then
+    pcall(api.nvim_buf_delete, bufnr, { force = true })
+    if not api.nvim_buf_is_valid(bufnr) then
+      untrack(bufnr)
+    elseif mutated_owned then
+      local rec = get_record(bufnr)
+      if rec then
+        rec.owned = false
+        rec.mode = nil
+        rec.role = nil
+        rec.client = nil
+        if
+          created_track
+          and not rec.writer_token
+          and next(rec.borrow_tokens) == nil
+          and next(rec.decor_ns) == nil
+        then
+          untrack(bufnr)
+        end
+      end
+    end
+    error(err, 0)
+  end
+  return bufnr
+end
+
+---@param bufnr integer
+---@param mode DevonAttachmentMode
+---@param opts? { ns?: integer, role?: string, client?: string }
+---@return table token
+function M.attach(bufnr, mode, opts)
+  bufnr = assert(resolve_bufnr(bufnr), "invalid buffer number")
+  opts = opts or {}
+  local rec = get_record(bufnr)
+
+  if is_owned_mode(mode) then
+    assert(rec and rec.owned and rec.mode == mode, "matching owned scratch buffer required")
+  else
+    assert(mode == "lent_display" or mode == "borrowed_readonly", "invalid buffer attachment mode")
+    assert(not rec or not rec.owned, "caller attachment requires a non-owned buffer")
+    assert(not rec or rec.mode == nil or rec.mode == mode, "conflicting buffer attachment mode")
+  end
+  assert(not rec or not rec.writer_token, "buffer already has a text writer")
+
+  local ns = opts.ns
+  if mode ~= "borrowed_readonly" then
+    assert(is_positive_integer(ns), "text writer namespace must be a positive integer")
+    assert(not rec or next(rec.borrow_tokens) == nil, "buffer already has read-only borrowers")
+  end
+
+  local role, client = read_metadata(opts)
+  rec = rec or track(bufnr)
+  local token = {}
+  rec.mode = mode
+  if mode == "borrowed_readonly" then
+    rec.borrow_tokens[token] = true
+  else
+    rec.text_writer = ns
+    rec.writer_token = token
+  end
+  if mode == "lent_display" or role ~= nil then
+    rec.role = role
+  end
+  if mode == "lent_display" or client ~= nil then
+    rec.client = client
+  end
+  return token
+end
+
+---@param bufnr integer
+---@param ns integer
+---@return table token
+function M.attach_decor(bufnr, ns)
+  bufnr = assert(resolve_bufnr(bufnr), "invalid buffer number")
+  assert(is_positive_integer(ns), "decoration namespace must be a positive integer")
+
+  local rec = get_record(bufnr) or track(bufnr)
+  local tokens = rec.decor_ns[ns] or {}
+  local token = {}
+  tokens[token] = true
+  rec.decor_ns[ns] = tokens
+  return token
+end
+
+-- A window can show an existing writer's buffer as code without taking over its grant.
+---@param bufnr integer
+---@param opts? { role?: string, client?: string }
+---@return table?
+function M._attach_borrow(bufnr, opts)
+  local rec = get_record(bufnr)
+  if rec and rec.owned then
+    return nil
+  end
+  if rec and rec.mode == "lent_display" then
+    borrow_guard_ns = borrow_guard_ns or api.nvim_create_namespace("")
+    return M.attach_decor(bufnr, borrow_guard_ns)
+  end
+  return M.attach(bufnr, "borrowed_readonly", opts)
+end
+
+---@param winid integer
+---@param is_expected_buffer? fun(bufnr: integer): boolean
+function M._track_window(winid, is_expected_buffer)
+  window_bindings[winid] = is_expected_buffer
+end
+
+-- Non-nested autocmds can switch buffers without firing a second enter event.
+---@param bufnr integer
+---@return boolean
+function M._pending_borrow(bufnr)
+  for winid, is_expected_buffer in pairs(window_bindings) do
+    if
+      not is_expected_buffer(bufnr)
+      and api.nvim_win_is_valid(winid)
+      and api.nvim_win_get_buf(winid) == bufnr
+    then
+      return true
+    end
+  end
+  return false
+end
+
+---@param bufnr integer
+---@return BufferOwnership?
+function M.record(bufnr)
+  return clone_record(get_record(resolve_bufnr_readonly(bufnr)))
+end
+
+local function release_decor(rec, token)
+  for ns, tokens in pairs(rec.decor_ns) do
+    if tokens[token] then
+      tokens[token] = nil
+      if next(tokens) == nil then
+        rec.decor_ns[ns] = nil
+      end
+      return true
+    end
+  end
+  return false
+end
+
+---@param bufnr integer
+---@param token table
+function M.detach(bufnr, token)
+  bufnr = resolve_bufnr(bufnr)
+  local rec = get_record(bufnr)
+  if not rec or type(token) ~= "table" then
+    return
+  end
+
+  if rawequal(rec.writer_token, token) then
+    rec.writer_token = nil
+    rec.text_writer = nil
+  elseif rec.borrow_tokens[token] then
+    rec.borrow_tokens[token] = nil
+  elseif not release_decor(rec, token) then
+    return
+  end
+
+  if rec.owned or rec.writer_token or next(rec.borrow_tokens) then
+    return
+  end
+  if next(rec.decor_ns) then
+    rec.mode = nil
+    rec.role = nil
+    rec.client = nil
+  else
+    untrack(bufnr)
+  end
+end
+
+---@param bufnr integer
+function M.destroy(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  local entry = tracked[bufnr]
+  if not entry or not entry.record or not entry.record.owned then
+    return
+  end
+  local rec = entry.record
+  local prev_modifiable = vim.bo[bufnr].modifiable
+
+  -- Hide record before mutating options or deleting so OptionSet/teardown handlers cannot re-enter.
+  entry.record = nil
+  if rec.mode == "owned_editable" then
+    local lock_ok, lock_err = pcall(function()
+      vim.bo[bufnr].modifiable = false
+    end)
+    if not lock_ok then
+      if api.nvim_buf_is_valid(bufnr) then
+        entry.record = rec
+      else
+        tracked[bufnr] = nil
+        pcall(api.nvim_del_autocmd, entry.wipeout)
+      end
+      error(lock_err, 0)
+    end
+    if not api.nvim_buf_is_valid(bufnr) then
+      tracked[bufnr] = nil
+      pcall(api.nvim_del_autocmd, entry.wipeout)
+      return
+    end
+  end
+  local ok, err = pcall(api.nvim_buf_delete, bufnr, { force = true })
+  if not ok or api.nvim_buf_is_valid(bufnr) then
+    if api.nvim_buf_is_valid(bufnr) then
+      entry.record = rec
+      if rec.mode == "owned_editable" then
+        pcall(function()
+          vim.bo[bufnr].modifiable = prev_modifiable
+        end)
+      end
+    else
+      tracked[bufnr] = nil
+      pcall(api.nvim_del_autocmd, entry.wipeout)
+    end
+    error(ok and "failed to delete owned buffer" or err, 0)
+  end
+  tracked[bufnr] = nil
+  pcall(api.nvim_del_autocmd, entry.wipeout)
+end
+
+---@param bufnr integer
+---@param locked boolean
+function M.set_editable_locked(bufnr, locked)
+  bufnr = resolve_bufnr(bufnr)
+  local rec = get_record(bufnr)
+  if rec and rec.owned and rec.mode == "owned_editable" then
+    vim.bo[bufnr].modifiable = not locked
+  end
+end
+
+local function sync_undo(bufnr)
+  if api.nvim_buf_is_loaded(bufnr) then
+    api.nvim_buf_call(bufnr, function()
+      vim.cmd("noautocmd let &l:undolevels = &l:undolevels")
+    end)
+  end
+end
+
+---Group a lent display update separately from the caller's undo blocks.
+---@param bufnr integer
+---@param fn function
+function M.with_undo_preserved(bufnr, fn)
+  bufnr = assert(resolve_bufnr(bufnr), "invalid buffer number")
+  local rec = get_record(bufnr)
+  if not rec or rec.mode ~= "lent_display" then
+    return fn()
+  end
+
+  local function finish(ok, ...)
+    sync_undo(bufnr)
+    if not ok then
+      error((...), 0)
+    end
+    return ...
+  end
+
+  -- Assigning the local option to itself closes the undo block without clearing history.
+  sync_undo(bufnr)
+  return finish(pcall(fn))
+end
+
+---Write raw text to a register, defaulting to the unnamed register.
+---@param text string
+---@param opts? { register?: string, regtype?: string }
+function M.yank(text, opts)
+  assert(type(text) == "string", "yank text must be a string")
+  assert(opts == nil or type(opts) == "table", "yank options must be a table")
+
+  opts = opts or {}
+  local register = opts.register
+  local regtype = "c"
+  if register == nil then
+    register = '"'
+  else
+    assert(
+      type(register) == "string" and #register == 1 and register:match('^[a-zA-Z0-9"@*+_/=#%-]$'),
+      "yank register must be a single writable register name"
+    )
+    regtype = opts.regtype or "c"
+  end
+
+  local contents = text
+  if text:find("%z") then
+    -- Neovim represents embedded NULs as newlines within register-list entries.
+    local lines = vim.split(text, "\n", { plain = true, trimempty = false })
+    for index, line in ipairs(lines) do
+      lines[index] = line:gsub("%z", "\n")
+    end
+    contents = lines
+  end
+
+  -- setreg() bypasses 'clipboard' redirection for unnamed writes.
+  assert(vim.fn.setreg(register, contents, regtype) == 0, "failed to write yank register")
+end
+
+return M
