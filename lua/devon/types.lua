@@ -1,0 +1,282 @@
+---@meta
+
+---@alias DevonHl string | string[]
+---@alias DevonFragment string | { [1]: string, [2]?: DevonHl, id?: string, action?: string }
+---@alias DevonTitle string | DevonFragment[]
+---@alias DevonPos "left" | "center" | "right"
+---@alias DevonSize number | "auto" | { ratio?: number, cells?: integer, min?: integer, max?: integer }
+---@alias DevonHlSpec string | vim.api.keyset.highlight -- string = link
+---@alias DevonHighlights table<string, DevonHlSpec> | fun(ctx: DevonThemeCtx): table<string, DevonHlSpec>
+---@alias DevonIconsSpec "ascii" | "unicode" | "nerd" | (table<string, string> & { preset?: "ascii" | "unicode" | "nerd" })
+---@alias DevonCellSpec string | { text: string, hl?: DevonHl, align?: "left" | "right", match?: integer[] }
+---@alias DevonStateKind "ready" | "loading" | "empty" | "error"
+---@alias DevonAttachmentMode "owned_display" | "owned_editable" | "lent_display" | "borrowed_readonly"
+---@alias DevonPaneRef { layout: DevonLayout, pane: string }
+---@alias DevonAnchor integer | DevonPaneRef
+
+---@class DevonThemeCtx
+---@field get fun(name: string): vim.api.keyset.get_hl_info -- nvim_get_hl(0, { name = name, link = false })
+---@field truecolor boolean                                 -- vim.o.termguicolors
+---@field background "dark" | "light"
+---@field colors_name? string
+
+---@class DevonStyle -- Unified appearance & sizing mixin accepted by windows, layouts, panes, and modals
+---@field title? DevonTitle
+---@field title_pos? DevonPos               -- Modals default "center"; panels default "left"
+---@field border? string | table            -- Precedence: instance > setup() > read-only vim.o.winborder > "rounded"
+---@field padding? integer                  -- Horizontal only; floats default 1, splits default 0
+---@field width? DevonSize
+---@field height? DevonSize
+---@field icons? DevonIconsSpec             -- Partial merge over resolved host icons
+---@field highlights? table<string, string> -- Per-instance token-name remapping only (no global group mutation)
+---@field zindex_base? integer
+
+---@class DevonSpan
+---@field [1] integer       -- 0-based start_byte (inclusive)
+---@field [2] integer       -- 0-based end_byte (exclusive)
+---@field hl DevonHl
+---@field priority? integer
+
+---@class DevonLine
+---@field text string
+---@field spans DevonSpan[]
+---@field id? string        -- Optional stable backend ID mapped to this row
+---@field depth? integer
+---@field meta? table       -- Optional column/region metadata for ctx.col_id
+
+---@class DevonDoc
+---@field lines DevonLine[]
+
+---@class DevonSelectionSource
+---@field id_at fun(row: integer): string | nil
+---@field item_at? fun(row: integer): any
+---@field col_at? fun(row: integer, byte_col: integer): string | nil
+---@field ids_in_range? fun(l1: integer, l2: integer): string[] -- 1-based inclusive
+---@field marked_ids? fun(): string[]
+
+---@class DevonAttachmentContext
+---@field pane string
+---@field bufnr integer
+---@field winid? integer          -- nil while pane is hidden
+---@field generation integer
+---@field on_dispose fun(fn: fun()): fun()
+
+---@class DevonWidget -- Stable protocol for built-in and custom caller-mounted pane widgets
+---@field attach fun(self: DevonWidget, ctx: DevonAttachmentContext)
+---@field detach fun(self: DevonWidget)
+---@field on_resize? fun(self: DevonWidget, ctx: DevonAttachmentContext)
+---@field selection_source? fun(self: DevonWidget): DevonSelectionSource | nil
+---@field destroy fun(self: DevonWidget)
+
+---@class DevonCancelToken
+---@field cancel fun(self: DevonCancelToken)
+---@field is_cancelled fun(self: DevonCancelToken): boolean
+---@field on_cancel fun(self: DevonCancelToken, fn: fun()): fun() -- returns unsubscribe
+
+---@class DevonGuard
+---@field next fun(self: DevonGuard, scope?: string): integer
+---@field is_current fun(self: DevonGuard, token: integer, scope?: string): boolean
+---@field cancel fun(self: DevonGuard, scope?: string)
+
+---@class DevonHandle
+---@field cancel fun(self: DevonHandle)
+---@field close fun(self: DevonHandle)
+---@field is_open fun(self: DevonHandle): boolean
+---@field on fun(self: DevonHandle, event: string, fn: fun(...)): fun() -- returns unsubscribe
+---@field update fun(self: DevonHandle, patch: table)
+
+---@class DevonConfirmHandle: DevonHandle
+---@field mark_stale fun(self: DevonConfirmHandle, reason?: string)
+
+---@class DevonColumnSpec
+---@field id string
+---@field title string
+---@field width? integer          -- Fixed display cells; auto-sized up to max_width when omitted
+---@field max_width? integer      -- Upper bound for auto-sized display width
+---@field min_width? integer      -- Default min(4, title width); numeric right-aligned columns typically 5–7
+---@field priority? integer       -- Higher survives longer on narrow screens; first column is implicitly required
+---@field flex? number            -- Share of leftover width; default 0 (primary label column: 1)
+---@field align? "left" | "right" -- Default "left"
+
+---@class DevonRowSpec
+---@field id string                        -- Unique stable row ID within table (duplicate errors)
+---@field cells table<string, DevonCellSpec>
+---@field hl? DevonHl                      -- Optional row base highlight
+---@field data? any                        -- Opaque caller payload exposed via ctx.item / widget:get(id)
+
+---@class DevonTreeNode
+---@field id string               -- Unique stable ID across the tree (prefer "group/node" if shared)
+---@field label string            -- Primary display text
+---@field section? boolean        -- Renders as a collapsible section header (Candidate)
+---@field children? DevonTreeNode[]
+---@field has_children? boolean   -- Enables lazy loading via on_expand
+---@field expanded? boolean       -- Initial expansion state on first appearance (default false)
+---@field columns? table<string, DevonCellSpec> -- Optional right-aligned real-text columns (v0.2.0 Committed)
+---@field hl? DevonHl
+---@field data? any               -- Opaque caller payload exposed via ctx.item / widget:get(id)
+
+---@class DevonTreeNodePatch
+---@field label? string
+---@field columns? table<string, DevonCellSpec>
+---@field hl? DevonHl
+---@field data? any
+
+---@class DevonActionCtx
+---@field id? string
+---@field ids? string[]
+---@field item? any
+---@field col_id? string
+---@field count integer           -- vim.v.count
+---@field pane? string
+---@field bufnr integer
+---@field winid integer
+---@field widget? DevonWidget
+---@field layout? DevonLayout
+
+---@class DevonActionSpec
+---@field key string
+---@field mode? string | string[] -- Default "n"; batch actions may declare "x"
+---@field desc string
+---@field fn fun(ctx: DevonActionCtx)
+---@field nowait? boolean         -- Default false (prevents shadowing multi-key maps like gg / g?)
+---@field visible? boolean        -- Show in compact chrome footer/winbar (default true)
+
+---@class DevonActionsHandle
+---@field detach fun(self: DevonActionsHandle)
+---@field open_help fun(self: DevonActionsHandle): DevonWin
+
+---@class DevonWin
+---@field open fun(self: DevonWin): integer | nil
+---@field hide fun(self: DevonWin): boolean
+---@field show fun(self: DevonWin): boolean
+---@field close fun(self: DevonWin)
+---@field update fun(self: DevonWin, cfg: table)
+---@field set_buf fun(self: DevonWin, bufnr: integer, opts?: { attachment?: DevonAttachmentMode }): boolean
+---@field focus fun(self: DevonWin): boolean
+---@field is_open fun(self: DevonWin): boolean
+---@field bufnr fun(self: DevonWin): integer
+---@field winid fun(self: DevonWin): integer | nil
+---@field set_chrome fun(self: DevonWin, slot: "left" | "center" | "right", fragments: DevonFragment[] | nil)
+---@field scroll fun(self: DevonWin, delta: integer)
+---@field destroy fun(self: DevonWin)
+
+---@class DevonWinOpts: DevonStyle
+---@field role? string            -- Built-in presets: "panel" | "detail" | "prompt" | "confirm" | "select" | "help" | "composer" | "code"
+---@field position? "left" | "right" | "above" | "below"
+---@field relative? "editor" | "win" | "cursor"
+---@field bufnr? integer          -- Creates an owned scratch buffer when omitted
+---@field attachment? DevonAttachmentMode
+---@field filetype? string        -- Optional filetype override (b:devon_role / b:devon_client always set)
+---@field client? string          -- Client namespace for close_all({ client = ... })
+---@field enter? boolean          -- Focus on open (default true)
+---@field win_opts? table | "inherit" -- "inherit" applies no baseline UI win_opts or winfixbuf (default for role="code")
+---@field anchor? DevonAnchor
+---@field owner? DevonPaneRef     -- Alias for anchor
+---@field owner_win? integer      -- Alias for anchor
+---@field on_close? fun()
+
+---@class DevonPane
+---@field name string
+---@field bufnr fun(self: DevonPane): integer
+---@field winid fun(self: DevonPane): integer | nil
+---@field is_visible fun(self: DevonPane): boolean
+---@field set_buf fun(self: DevonPane, bufnr: integer, opts?: { attachment?: DevonAttachmentMode }): boolean
+---@field mount fun(self: DevonPane, widget: DevonWidget)
+---@field focus fun(self: DevonPane): boolean
+---@field scroll fun(self: DevonPane, delta: integer)
+---@field set_chrome fun(self: DevonPane, slot: "left" | "center" | "right", fragments: DevonFragment[] | nil)
+
+---@class DevonPaneSpec: DevonStyle
+---@field name string
+---@field role? string            -- Default "panel"; use "code" for borrowed code/diff buffers
+---@field size? DevonSize         -- Split-axis clamped size (overrides inherited width/height on split axis); size.min drives auto orientation breakpoints
+---@field collapse_priority? integer
+---@field bufnr? integer          -- Creates an owned scratch buffer when omitted
+---@field attachment? DevonAttachmentMode
+---@field widget? DevonWidget     -- Optional widget auto-mounted into this pane
+---@field actions? DevonActionSpec[]
+
+---@class DevonLayout
+---@field open fun(self: DevonLayout): boolean
+---@field close fun(self: DevonLayout)
+---@field destroy fun(self: DevonLayout)
+---@field is_open fun(self: DevonLayout): boolean
+---@field pane fun(self: DevonLayout, name: string): DevonPane | nil
+---@field winid fun(self: DevonLayout, name: string): integer | nil
+---@field focus fun(self: DevonLayout, name: string): boolean
+---@field orientation fun(self: DevonLayout): "horizontal" | "vertical" | "single"
+---@field switch_pane fun(self: DevonLayout, name: string)
+---@field cycle_pane fun(self: DevonLayout, step?: integer)
+---@field toggle_zoom fun(self: DevonLayout, name?: string) -- v0.2.0 Committed
+---@field on fun(self: DevonLayout, event: string, fn: fun(...)): fun()
+
+---@class DevonLayoutSpec: DevonStyle
+---@field mode "float" | "split"  -- Dedicated tabpage uses documented :tabnew + split recipe
+---@field position? "left" | "right" | "above" | "below"
+---@field client? string          -- Client namespace for close_all({ client = ... })
+---@field panes? DevonPaneSpec[]  -- 2-pane (v0.1.0) / 3-pane (v0.2.0) pane list
+---@field root? table             -- Reserved key for nested boxes (errors cleanly in v0.1.0 until v0.2.0)
+---@field orientation? "auto" | "horizontal" | "vertical" | "single" -- Default "auto"
+---@field breakpoints? { horizontal?: { cols?: integer, lines?: integer }, vertical?: { cols?: integer, lines?: integer } }
+---@field hysteresis? integer     -- Default 4 cells (prevents drag-resize thrashing)
+---@field close_keys? string[]    -- Default { "q" }
+---@field on_pane_rebind? fun(pane: string, winid: integer | nil)
+---@field on_close? fun()
+
+---@class DevonPromptOpts: DevonStyle
+---@field prompt? string
+---@field default? string
+---@field pane? DevonPane         -- Embed into a layout pane instead of opening a float
+---@field anchor? DevonAnchor
+---@field owner? DevonPaneRef     -- Alias for anchor
+---@field owner_win? integer      -- Alias for anchor
+---@field on_change? fun(val: string)
+---@field debounce_ms? integer
+---@field esc_behavior? "cancel" | "normal" -- Default "cancel"
+---@field join_newlines? string   -- Default " " (applied on commit without trimming whitespace)
+---@field client? string
+
+---@class DevonPreviewSpec
+---@field lines? string[]
+---@field doc? DevonDoc
+---@field bufnr? integer          -- Borrowed read-only display; never mutates modifiable/filetype
+---@field filetype? string        -- Applied only to Devon-owned scratch preview buffers
+
+---@class DevonConfirmOpts: DevonStyle
+---@field title DevonTitle
+---@field message? string | DevonFragment[]
+---@field confirm_label? string
+---@field cancel_label? string
+---@field anchor? DevonAnchor
+---@field owner? DevonPaneRef     -- Alias for anchor
+---@field owner_win? integer      -- Alias for anchor
+---@field cancel_on? DevonCancelToken
+---@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Optional sugar over widget events
+---@field preview? DevonPreviewSpec
+---@field arm_delay_ms? integer   -- Optional confirmation arm delay
+---@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer)
+---@field client? string
+
+---@class DevonStatusItem
+---@field key string
+---@field text string
+---@field level integer
+---@field done boolean
+---@field updated_at integer      -- Monotonic timestamp (ms)
+---@field status? "running" | "success" | "failed" | "cancel" -- Neovim 0.12-aligned
+---@field percent? integer        -- 0..100 when determinate
+---@field title? string
+---@field source? string
+
+---@class DevonKvItem
+---@field label string
+---@field value string | DevonFragment[]
+---@field badge? { text: string, hl?: DevonHl } -- Dual-encoded badge, e.g., { text = "[stale]", hl = "DevonStale" }
+
+---@class DevonSelectItem
+---@field id string
+---@field label string | DevonFragment[]
+---@field desc? string
+---@field disabled? boolean
+
+return {}
