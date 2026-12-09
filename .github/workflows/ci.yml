@@ -502,6 +502,35 @@ jobs:
             exit 1
           }
 
+          ci_uid=$(id -u)
+          ci_gid=$(id -g)
+          if unshare -rn true >/dev/null 2>&1; then
+            offline_mode=userns
+          elif command -v sudo >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 \
+            && [ "$(sudo -n unshare -n -- setpriv --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- id -u 2>/dev/null || :)" = "$ci_uid" ]; then
+            offline_mode=sudo-netns
+          else
+            printf '%s\n' 'devon.nvim: offline network namespace isolation unavailable; refusing to skip offline network isolation.' >&2
+            exit 1
+          fi
+          printf 'devon.nvim: offline network isolation mode: %s\n' "$offline_mode"
+
+          run_offline() {
+            limit_sec=$1
+            shift
+            case "$offline_mode" in
+              userns)
+                timeout -k 5 "$limit_sec" unshare -rn -- "$@"
+                ;;
+              sudo-netns)
+                sudo -n unshare -n -- setpriv \
+                  --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- \
+                  env "HOME=$HOME" "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-C.UTF-8}" \
+                  timeout -k 5 "$limit_sec" "$@"
+                ;;
+            esac
+          }
+
           scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-nvim-ci.XXXXXX")
           trap 'rm -rf "$scratch"' EXIT
 
@@ -639,12 +668,7 @@ jobs:
           vim.api.nvim_buf_delete(buf, { force = true })
           LUA
 
-            if unshare -rn true >/dev/null 2>&1; then
-              timeout -k 5 30 unshare -rn -- "$nvim_bin" --headless -u NONE -i NONE --noplugin \
-                -l "$scratch/smoke_require.lua"
-              NVIM_BIN="$nvim_bin" timeout -k 5 120 unshare -rn -- sh tests/run.sh
-            else
-              printf '%s\n' 'devon.nvim: unshare -rn unavailable; refusing to skip offline network isolation.' >&2
-              exit 1
-            fi
+            run_offline 30 "$nvim_bin" --headless -u NONE -i NONE --noplugin \
+              -l "$scratch/smoke_require.lua"
+            run_offline 120 env "NVIM_BIN=$nvim_bin" sh tests/run.sh
           done
