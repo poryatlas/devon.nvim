@@ -1,0 +1,729 @@
+local api, fn = vim.api, vim.fn
+local cases = {}
+
+local canonical_tokens = {
+  "DevonNormal",
+  "DevonBorder",
+  "DevonBorderActive",
+  "DevonTitle",
+  "DevonTitleActive",
+  "DevonFooter",
+  "DevonCursorLine",
+  "DevonHeader",
+  "DevonAccent",
+  "DevonKey",
+  "DevonDim",
+  "DevonMatch",
+  "DevonOk",
+  "DevonWarn",
+  "DevonError",
+  "DevonInfo",
+  "DevonMuted",
+  "DevonStale",
+  "DevonUnknown",
+  "DevonEstimated",
+  "DevonMark",
+}
+
+local function expect(expected, actual, label)
+  if not vim.deep_equal(expected, actual) then
+    error(
+      ("%s\nexpected %s\nactual   %s"):format(label, vim.inspect(expected), vim.inspect(actual)),
+      2
+    )
+  end
+end
+
+local function contains(value, text, label)
+  assert(value:find(text, 1, true), ("%s missing %q in %q"):format(label, text, value))
+end
+
+local function doc(text)
+  return { lines = { { text = text, spans = { { 0, #text, hl = "DevonAccent" } } } } }
+end
+
+local function screen_text(grid)
+  return table.concat(grid.lines, "\n")
+end
+
+local function live_handle_count()
+  local count = 0
+  vim.uv.walk(function()
+    count = count + 1
+  end)
+  return count
+end
+
+function cases.experimental_gate_and_load_purity()
+  local autocmds = api.nvim_get_autocmds({})
+  local function ui_state()
+    return {
+      winborder = vim.o.winborder,
+      mouse = vim.o.mouse,
+      clipboard = vim.o.clipboard,
+      input = vim.ui.input,
+      select = vim.ui.select,
+      notify = vim.notify,
+    }
+  end
+  local ui_before, handles_before = ui_state(), live_handle_count()
+  local function expect_pristine(stage)
+    for _, name in ipairs(canonical_tokens) do
+      expect(0, fn.hlexists(name), stage .. " highlight " .. name)
+    end
+    expect({}, fn.getcompletion("Devon", "highlight"), stage .. " Devon highlight names")
+    expect(autocmds, api.nvim_get_autocmds({}), stage .. " autocmds")
+    expect(ui_before, ui_state(), stage .. " global UI options and hooks")
+    expect(handles_before, live_handle_count(), stage .. " live libuv handles")
+  end
+
+  expect_pristine("fresh editor")
+  local devon = require("devon")
+  expect(true, devon.has("testing"), "testing capability")
+  expect(true, devon.has("testing.grid"), "testing.grid capability")
+  expect(nil, next(devon.features.stable), "stable capabilities are empty")
+  expect({
+    render = true,
+    buf = true,
+    guard = true,
+    win = true,
+    layout = true,
+    chrome = true,
+    actions = true,
+    testing = true,
+    ["testing.grid"] = true,
+  }, devon.features.experimental, "experimental capabilities")
+  expect(nil, package.loaded["devon.testing"], "capability checks leave testing lazy")
+  expect_pristine("entrypoint and capability checks")
+
+  local testing = require("devon.testing")
+  expect_pristine("require devon.testing")
+  expect({}, testing.count_hl_groups(), "testing finds no defined Devon groups")
+  expect_pristine("count_hl_groups")
+  expect(testing, devon.testing, "entrypoint exposes the testing module")
+  expect_pristine("testing export")
+end
+
+function cases.count_hl_groups_with_fuzzy_completion()
+  local testing = require("devon.testing")
+  api.nvim_set_hl(0, "devonaccent", { fg = 0xF0F0F0, ctermfg = 15 })
+  vim.opt.wildoptions:append("fuzzy")
+  expect(1, fn.hlexists("DevonAccent"), "the mixed-case lookup finds the predefined highlight")
+  expect({ devonaccent = true }, testing.count_hl_groups(), "default prefix keeps Neovim spelling")
+  expect(
+    { devonaccent = true },
+    testing.count_hl_groups("dEvOnAcc"),
+    "explicit prefix matches case-insensitively"
+  )
+  expect({}, testing.count_hl_groups("DevonMissing"), "unknown prefix has no matches")
+  expect(0, fn.hlexists("DevonMissing"), "snapshot creates no highlight names")
+
+  require("devon").setup()
+  local expected = {}
+  for _, name in ipairs(canonical_tokens) do
+    expected[name == "DevonAccent" and "devonaccent" or name] = true
+  end
+  expect(expected, testing.count_hl_groups(), "snapshot includes all canonical highlights")
+end
+
+local grid_border = { "+", "-", "+", "|", "+", "-", "+", "|" }
+
+function cases.grid_after_size_restore()
+  local devon, testing = require("devon"), require("devon.testing")
+  testing.with_size(120, 40, function()
+    local layout = devon.layout.new({
+      mode = "float",
+      border = grid_border,
+      panes = {
+        { name = "primary", title = "Primary resize pane" },
+        { name = "detail", role = "detail", title = "Detail resize pane" },
+      },
+    })
+    assert(layout:open(), "resize fixture opens")
+    expect("horizontal", layout:orientation(), "original orientation")
+    expect(true, layout:pane("detail"):is_visible(), "detail starts visible")
+
+    testing.with_size(40, 12, function()
+      expect("single", layout:orientation(), "narrow orientation")
+      expect(false, layout:pane("detail"):is_visible(), "narrow layout hides detail")
+      local narrow = testing.grid()
+      expect(40, narrow.width, "narrow grid width")
+      local screen = screen_text(narrow)
+      contains(screen, "Primary resize pane", "narrow grid primary pane")
+      assert(not screen:find("Detail resize pane", 1, true), "narrow grid contains detail")
+    end)
+
+    local restored = testing.grid()
+    expect({ 120, 40 }, { restored.width, restored.height }, "restored grid dimensions")
+    local screen = screen_text(restored)
+    contains(screen, "Primary resize pane", "restored grid primary pane")
+    contains(screen, "Detail resize pane", "restored grid detail pane")
+    layout:destroy()
+  end)
+end
+
+function cases.grid_resolution_matrix()
+  local devon, testing = require("devon"), require("devon.testing")
+  local ns = api.nvim_create_namespace("")
+  local panes = {
+    { name = "primary", title = "Primary grid title with a narrow-screen cutoff" },
+    { name = "detail", role = "detail", title = "Detail grid title" },
+  }
+
+  for _, size in ipairs({
+    { 40, 12, "single" },
+    { 60, 20, "vertical" },
+    { 80, 24, "vertical" },
+    { 70, 55, "vertical" },
+    { 120, 40, "horizontal" },
+    { 220, 65, "horizontal" },
+    { 320, 80, "horizontal" },
+  }) do
+    local cols, lines, orientation = unpack(size)
+    local label = ("%dx%d"):format(cols, lines)
+    testing.with_size(cols, lines, function()
+      local layout = devon.layout.new({
+        mode = "float",
+        border = grid_border,
+        -- A 20-row screen reserves one row for the command line.
+        breakpoints = { vertical = { lines = 19 } },
+        panes = panes,
+      })
+      for _, spec in ipairs(panes) do
+        local pane = layout:pane(spec.name)
+        local bufnr = pane:bufnr()
+        local token = devon.buf.attach(bufnr, "owned_display", { ns = ns })
+        devon.render.apply(bufnr, ns, doc(spec.name .. " rendered cell"))
+        devon.buf.detach(bufnr, token)
+        pane:set_chrome("right", { { spec.name .. " footer", "DevonFooter" } })
+      end
+
+      assert(layout:open(), label .. " layout opens")
+      local g1 = testing.grid({ cells = true })
+      local g2 = testing.grid({ cells = true })
+      expect(cols, g1.width, label .. " grid width")
+      expect(lines, g1.height, label .. " grid height")
+      expect(lines, #g1.lines, label .. " grid row count")
+      assert(vim.deep_equal(g1, g2), label .. " consecutive grid captures differ")
+      expect(orientation, layout:orientation(), label .. " orientation")
+      expect(
+        orientation ~= "single",
+        layout:pane("detail"):is_visible(),
+        label .. " detail visibility"
+      )
+      assert(layout:pane("primary"):is_visible(), label .. " primary pane is visible")
+      if orientation == "horizontal" then
+        local primary = api.nvim_win_get_config(assert(layout:winid("primary")))
+        local detail = api.nvim_win_get_config(assert(layout:winid("detail")))
+        assert(primary.col < detail.col, label .. " primary pane is left of detail")
+      end
+
+      for _, spec in ipairs(panes) do
+        local winid = layout:winid(spec.name)
+        if winid then
+          local pane_label = label .. " " .. spec.name
+          local cfg = api.nvim_win_get_config(winid)
+          expect("editor", cfg.relative, pane_label .. " is an editor-relative float")
+          local function pane_cells(row)
+            return table.concat(g1.cells[row], "", cfg.col + 1, cfg.col + cfg.width + 2)
+          end
+
+          local title = spec.title
+          if orientation == "single" then
+            title = title:sub(1, cfg.width - 1) .. ">"
+          end
+          expect(
+            "+" .. title .. string.rep("-", cfg.width - #title) .. "+",
+            pane_cells(cfg.row + 1),
+            pane_label .. " title and top border cells"
+          )
+
+          local text = spec.name .. " rendered cell"
+          expect(
+            "|" .. text .. string.rep(" ", cfg.width - #text) .. "|",
+            pane_cells(cfg.row + 2),
+            pane_label .. " body cells and vertical edges"
+          )
+          local footer = spec.name .. " footer"
+          expect(
+            "+" .. string.rep("-", cfg.width - #footer) .. footer .. "+",
+            pane_cells(cfg.row + cfg.height + 2),
+            pane_label .. " footer and bottom border cells"
+          )
+        end
+      end
+      layout:destroy()
+    end)
+  end
+end
+
+function cases.grid_wide_combining_and_spaces()
+  local devon, testing = require("devon"), require("devon.testing")
+  local text = "B界e\u{0301}  Z"
+  local popup = devon.popup({ border = grid_border, width = 30, height = 4 })
+  local bufnr, ns = popup:bufnr(), api.nvim_create_namespace("")
+  local token = devon.buf.attach(bufnr, "owned_display", { ns = ns })
+  devon.render.apply(bufnr, ns, doc(text))
+  assert(popup:open(), "wide character fixture opens")
+  contains(screen_text(testing.grid()), text, "wide, combining and space cells")
+  devon.buf.detach(bufnr, token)
+  popup:destroy()
+end
+
+function cases.with_size_restores_after_error()
+  local testing = require("devon.testing")
+  local orig_cols, orig_lines = vim.o.columns, vim.o.lines
+  local ok, err = pcall(testing.with_size, 50, 15, function()
+    expect(50, vim.o.columns, "temporary columns")
+    expect(15, vim.o.lines, "temporary lines")
+    error("boom")
+  end)
+  expect(false, ok, "with_size propagates callback errors")
+  contains(tostring(err), "boom", "with_size error")
+  expect(orig_cols, vim.o.columns, "columns restored after error")
+  expect(orig_lines, vim.o.lines, "lines restored after error")
+end
+
+function cases.with_size_propagates_resize_errors()
+  local testing = require("devon.testing")
+  local orig_cols, orig_lines = vim.o.columns, vim.o.lines
+  local cols, lines = orig_cols + 10, orig_lines + 2
+  local entry_error, restore_error, body_error =
+    "entry resize failed", "restore resize failed", "body failed"
+  for _, scenario in ipairs({
+    { entry = entry_error },
+    { restore = restore_error },
+    { entry = entry_error, restore = restore_error },
+    { body = body_error, restore = restore_error },
+  }) do
+    local errors = { [cols] = scenario.entry, [orig_cols] = scenario.restore }
+    local sizes, body_ran = {}, false
+    local id = api.nvim_create_autocmd("VimResized", {
+      callback = function()
+        sizes[#sizes + 1] = { vim.o.columns, vim.o.lines }
+        local message = errors[vim.o.columns]
+        if message then
+          error(message)
+        end
+      end,
+    })
+    local ok, err = pcall(testing.with_size, cols, lines, function()
+      body_ran = true
+      if scenario.body then
+        error(scenario.body)
+      end
+    end)
+    api.nvim_del_autocmd(id)
+
+    expect(false, ok, "with_size propagates resize or body errors")
+    contains(tostring(err), scenario.entry or scenario.body or scenario.restore, "with_size error")
+    expect(scenario.entry == nil, body_ran, "body runs after a successful entry resize")
+    expect(
+      { { cols, lines }, { orig_cols, orig_lines } },
+      sizes,
+      "resize events receive both sizes"
+    )
+    expect({ orig_cols, orig_lines }, { vim.o.columns, vim.o.lines }, "dimensions after failure")
+  end
+end
+
+function cases.buffer_extmarks_and_autocmd_snapshots()
+  local testing = require("devon.testing")
+  require("devon").setup()
+  local bufnr, ns = api.nvim_create_buf(false, true), api.nvim_create_namespace("")
+  local lines = { "B界c", "later row" }
+  api.nvim_buf_set_lines(bufnr, 0, -1, true, lines)
+  expect(lines, testing.buffer_lines(bufnr), "buffer snapshot preserves live lines")
+
+  -- Insert late rows and columns first so IDs and positions sort differently.
+  api.nvim_buf_set_extmark(bufnr, ns, 1, 1, { end_col = 5, hl_group = "DevonKey", priority = 95 })
+  api.nvim_buf_set_extmark(bufnr, ns, 0, 4, {
+    end_col = 5,
+    hl_group = { "DevonDim", "DevonAccent" },
+    priority = 4096,
+  })
+  api.nvim_buf_set_extmark(bufnr, ns, 0, 1, { end_col = 4, hl_group = "DevonInfo", priority = 80 })
+  local marks = testing.extmarks(bufnr, ns)
+  expect({
+    { row = 0, start_col = 1, end_col = 4, hl_group = "DevonInfo", priority = 80 },
+    { row = 0, start_col = 4, end_col = 5, hl_group = "DevonAccent", priority = 4096 },
+    { row = 1, start_col = 1, end_col = 5, hl_group = "DevonKey", priority = 95 },
+  }, marks, "extmarks are sorted by row and byte column and show the last stacked group")
+  expect(marks, testing.extmarks(bufnr, ns), "repeated extmark snapshots agree")
+
+  local function coincident_marks(groups)
+    local tie_ns = api.nvim_create_namespace("")
+    for _, group in ipairs(groups) do
+      api.nvim_buf_set_extmark(
+        bufnr,
+        tie_ns,
+        0,
+        1,
+        { end_col = 4, hl_group = group, priority = 80 }
+      )
+    end
+    return testing.extmarks(bufnr, tie_ns)
+  end
+  local coincident = coincident_marks({ "DevonAccent", "DevonInfo" })
+  expect({
+    { row = 0, start_col = 1, end_col = 4, hl_group = "DevonAccent", priority = 80 },
+    { row = 0, start_col = 1, end_col = 4, hl_group = "DevonInfo", priority = 80 },
+  }, coincident, "coincident extmarks sort by highlight group")
+  expect(
+    coincident,
+    coincident_marks({ "DevonInfo", "DevonAccent" }),
+    "coincident extmark order is independent of insertion IDs"
+  )
+
+  local function nil_vs_zero_end_col(first_is_point)
+    local edge_ns = api.nvim_create_namespace("")
+    local specs = first_is_point
+        and {
+          { hl_group = "Comment" },
+          { end_row = 1, end_col = 0, hl_group = "Comment" },
+        }
+      or {
+        { end_row = 1, end_col = 0, hl_group = "Comment" },
+        { hl_group = "Comment" },
+      }
+    for _, opts in ipairs(specs) do
+      api.nvim_buf_set_extmark(bufnr, edge_ns, 0, 1, opts)
+    end
+    return testing.extmarks(bufnr, edge_ns)
+  end
+  local end_col_marks = nil_vs_zero_end_col(true)
+  expect({
+    { row = 0, start_col = 1, hl_group = "Comment", priority = 4096 },
+    { row = 0, start_col = 1, end_col = 0, hl_group = "Comment", priority = 4096 },
+  }, end_col_marks, "missing end_col sorts distinctly before zero end_col")
+  expect(
+    end_col_marks,
+    nil_vs_zero_end_col(false),
+    "missing vs zero end_col order is independent of insertion IDs"
+  )
+
+  local function nil_vs_zero_priority(first_is_unset)
+    local prio_ns = api.nvim_create_namespace("")
+    local plain = { end_col = 4 }
+    -- Virtual text makes Neovim report priority and keeps hl_group nil in the snapshot.
+    local decorated = { end_col = 4, priority = 0, virt_text = { { "x" } } }
+    local specs = first_is_unset and { plain, decorated } or { decorated, plain }
+    for _, opts in ipairs(specs) do
+      api.nvim_buf_set_extmark(bufnr, prio_ns, 0, 1, opts)
+    end
+    return testing.extmarks(bufnr, prio_ns)
+  end
+  local priority_marks = nil_vs_zero_priority(true)
+  expect({
+    { row = 0, start_col = 1, end_col = 4 },
+    { row = 0, start_col = 1, end_col = 4, priority = 0 },
+  }, priority_marks, "missing priority sorts distinctly before priority zero")
+  expect(
+    priority_marks,
+    nil_vs_zero_priority(false),
+    "missing vs zero priority order is independent of insertion IDs"
+  )
+
+  local before = #api.nvim_get_autocmds({})
+  local filter = { event = "BufEnter", buffer = bufnr }
+  expect(before, testing.count_autocmds(), "native autocmd count")
+  expect(0, testing.count_autocmds(filter), "buffer has no matching autocmds")
+  local id = api.nvim_create_autocmd("BufEnter", { buffer = bufnr, callback = function() end })
+  expect(before + 1, testing.count_autocmds(), "autocmd snapshot includes new autocmd")
+  expect(1, testing.count_autocmds(filter), "autocmd snapshot honors the buffer and event filter")
+  api.nvim_del_autocmd(id)
+  expect(before, testing.count_autocmds(), "autocmd count returns to baseline")
+  api.nvim_buf_delete(bufnr, { force = true })
+end
+
+function cases.fast_event_delivery_and_cleanup()
+  local guard, testing = require("devon").guard, require("devon.testing")
+  local handles_before = live_handle_count()
+  local function expect_cleanup(stage)
+    assert(
+      vim.wait(2000, function()
+        return live_handle_count() == handles_before
+      end, 1),
+      stage .. " left a live libuv handle"
+    )
+  end
+
+  local deliveries = {}
+  testing.run_fast_event(function()
+    expect(true, vim.in_fast_event(), "run_fast_event enters a genuine fast event")
+    guard.schedule(function()
+      deliveries[#deliveries + 1] = vim.in_fast_event()
+    end)
+    expect({}, deliveries, "guard defers delivery until the fast event ends")
+  end)
+  assert(
+    vim.wait(2000, function()
+      return #deliveries > 0
+    end, 1),
+    "fast event did not reach the main loop"
+  )
+  expect({ false }, deliveries, "main-loop delivery runs once outside fast events")
+  expect_cleanup("successful callback")
+
+  local ok, err = pcall(testing.run_fast_event, function()
+    error("fast-boom")
+  end)
+  expect(false, ok, "run_fast_event propagates callback errors")
+  contains(tostring(err), "fast-boom", "run_fast_event error")
+  expect_cleanup("throwing callback")
+end
+
+function cases.fast_event_timeout_cleanup()
+  local testing = require("devon.testing")
+  local handles_before = live_handle_count()
+  local new_async = vim.uv.new_async
+  local reached_late_send = false
+  vim.uv.new_async = function(callback)
+    local handle = assert(new_async(callback))
+    return {
+      send = function()
+        -- The fast-only wait cannot deliver a send queued on the main loop.
+        vim.schedule(function()
+          reached_late_send = true
+          if not handle:is_closing() then
+            assert(handle:send())
+          end
+        end)
+        return 0
+      end,
+      is_closing = function()
+        return handle:is_closing()
+      end,
+      close = function()
+        handle:close()
+      end,
+    }
+  end
+  local deliveries = 0
+  local ok, err = pcall(testing.run_fast_event, function()
+    deliveries = deliveries + 1
+  end, { timeout_ms = 5 })
+  vim.uv.new_async = new_async
+
+  expect(false, ok, "run_fast_event propagates a timeout")
+  contains(tostring(err), "timed out waiting for a fast event", "run_fast_event timeout")
+  assert(
+    vim.wait(2000, function()
+      return reached_late_send and live_handle_count() == handles_before
+    end, 1),
+    "timed-out call left a live libuv handle or a pending send"
+  )
+  expect(0, deliveries, "timed-out callback has no late deliveries")
+end
+
+function cases.preview_widget_buffer_round_trip()
+  local devon, testing = require("devon"), require("devon.testing")
+  testing.with_size(120, 40, function()
+    local user_win = api.nvim_get_current_win()
+    local user_buf = api.nvim_create_buf(true, false)
+    api.nvim_win_set_buf(user_win, user_buf)
+    local opts = vim.bo[user_buf]
+    opts.filetype, opts.shiftwidth, opts.tabstop = "lua", 4, 4
+    local lines = {}
+    for row = 1, 60 do
+      lines[row] = ("-- caller source row %02d"):format(row)
+    end
+    opts.undolevels = -1
+    api.nvim_buf_set_lines(user_buf, 0, -1, true, lines)
+    opts.undolevels = 100
+    vim.cmd.normal({ args = { "ggA -- user edit" }, bang = true })
+    vim.wo[user_win].foldmethod = "manual"
+    vim.cmd("55,58fold")
+    vim.cmd.normal({ args = { "gg" }, bang = true })
+    -- Only the preview can display the caller's text in the layout tab.
+    vim.cmd.tabnew()
+
+    local ns = api.nvim_create_namespace("")
+    api.nvim_buf_set_extmark(user_buf, ns, 0, 0, { end_col = 2, hl_group = "Comment" })
+    local function caller_state()
+      assert(api.nvim_buf_is_valid(user_buf), "caller buffer remains valid")
+      expect(user_buf, api.nvim_win_get_buf(user_win), "caller window retains its buffer")
+      return {
+        lines = api.nvim_buf_get_lines(user_buf, 0, -1, true),
+        changedtick = api.nvim_buf_get_changedtick(user_buf),
+        extmarks = api.nvim_buf_get_extmarks(user_buf, ns, 0, -1, { details = true }),
+        filetype = opts.filetype,
+        shiftwidth = opts.shiftwidth,
+        tabstop = opts.tabstop,
+        modifiable = opts.modifiable,
+        undolevels = opts.undolevels,
+        window = api.nvim_win_call(user_win, function()
+          local undo = fn.undotree()
+          return {
+            undo_seq = undo.seq_cur,
+            undo_entries = undo.entries,
+            foldmethod = vim.wo.foldmethod,
+            closed_fold = { fn.foldclosed(55), fn.foldclosedend(55) },
+            view = fn.winsaveview(),
+          }
+        end),
+      }
+    end
+    local before = caller_state()
+    contains(before.lines[1], "-- user edit", "caller made a real edit before the borrow")
+    assert(before.window.undo_seq > 0, "caller has undo history before the borrow")
+    expect({ 55, 58 }, before.window.closed_fold, "caller has a closed manual fold")
+    expect(nil, devon.buf.record(user_buf), "caller starts with no Devon attachment")
+
+    local layout = devon.layout.new({
+      mode = "float",
+      border = "none",
+      height = 8,
+      panes = {
+        { name = "primary", title = "Items" },
+        { name = "detail", title = "Preview panel", role = "detail" },
+      },
+    })
+    local pane = layout:pane("detail")
+    local primary_buf, owned_buf = layout:pane("primary"):bufnr(), pane:bufnr()
+    local placeholder = "Select an item to preview"
+    local widget, attached = {}, {}
+    local destroyed = 0
+    function widget:attach(ctx)
+      expect("detail", ctx.pane, "widget mounts in the detail pane")
+      expect(ctx.bufnr, api.nvim_win_get_buf(ctx.winid), "widget receives the live buffer binding")
+      attached[#attached + 1] = ctx.bufnr
+      if ctx.bufnr == owned_buf then
+        local token = devon.buf.attach(owned_buf, "owned_display", { ns = ns })
+        ctx.on_dispose(function()
+          devon.buf.detach(owned_buf, token)
+        end)
+        devon.render.apply(owned_buf, ns, doc(placeholder))
+      end
+    end
+    function widget:detach() end
+    function widget:destroy()
+      destroyed = destroyed + 1
+    end
+    function widget:show_source()
+      assert(pane:set_buf(user_buf, { attachment = "borrowed_readonly" }), "borrowed swap succeeds")
+    end
+    function widget:scroll(delta)
+      pane:scroll(delta)
+    end
+    function widget:show_placeholder()
+      assert(pane:set_buf(owned_buf, { attachment = "owned_display" }), "owned swap succeeds")
+    end
+
+    pane:mount(widget)
+    pane:set_chrome("right", { { "Scroll preview", "DevonKey" } })
+    assert(layout:open(), "preview layout opens")
+    local primary_win = assert(layout:winid("primary"))
+    local detail_win = assert(pane:winid())
+    local function expect_owned_preview(stage)
+      expect(owned_buf, pane:bufnr(), stage .. " pane reports its scratch buffer")
+      expect(
+        owned_buf,
+        api.nvim_win_get_buf(detail_win),
+        stage .. " window shows the scratch buffer"
+      )
+      expect(true, vim.wo[detail_win].winfixbuf, stage .. " scratch buffer is pinned")
+      local screen = screen_text(testing.grid())
+      contains(screen, placeholder, stage .. " placeholder cells")
+      contains(screen, "Preview panel", stage .. " winbar title cells")
+      contains(screen, "Scroll preview", stage .. " winbar hint cells")
+      contains(vim.wo[detail_win].winhighlight, "FloatTitle:DevonTitle", stage .. " focus styling")
+    end
+    expect_owned_preview("initial owned preview")
+    local owned_winbar, owned_focus = vim.wo[detail_win].winbar, vim.wo[detail_win].winhighlight
+    expect(primary_win, api.nvim_get_current_win(), "primary has focus before borrowing")
+
+    widget:show_source()
+    expect(primary_win, api.nvim_get_current_win(), "the borrowed swap preserves primary focus")
+    expect(user_buf, pane:bufnr(), "pane reports the borrowed buffer")
+    expect(
+      user_buf,
+      api.nvim_win_get_buf(detail_win),
+      "the detail window shows the borrowed buffer"
+    )
+    expect("borrowed_readonly", devon.buf.record(user_buf).mode, "borrowed ownership mode")
+    expect(false, vim.wo[detail_win].winfixbuf, "borrowed code releases Devon's window pin")
+    expect("", vim.wo[detail_win].winhighlight, "borrowed code releases Devon's focus styling")
+
+    local autocmds_before = testing.count_autocmds()
+    local ok, err = pcall(devon.render.apply, user_buf, ns, doc("Attempted overwrite"))
+    expect(false, ok, "rendering into a borrowed buffer is refused")
+    contains(tostring(err), "does not allow render text writes", "borrowed render error")
+    expect(autocmds_before, testing.count_autocmds(), "refused render adds no autocmds")
+    expect(before, caller_state(), "borrowing and refused render preserve caller state")
+
+    local borrowed_screen = screen_text(testing.grid())
+    local first = api.nvim_win_call(detail_win, fn.winsaveview).topline
+    expect(1, first, "borrowed preview initially starts at the first line")
+    contains(borrowed_screen, before.lines[first], "initial borrowed text cells")
+    widget:scroll(20)
+    expect(primary_win, api.nvim_get_current_win(), "remote scrolling preserves primary focus")
+    local scrolled_screen = screen_text(testing.grid())
+    local scrolled = api.nvim_win_call(detail_win, fn.winsaveview).topline
+    assert(scrolled > first, "remote scroll advances the preview topline")
+    contains(scrolled_screen, before.lines[scrolled], "scrolled preview text cells")
+    assert(not scrolled_screen:find(before.lines[first], 1, true), "first line scrolls out of view")
+    expect(before, caller_state(), "remote scroll preserves the caller's buffer and view")
+
+    widget:show_placeholder()
+    expect(nil, devon.buf.record(user_buf), "restoring the owned binding releases the borrow")
+    expect(before, caller_state(), "restoring the owned binding preserves caller state")
+    expect_owned_preview("restored owned preview")
+    expect(owned_winbar, vim.wo[detail_win].winbar, "owned winbar is restored")
+    expect(owned_focus, vim.wo[detail_win].winhighlight, "owned focus styling is restored")
+    expect(primary_win, api.nvim_get_current_win(), "the owned swap preserves primary focus")
+    expect(
+      { owned_buf, user_buf, owned_buf },
+      attached,
+      "widget receives all three buffer bindings"
+    )
+
+    layout:destroy()
+    expect(1, destroyed, "layout destroys the preview widget once")
+    expect(false, api.nvim_buf_is_valid(primary_buf), "destroy deletes the primary scratch buffer")
+    expect(false, api.nvim_buf_is_valid(owned_buf), "destroy deletes the preview scratch buffer")
+    expect(nil, devon.buf.record(user_buf), "destroy leaves no caller attachment")
+    expect(before, caller_state(), "destroy preserves the caller's buffer and view")
+  end)
+end
+
+if arg[1] then
+  vim.o.runtimepath = assert(arg[2], "child runtimepath required")
+  vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
+  assert(cases[arg[1]], "unknown contract case " .. arg[1])()
+  return
+end
+
+local script = fn.fnamemodify(arg[0], ":p")
+local names = vim.tbl_keys(cases)
+table.sort(names)
+local failures = {}
+for _, name in ipairs(names) do
+  -- Start with clean highlights, windows and event-loop handles in each case.
+  local result = vim
+    .system({
+      vim.v.progpath,
+      "--headless",
+      "-u",
+      "NONE",
+      "-i",
+      "NONE",
+      "-n",
+      "--noplugin",
+      "-l",
+      script,
+      name,
+      vim.o.runtimepath,
+    }, { text = true, timeout = 10000 })
+    :wait()
+  if result.code ~= 0 or result.signal ~= 0 then
+    failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
+      name,
+      result.code,
+      result.signal,
+      result.stdout or "",
+      result.stderr or ""
+    )
+  end
+end
+assert(#failures == 0, "\n" .. table.concat(failures, "\n"))

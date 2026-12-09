@@ -1,0 +1,3097 @@
+local api, fn = vim.api, vim.fn
+local devon
+local cases = {}
+local modes = { "float", "split" }
+
+local function expect(expected, actual, label)
+  if not vim.deep_equal(expected, actual) then
+    error(
+      ("%s\nexpected %s\nactual   %s"):format(label, vim.inspect(expected), vim.inspect(actual)),
+      2
+    )
+  end
+end
+
+local function contains(value, substring, label)
+  assert(value:find(substring, 1, true), label .. " in " .. vim.inspect(value))
+end
+
+local function expect_error(label, work, reason)
+  local ok, err = pcall(work)
+  assert(not ok, label .. " must fail")
+  local diagnostic = tostring(err):lower()
+  contains(diagnostic, reason:lower(), label)
+  return diagnostic
+end
+
+local function with_replacement(target, key, wrap, work)
+  local original = target[key]
+  target[key] = wrap(original)
+  local ok, result = xpcall(work, debug.traceback)
+  target[key] = original
+  if not ok then
+    error(result, 0)
+  end
+  return result
+end
+
+local function scheduled_checkpoint()
+  local reached = false
+  -- A check handle lets coalescers waiting on the next idle phase enqueue their work first.
+  local check = assert(vim.uv.new_check())
+  assert(check:start(function()
+    check:stop()
+    check:close()
+    vim.schedule(function()
+      reached = true
+    end)
+  end))
+  assert(
+    vim.wait(2000, function()
+      return reached
+    end, 1),
+    "scheduled checkpoint did not run"
+  )
+  expect("", vim.v.errmsg, "scheduled work has no editor errors")
+end
+
+local function keys(sequence)
+  api.nvim_feedkeys(api.nvim_replace_termcodes(sequence, true, false, true), "mx", false)
+end
+
+local function mapping(bufnr, key, mode)
+  return api.nvim_buf_call(bufnr, function()
+    return fn.maparg(key, mode or "n", false, true)
+  end)
+end
+
+local function lines(bufnr)
+  return api.nvim_buf_get_lines(bufnr, 0, -1, true)
+end
+
+local function row_text(count)
+  local contents = {}
+  for row = 1, count do
+    contents[row] = ("row %02d content"):format(row)
+  end
+  return contents
+end
+
+local function code_buffer(contents)
+  local bufnr = api.nvim_create_buf(false, false)
+  api.nvim_buf_set_lines(bufnr, 0, -1, true, contents or { "caller code" })
+  vim.bo[bufnr].filetype = "lua"
+  vim.bo[bufnr].modified = false
+  return bufnr
+end
+
+local function expect_render_denied(bufnr, reason)
+  local tick = api.nvim_buf_get_changedtick(bufnr)
+  local ns = api.nvim_create_namespace("")
+  expect_error("rendering into the native buffer target", function()
+    devon.render.apply(bufnr, ns, {
+      lines = { { text = "replacement", spans = { { 0, 1, hl = "DevonWarn" } } } },
+    })
+  end, reason)
+  expect(tick, api.nvim_buf_get_changedtick(bufnr), "refused render makes no buffer writes")
+  expect({}, api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, {}), "refused render adds no extmarks")
+end
+
+local function expect_readonly_borrow(bufnr)
+  expect("borrowed_readonly", assert(devon.buf.record(bufnr)).mode, "caller buffer has a borrow")
+  expect_render_denied(bufnr, "does not allow render text writes")
+end
+
+local function editor_state()
+  return {
+    windows = api.nvim_list_wins(),
+    autocmds = api.nvim_get_autocmds({}),
+    highlights = api.nvim_get_hl(0, { link = true }),
+    winborder = vim.o.winborder,
+    mouse = vim.o.mouse,
+    clipboard = vim.o.clipboard,
+    notify = vim.notify,
+  }
+end
+
+local function expect_silent_refusal(work)
+  expect({}, fn.getcompletion("Devon", "highlight"), "refusal starts with an uninitialized theme")
+  local before = editor_state()
+  local notifications = {}
+  with_replacement(vim, "notify", function()
+    return function(message)
+      notifications[#notifications + 1] = message
+    end
+  end, function()
+    work()
+    scheduled_checkpoint()
+    expect({}, notifications, "fit refusal emits zero notifications")
+  end)
+  expect(before, editor_state(), "fit refusal changes zero windows, autocmds, or highlights")
+end
+
+local function with_available_area(mode, area_for, work)
+  local key = mode == "float" and "popup_opts" or "split_opts"
+  return with_replacement(devon.style, key, function(resolve)
+    return function(opts, ...)
+      local area = area_for(opts)
+      return resolve(area and vim.tbl_extend("force", opts or {}, area) or opts, ...)
+    end
+  end, work)
+end
+
+local function borderless(config)
+  -- 0.11 omits 'border' for a native borderless float. 0.12 reports "none".
+  return config.border == nil or config.border == "none"
+end
+
+local function fragments_text(fragments)
+  local parts = {}
+  for i, fragment in ipairs(fragments or {}) do
+    parts[i] = type(fragment) == "table" and fragment[1] or fragment
+  end
+  return table.concat(parts)
+end
+
+local function ordinary_windows(tab)
+  return vim.tbl_filter(function(winid)
+    return api.nvim_win_get_config(winid).relative == ""
+  end, api.nvim_tabpage_list_wins(tab))
+end
+
+local function new_grid(cols, rows)
+  -- With no attached UI, a new tab allocates its ordinary window at the requested size.
+  local old = api.nvim_get_current_tabpage()
+  vim.o.columns, vim.o.lines = cols, rows
+  vim.cmd.tabnew()
+  vim.cmd("tabclose " .. api.nvim_tabpage_get_number(old))
+  return api.nvim_get_current_win()
+end
+
+-- T018: window lifetime, geometry and chrome.
+
+function cases.window_lifecycle()
+  local registry_calls = {}
+  with_replacement(devon.guard, "register_instance", function(register)
+    return function(entry)
+      local destroy = entry.destroy
+      entry.destroy = function()
+        registry_calls[#registry_calls + 1] = entry.client
+        destroy()
+      end
+      return register(entry)
+    end
+  end, function()
+    for _, mode in ipairs(modes) do
+      local opts = { client = mode, attachment = "owned_editable", position = "right", width = 24 }
+      local win = devon.win.new(mode, opts)
+      expect(false, win:is_open(), mode .. " starts closed")
+      expect(nil, win:winid(), mode .. " starts without a window")
+
+      local winid = assert(win:open())
+      local bufnr = win:bufnr()
+      expect(winid, win:open(), mode .. " repeated open preserves the window")
+      expect(true, win:is_open(), mode .. " is open")
+      expect(winid, win:winid(), mode .. " returns its window ID")
+      expect(bufnr, api.nvim_win_get_buf(winid), mode .. " returns its native buffer ID")
+      expect(true, vim.bo[bufnr].modifiable, mode .. " unlocks its editable buffer")
+
+      win:update({ width = 20 })
+      expect(winid, win:winid(), mode .. " update preserves the window")
+      expect(20, api.nvim_win_get_width(winid), mode .. " update reaches the native window")
+      win:close()
+      expect(false, win:is_open(), mode .. " closes logically")
+      expect(nil, win:winid(), mode .. " clears its public window ID")
+      expect(false, api.nvim_win_is_valid(winid), mode .. " closes physically")
+      expect(true, api.nvim_buf_is_valid(bufnr), mode .. " close retains its buffer")
+      expect(bufnr, win:bufnr(), mode .. " retains its buffer ID")
+      expect(false, vim.bo[bufnr].modifiable, mode .. " close locks editing")
+
+      winid = assert(win:open())
+      expect(bufnr, api.nvim_win_get_buf(winid), mode .. " reopens on the same buffer")
+      expect(true, vim.bo[bufnr].modifiable, mode .. " reopen unlocks editing")
+      win:destroy()
+      expect(false, api.nvim_win_is_valid(winid), mode .. " destroy closes the window")
+      expect(false, api.nvim_buf_is_valid(bufnr), mode .. " destroy deletes its scratch buffer")
+      local calls_before = #registry_calls
+      devon.close_all({ client = mode })
+      expect(calls_before, #registry_calls, mode .. " destroy unregisters from guard")
+
+      local closed = devon.win.new(mode, opts)
+      assert(closed:open())
+      local closed_buf = closed:bufnr()
+      closed:close()
+      devon.close_all({ client = mode })
+      expect(mode, registry_calls[calls_before + 1], mode .. " retains the closed guard entry")
+      expect(calls_before + 1, #registry_calls, mode .. " guard disposes the closed instance once")
+      expect(false, api.nvim_buf_is_valid(closed_buf), mode .. " guard deletes the closed buffer")
+    end
+  end)
+end
+
+function cases.window_fit_declines_silently()
+  local area
+  for _, mode in ipairs(modes) do
+    with_available_area(mode, function()
+      return area
+    end, function()
+      for _, size in ipairs({ { 0, 1 }, { 1, 0 } }) do
+        area = { avail_width = size[1], avail_height = size[2] }
+        local resolve = mode == "float" and devon.style.popup_opts or devon.style.split_opts
+        expect(
+          false,
+          resolve({ border = "single", position = "right" }).fits,
+          "zero-axis style does not fit"
+        )
+        local win = devon.win.new(mode, { border = "single", position = "right" })
+        expect_silent_refusal(function()
+          expect(nil, win:open(), mode .. " zero-axis open declines")
+          expect(false, win:is_open(), mode .. " fit refusal stays closed")
+          expect(nil, win:winid(), mode .. " fit refusal publishes no window ID")
+        end)
+        win:destroy()
+      end
+    end)
+  end
+end
+
+function cases.window_fit_rescue_and_configured_border()
+  local opts = { border = "single", title = "Tiny", padding = 0, avail_width = 1, avail_height = 1 }
+  local fit = devon.style.popup_opts(opts)
+  expect(true, fit.fits, "1x1 borderless fit")
+  expect(true, fit.degraded_border, "1x1 degrades its configured border")
+  expect("none", fit.border, "1x1 resolves to a borderless float")
+  expect("none", fit.config.border, "1x1 supplies an explicit native border")
+  local area = { avail_width = 1, avail_height = 1 }
+  with_available_area("float", function()
+    return area
+  end, function()
+    local tiny = devon.win.new("float", opts)
+    local winid = assert(tiny:open(), "the rescued float opens")
+    local config = api.nvim_win_get_config(winid)
+    expect(true, tiny:is_open(), "the rescued window stays open")
+    expect({ 1, 1 }, { config.width, config.height }, "the rescued float has a 1x1 interior")
+    assert(borderless(config), "the rescued native window is borderless")
+    expect("", vim.wo[winid].winbar, "one-row borderless float omits its requested title")
+    tiny:destroy()
+
+    area = nil
+    new_grid(40, 12)
+    local border = { "+", "-", "+", "|", "+", "-", "+", "|" }
+    local ordinary = devon.win.new("float", { border = border })
+    config = api.nvim_win_get_config(assert(ordinary:open()))
+    expect(border, config.border, "ordinary 40x12 float retains its configured border")
+    assert(config.width > 0 and config.height > 0, "40x12 float has a positive interior")
+    ordinary:destroy()
+  end)
+end
+
+function cases.chrome_fit_ladder()
+  local slots = {
+    left = { { "Detail title", "DevonTitle" } },
+    center = { { "center metadata", "DevonDim" } },
+    right = { { "r refresh | o open | q quit", "DevonKey" } },
+    counter = { { "12/80", "DevonMuted" } },
+  }
+  local input = vim.deepcopy(slots)
+  local before = editor_state()
+  local rows = {
+    {
+      width = 70,
+      left = "Detail title",
+      center = "center metadata",
+      right = "r refresh | o open | q quit 12/80",
+    },
+    { width = 46, left = "Detail title", center = "", right = "r refresh | o open | q quit 12/80" },
+    { width = 27, left = "Detail title", center = "", right = "g? help 12/80" },
+    { width = 13, left = "Detail>", center = "", right = "12/80" },
+    { width = 5, left = "Deta>", center = "", right = "" },
+    {
+      width = 70,
+      left = "",
+      center = "",
+      right = "",
+      opts = { height = 1, borderless_float = true },
+    },
+  }
+  for index, row in ipairs(rows) do
+    local level = index - 1
+    local label = "chrome L" .. level
+    local result = devon.chrome.fit(slots, row.width, row.opts)
+    expect(level, result.level, label .. " degradation level")
+    expect(row.left, fragments_text(result.left), label .. " left fragments")
+    expect(row.center, fragments_text(result.center), label .. " center fragments")
+    expect(row.right, fragments_text(result.right), label .. " right fragments")
+    expect(level == 5, result.omit_winbar, label .. " omit_winbar")
+  end
+  scheduled_checkpoint()
+  expect(input, slots, "chrome.fit preserves its input")
+  expect(before, editor_state(), "chrome.fit creates zero windows, autocmds, or highlights")
+end
+
+function cases.chrome_bordered_float()
+  local winid, footer_writes
+  with_replacement(api, "nvim_win_set_config", function(set_config)
+    return function(target, config)
+      if target == winid and config.footer ~= nil then
+        footer_writes = footer_writes + 1
+      end
+      return set_config(target, config)
+    end
+  end, function()
+    local origin = api.nvim_get_current_win()
+    local title = { { "Routes 50%", { "DevonTitle", "DevonAccent" } } }
+    local footer = { { "q close", { "DevonFooter", "DevonKey" } } }
+    local win = devon.win.new("float", {
+      attachment = "owned_editable",
+      border = "single",
+      width = 50,
+      height = 8,
+      title = title,
+      title_pos = "center",
+    })
+    winid, footer_writes = assert(win:open()), 0
+    win:set_chrome("right", footer)
+    local config = api.nvim_win_get_config(winid)
+    expect(title, config.title, "native float title preserves the ordered highlight array")
+    expect("center", config.title_pos, "native float title position")
+    expect(footer, config.footer, "native float footer preserves the ordered highlight array")
+
+    local bufnr = win:bufnr()
+    expect(1, api.nvim_buf_line_count(bufnr), "initial footer fits the one-line buffer")
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, row_text(20))
+    scheduled_checkpoint()
+    local function footer_text()
+      return fragments_text(api.nvim_win_get_config(winid).footer)
+    end
+    contains(footer_text(), "1/20", "growing the buffer adds an overflow counter")
+    local watchers = api.nvim_get_autocmds({ event = "CursorMoved", buffer = bufnr })
+    expect(1, #watchers, "overflow has one buffer-local CursorMoved watcher")
+    assert(watchers[1].group, "overflow watcher belongs to a disposable augroup")
+
+    api.nvim_win_set_cursor(winid, { 3, 0 })
+    api.nvim_set_current_win(origin)
+    api.nvim_exec_autocmds("CursorMoved", { modeline = false })
+    scheduled_checkpoint()
+    contains(footer_text(), "1/20", "caller CursorMoved does not update the Devon footer")
+
+    assert(win:focus())
+    local writes_before = footer_writes
+    for _, row in ipairs({ 4, 8, 12 }) do
+      api.nvim_win_set_cursor(winid, { row, 0 })
+      api.nvim_exec_autocmds("CursorMoved", { buffer = bufnr, modeline = false })
+    end
+    expect(writes_before, footer_writes, "CursorMoved updates defer")
+    scheduled_checkpoint()
+    expect(writes_before + 1, footer_writes, "cursor burst writes the footer once")
+    contains(footer_text(), "12/20", "coalesced overflow position uses the latest cursor")
+
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, row_text(2))
+    scheduled_checkpoint()
+    expect(footer, api.nvim_win_get_config(winid).footer, "shrinking clears only the counter")
+    expect(
+      {},
+      api.nvim_get_autocmds({ event = "CursorMoved", buffer = bufnr }),
+      "counter watcher is released"
+    )
+    win:destroy()
+  end)
+end
+
+function cases.chrome_winbar_counter_tracks_content()
+  for _, mode in ipairs(modes) do
+    local win = devon.win.new(mode, {
+      attachment = "owned_editable",
+      border = "none",
+      position = "below",
+      width = 50,
+      height = 8,
+      title = "Detail",
+    })
+    local winid, bufnr = assert(win:open()), win:bufnr()
+    expect(1, api.nvim_buf_line_count(bufnr), mode .. " starts with one line")
+    local bar = vim.wo[winid].winbar
+    contains(bar, "Detail", mode .. " starts with a title")
+    assert(not bar:find("%l/%L", 1, true), mode .. " starts without a counter")
+
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, row_text(20))
+    api.nvim_win_set_cursor(winid, { 12, 0 })
+    scheduled_checkpoint()
+    local overflow = vim.wo[winid].winbar
+    contains(overflow, "%l/%L", mode .. " growth adds a native counter")
+    local evaluated = api.nvim_eval_statusline(overflow, { winid = winid, use_winbar = true })
+    contains(evaluated.str, "12/20", mode .. " counter reflects live content")
+
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, row_text(2))
+    scheduled_checkpoint()
+    expect(bar, vim.wo[winid].winbar, mode .. " shrinkage restores the title-only winbar")
+    win:destroy()
+  end
+end
+
+function cases.chrome_winbar_and_restore()
+  for _, mode in ipairs(modes) do
+    local win = devon.win.new(mode, {
+      attachment = "owned_editable",
+      border = "none",
+      position = "below",
+      width = 50,
+      height = 8,
+    })
+    local winid = assert(win:open())
+    local owner = {}
+    local original, replacement = "Host %% bar", "New host %% bar"
+    vim.wo[winid].winbar = original
+    local slots = { left = { { "50% ready", { "DevonTitle", "DevonAccent" } } } }
+    local opts = { owner_token = owner, highlights = { DevonAccent = "WarningMsg" } }
+    devon.chrome.apply(win, slots, opts)
+    local bar = vim.wo[winid].winbar
+    contains(
+      bar,
+      "%#WarningMsg#50%% ready",
+      mode .. " escapes percent and uses the last remapped group"
+    )
+    assert(not bar:find("%#DevonTitle#", 1, true), mode .. " winbar uses one group per chunk")
+    assert(not bar:find("v:lua", 1, true), mode .. " winbar has no Lua expression")
+    local evaluated = api.nvim_eval_statusline(bar, { winid = winid, use_winbar = true }).str
+    contains(evaluated, "50% ready", mode .. " shows a literal percent")
+    devon.chrome.set_focus(win, false)
+    scheduled_checkpoint()
+    expect(bar, vim.wo[winid].winbar, mode .. " focus preserves winbar under another owner")
+    devon.chrome.restore(winid, {})
+    expect(bar, vim.wo[winid].winbar, mode .. " a different owner cannot restore winbar")
+    devon.chrome.restore(winid, owner)
+    expect(original, vim.wo[winid].winbar, mode .. " the owner restores the prior local winbar")
+
+    devon.chrome.apply(win, slots, opts)
+    vim.wo[winid].winbar = replacement
+    devon.chrome.restore(winid, owner)
+    expect(replacement, vim.wo[winid].winbar, mode .. " restore preserves a later caller winbar")
+    win:destroy()
+    devon.chrome.restore(winid, owner)
+  end
+end
+
+function cases.chrome_partial_icons_inherit_host_truncation()
+  devon.setup({ icons = { truncate = "~" } })
+  local win = devon.win.new("float", {
+    border = "none",
+    width = 8,
+    height = 4,
+    title = "Detail title that does not fit",
+    icons = { hint_sep = " / " },
+  })
+  local winid = assert(win:open())
+  local bar = api.nvim_eval_statusline(vim.wo[winid].winbar, { winid = winid, use_winbar = true })
+  contains(bar.str, "~", "partial instance icons retain the host's truncate glyph in chrome")
+  win:destroy()
+end
+
+function cases.window_role_and_inherit_isolation()
+  local host = api.nvim_get_current_win()
+  local baseline = {
+    number = true,
+    relativenumber = true,
+    cursorline = true,
+    cursorcolumn = true,
+    signcolumn = "yes:2",
+    foldcolumn = "1",
+    colorcolumn = "4",
+    statuscolumn = " ",
+    list = true,
+    spell = true,
+    wrap = true,
+    winfixbuf = false,
+  }
+  for name, value in pairs(baseline) do
+    vim.wo[host][name] = value
+  end
+  local code = code_buffer()
+  for _, opts in ipairs({
+    { role = "code", bufnr = code, attachment = "borrowed_readonly" },
+    { role = "panel", win_opts = "inherit", attachment = "owned_display" },
+  }) do
+    local win =
+      devon.win.new("split", vim.tbl_extend("force", opts, { position = "right", width = 28 }))
+    local winid = assert(win:open())
+    for name, value in pairs(baseline) do
+      expect(value, vim.wo[winid][name], opts.role .. " inherits local " .. name)
+    end
+    devon.chrome.set_focus(win, true)
+    scheduled_checkpoint()
+    if opts.role == "code" then
+      expect("", vim.wo[winid].winhighlight, "code role has zero focus winhighlight")
+      expect(true, vim.bo[code].modifiable, "borrowed code remains caller-editable")
+      expect("lua", vim.bo[code].filetype, "borrowed code keeps its filetype")
+    else
+      expect(true, devon.buf.record(win:bufnr()).owned, "inherit fixture displays owned scratch")
+      contains(
+        vim.wo[winid].winhighlight,
+        "DevonTitleActive",
+        "owned inherit still gets focus chrome"
+      )
+    end
+    win:destroy()
+    api.nvim_set_current_win(host)
+  end
+  expect({ "caller code" }, lines(code), "borrowed buffer survives teardown unchanged")
+end
+
+function cases.split_parking_and_anchor_fallback()
+  local anchor = api.nvim_get_current_win()
+  local win = devon.win.new("split", { position = "right", width = 26 })
+  local winid = assert(win:open())
+  local width, tree = api.nvim_win_get_width(winid), fn.winlayout()
+  local anchor_width = api.nvim_win_get_width(anchor)
+  expect(true, win:hide(), "non-last split parks")
+  expect(true, win:hide(), "parking is idempotent")
+  expect(winid, win:winid(), "parking preserves the public window ID")
+  expect({ "leaf", anchor }, fn.winlayout(), "parking frees the split frame")
+  assert(api.nvim_win_get_width(anchor) > anchor_width, "anchor reclaims parked split space")
+  local parked = api.nvim_win_get_config(winid)
+  assert(parked.relative ~= "" and borderless(parked), "parked split is a borderless float")
+  expect(true, parked.hide, "parked split is hidden")
+  expect(false, parked.focusable, "parked split is non-focusable")
+  expect(true, win:show(), "parked split restores")
+  expect(winid, win:winid(), "restoration preserves the exact split window")
+  expect(tree, fn.winlayout(), "split restores adjacent to its saved anchor")
+  expect(width, api.nvim_win_get_width(winid), "split restores its saved size")
+  win:destroy()
+
+  local other = api.nvim_open_win(0, false, { win = anchor, split = "left" })
+  api.nvim_set_current_win(anchor)
+  win = devon.win.new("split", { position = "right", width = 22 })
+  winid = assert(win:open())
+  local tab = api.nvim_win_get_tabpage(winid)
+  width = api.nvim_win_get_width(winid)
+  local split_col = api.nvim_win_get_position(winid)[2]
+  local columns = {
+    [anchor] = api.nvim_win_get_position(anchor)[2],
+    [other] = api.nvim_win_get_position(other)[2],
+  }
+  expect(true, win:hide(), "split parks with two ordinary siblings")
+  local saved = assert(win.parked_split).anchor_win
+  assert(columns[saved], "parked split saved a native ordinary sibling")
+  local survivor = saved == anchor and other or anchor
+  api.nvim_win_close(saved, true)
+  expect({ survivor }, ordinary_windows(tab), "one ordinary sibling survives the saved anchor")
+  expect(true, win:show(), "parked split falls back to the surviving ordinary sibling")
+  expect(winid, win:winid(), "anchor fallback preserves the exact window ID")
+  expect(tab, api.nvim_win_get_tabpage(winid), "anchor fallback stays in the original tabpage")
+  local first, second = survivor, winid
+  if split_col < columns[saved] then
+    first, second = winid, survivor
+  end
+  expect(
+    { "row", { { "leaf", first }, { "leaf", second } } },
+    fn.winlayout(),
+    "fallback restores beside the survivor in the saved direction"
+  )
+  expect(width, api.nvim_win_get_width(winid), "fallback restores the saved split size")
+  win:destroy()
+end
+
+function cases.split_parking_sole_ordinary_noop()
+  for _, tab_count in ipairs({ 1, 2 }) do
+    if tab_count == 2 then
+      vim.cmd.tabnew()
+    end
+    local anchor, tab = api.nvim_get_current_win(), api.nvim_get_current_tabpage()
+    local win = devon.win.new("split", { position = "right" })
+    local winid = assert(win:open())
+    api.nvim_win_close(anchor, true)
+    expect(tab_count, #api.nvim_list_tabpages(), "sole-split fixture tab count")
+    expect({ winid }, ordinary_windows(tab), "the tab has one ordinary split")
+    local config = api.nvim_win_get_config(winid)
+    expect(false, win:hide(), "sole ordinary split refuses parking")
+    expect(winid, win:winid(), "refused park preserves the window")
+    expect(true, win:is_open(), "refused park leaves the split open")
+    expect(config, api.nvim_win_get_config(winid), "refused park preserves native geometry")
+    expect({ winid }, ordinary_windows(tab), "refused park leaves the ordinary topology intact")
+    api.nvim_open_win(0, false, { win = winid, split = "left" })
+    win:destroy()
+  end
+end
+
+function cases.modal_focus_ownership()
+  local other = api.nvim_get_current_win()
+  local home = api.nvim_open_win(0, true, { win = other, split = "right" })
+  local home_tab = api.nvim_get_current_tabpage()
+  vim.cmd.tabnew()
+  local elsewhere, elsewhere_tab = api.nvim_get_current_win(), api.nvim_get_current_tabpage()
+
+  for _, method in ipairs({ "close", "destroy" }) do
+    api.nvim_set_current_win(home)
+    local modal = devon.win.new("float", { role = "confirm", width = 30, height = 6 })
+    local winid = assert(modal:open())
+    expect(winid, api.nvim_get_current_win(), "modal enters its window")
+    api.nvim_set_current_win(other)
+    expect(true, modal:focus(), "modal regains focus after another ordinary window")
+    modal[method](modal)
+    expect(home, api.nvim_get_current_win(), method .. " restores the recorded window")
+    expect(home_tab, api.nvim_get_current_tabpage(), method .. " restores the recorded tabpage")
+    modal:destroy()
+
+    modal = devon.win.new("float", { role = "confirm", width = 30, height = 6 })
+    winid = assert(modal:open())
+    api.nvim_set_current_win(elsewhere)
+    modal[method](modal)
+    expect(false, api.nvim_win_is_valid(winid), method .. " closes the background modal")
+    expect(elsewhere, api.nvim_get_current_win(), method .. " preserves the user's current window")
+    expect(
+      elsewhere_tab,
+      api.nvim_get_current_tabpage(),
+      method .. " preserves the user's current tabpage"
+    )
+    modal:destroy()
+  end
+
+  api.nvim_set_current_win(home)
+  local orphan = devon.win.new("float", { role = "confirm", width = 30, height = 6 })
+  local winid = assert(orphan:open())
+  api.nvim_win_close(home, true)
+  expect(true, api.nvim_tabpage_is_valid(home_tab), "origin tab survives origin window closure")
+  expect(true, orphan:focus(), "modal still owns focus with an invalid origin window")
+  orphan:destroy()
+  expect(false, api.nvim_win_is_valid(winid), "invalid origin does not prevent modal teardown")
+  expect(
+    other,
+    api.nvim_get_current_win(),
+    "invalid origin leaves Neovim's surviving window focused"
+  )
+end
+
+function cases.modal_close_preserves_winenter_redirect()
+  local origin = new_grid(120, 40)
+  local fallback = api.nvim_open_win(0, false, { win = origin, split = "right" })
+  local chosen_buf = code_buffer({ "chosen by WinEnter" })
+  local chosen = api.nvim_open_win(chosen_buf, false, { win = fallback, split = "right" })
+  local modal = devon.win.new("float", { role = "confirm", width = 30, height = 6 })
+  local winid = assert(modal:open())
+  api.nvim_set_current_win(fallback)
+  assert(modal:focus())
+
+  local entered = {}
+  local observer = api.nvim_create_autocmd("WinEnter", {
+    callback = function()
+      local id = api.nvim_get_current_win()
+      entered[#entered + 1] = id
+      if id == fallback then
+        api.nvim_set_current_win(chosen)
+      end
+    end,
+  })
+  modal:close()
+  api.nvim_del_autocmd(observer)
+  expect({ fallback }, entered, "WinEnter handles the native fallback once")
+  expect(false, api.nvim_win_is_valid(winid), "the modal closes physically")
+  expect(chosen, api.nvim_get_current_win(), "modal close keeps the window chosen by WinEnter")
+  modal:destroy()
+end
+
+function cases.modal_split_close_preserves_winenter_redirect()
+  for _, scenario in ipairs({
+    { origin = "other" },
+    { origin = "tab" },
+    { origin = "other", redirect = "different" },
+    { origin = "other", redirect = "same" },
+    { origin = "other", redirect = "same", alternate = "host" },
+    { origin = "fallback", redirect = "same" },
+    { origin = "tab", redirect = "same" },
+  }) do
+    local host = new_grid(120, 40)
+    local fallback = api.nvim_open_win(0, false, { win = host, split = "right" })
+    local chosen_buf = scenario.redirect == "different" and code_buffer() or 0
+    local chosen = api.nvim_open_win(chosen_buf, false, { win = fallback, split = "above" })
+    if scenario.origin == "fallback" then
+      api.nvim_set_current_win(fallback)
+    elseif scenario.origin == "tab" then
+      vim.cmd.tabnew()
+    end
+    local origin = api.nvim_get_current_win()
+    local modal = devon.win.new("split", {
+      role = "confirm",
+      win = fallback,
+      position = "below",
+      height = 6,
+      enter = false,
+    })
+    local id = assert(modal:open())
+    api.nvim_set_current_win(scenario.alternate == "host" and host or fallback)
+    assert(modal:focus())
+
+    local first_entered
+    local observer = api.nvim_create_autocmd("WinEnter", {
+      callback = function()
+        local current = api.nvim_get_current_win()
+        first_entered = first_entered or current
+        if scenario.redirect and current == fallback then
+          api.nvim_set_current_win(chosen)
+        end
+      end,
+    })
+    modal:close()
+    api.nvim_del_autocmd(observer)
+    expect(fallback, first_entered, "split closure first enters Neovim's native fallback")
+    expect(false, api.nvim_win_is_valid(id), "the modal split closes physically")
+    expect(
+      scenario.redirect and chosen or origin,
+      api.nvim_get_current_win(),
+      scenario.redirect and "split closure preserves the WinEnter redirect"
+        or "split closure restores the modal origin"
+    )
+    modal:destroy()
+    if scenario.origin == "tab" then
+      vim.cmd.tabonly()
+    end
+  end
+end
+
+function cases.modal_split_close_uses_preferences_changed_by_winclosed()
+  for _, direction in ipairs({
+    { sibling = "right", modal = "left", option = "splitright", size = { width = 20 } },
+    { sibling = "below", modal = "above", option = "splitbelow", size = { height = 6 } },
+  }) do
+    for _, redirect in ipairs({ false, true }) do
+      local first = new_grid(120, 40)
+      local last = api.nvim_open_win(0, false, { win = first, split = direction.sibling })
+      vim.cmd.tabnew()
+      local origin = api.nvim_get_current_win()
+      vim.o[direction.option] = false
+      local modal = devon.win.new(
+        "split",
+        vim.tbl_extend("force", direction.size, {
+          role = "confirm",
+          win = last,
+          position = direction.modal,
+          enter = false,
+        })
+      )
+      local id = assert(modal:open())
+      api.nvim_set_current_win(last)
+      assert(modal:focus())
+      api.nvim_create_autocmd("WinClosed", {
+        pattern = tostring(id),
+        once = true,
+        callback = function()
+          vim.o[direction.option] = true
+        end,
+      })
+      local entered
+      local observer = api.nvim_create_autocmd("WinEnter", {
+        callback = function()
+          if not entered then
+            entered = api.nvim_get_current_win()
+            if redirect then
+              api.nvim_set_current_win(last)
+            end
+          end
+        end,
+      })
+      modal:close()
+      api.nvim_del_autocmd(observer)
+      expect(first, entered, "the updated split preference chooses the first native sibling")
+      expect(
+        redirect and last or origin,
+        api.nvim_get_current_win(),
+        "modal closure respects the caller's redirect or restores its original window"
+      )
+      modal:destroy()
+    end
+  end
+end
+
+function cases.window_buffer_swaps()
+  local win = devon.win.new("float", { border = "single", width = 40, height = 8 })
+  local winid, owned = assert(win:open()), win:bufnr()
+  devon.chrome.set_focus(win, true)
+  scheduled_checkpoint()
+  expect(true, vim.wo[winid].winfixbuf, "owned UI buffer starts pinned")
+  contains(vim.wo[winid].winhighlight, "DevonBorderActive", "owned UI buffer has focus styling")
+
+  local borrowed = code_buffer({ "borrowed" })
+  expect(
+    true,
+    win:set_buf(borrowed, { attachment = "borrowed_readonly" }),
+    "owned to borrowed swap succeeds"
+  )
+  expect(borrowed, win:bufnr(), "handle reports borrowed buffer")
+  expect(borrowed, api.nvim_win_get_buf(winid), "native window shows borrowed buffer")
+  expect(winid, win:winid(), "swap preserves window identity")
+  expect(false, vim.wo[winid].winfixbuf, "borrowed code releases the UI pin")
+  expect("", vim.wo[winid].winhighlight, "borrowed code releases focus styling")
+  expect(
+    true,
+    win:set_buf(owned, { attachment = "owned_display" }),
+    "borrowed to owned swap succeeds"
+  )
+  scheduled_checkpoint()
+  expect(owned, api.nvim_win_get_buf(winid), "native window shows original owned buffer")
+  expect(owned, win:bufnr(), "handle reports the original owned buffer")
+  expect(true, vim.wo[winid].winfixbuf, "owned swap restores the UI pin")
+  contains(vim.wo[winid].winhighlight, "DevonBorder", "owned swap restores focus styling")
+  win:destroy()
+  expect(false, api.nvim_buf_is_valid(owned), "owned buffer is deleted on destroy")
+  expect({ "borrowed" }, lines(borrowed), "borrowed buffer survives the round trip unchanged")
+
+  local code = devon.win.new("split", {
+    bufnr = borrowed,
+    attachment = "borrowed_readonly",
+    role = "code",
+    win_opts = "inherit",
+    position = "right",
+  })
+  winid = assert(code:open())
+  vim.wo[winid].winfixbuf = true
+  local alternate = code_buffer({ "alternate" })
+  expect(
+    false,
+    code:set_buf(alternate, { attachment = "borrowed_readonly" }),
+    "user-pinned swap is refused"
+  )
+  expect(borrowed, code:bufnr(), "refusal preserves the handle's buffer")
+  expect(borrowed, api.nvim_win_get_buf(winid), "refusal preserves the native buffer")
+  expect(true, vim.wo[winid].winfixbuf, "refusal preserves the user pin")
+  expect(nil, devon.buf.record(alternate), "refusal leaves no attachment grant")
+  code:destroy()
+end
+
+function cases.window_bufenter_redirect()
+  local win = devon.win.new("float", { border = "single", width = 40, height = 8 })
+  local winid, original = assert(win:open()), win:bufnr()
+  devon.chrome.set_focus(win, true)
+  local requested = devon.buf.create_scratch({ attachment = "owned_display" })
+  local redirected = code_buffer({ "redirected" })
+  local redirects = 0
+  api.nvim_create_autocmd("BufEnter", {
+    buffer = requested,
+    once = true,
+    callback = function()
+      redirects = redirects + 1
+      api.nvim_win_set_buf(winid, redirected)
+    end,
+  })
+
+  expect(
+    false,
+    win:set_buf(requested, { attachment = "owned_display" }),
+    "redirected swap cannot report success"
+  )
+  scheduled_checkpoint()
+  expect(1, redirects, "BufEnter redirected the attempted swap")
+  expect(winid, win:winid(), "redirect preserves the native window")
+  expect(redirected, api.nvim_win_get_buf(winid), "redirected buffer remains visible")
+  assert(win:bufnr() ~= requested, "handle does not adopt the rejected target")
+  expect(false, vim.wo[winid].winfixbuf, "redirected caller buffer receives no Devon pin")
+  expect("", vim.wo[winid].winhighlight, "redirected caller buffer receives no focus chrome")
+  expect(true, vim.bo[redirected].modifiable, "redirected buffer remains editable")
+  expect(
+    true,
+    win:set_buf(original, { attachment = "owned_display" }),
+    "an owned swap still works after redirect"
+  )
+  expect(original, api.nvim_win_get_buf(winid), "the original buffer is shown again")
+  expect(true, vim.wo[winid].winfixbuf, "a verified owned buffer regains its pin")
+  win:destroy()
+  devon.buf.destroy(requested)
+  expect({ "redirected" }, lines(redirected), "redirected caller buffer survives teardown")
+end
+
+function cases.window_borrowed_split_grants()
+  local original, replacement = code_buffer(), code_buffer({ "replacement code" })
+  local win = devon.win.new("split", { bufnr = original, attachment = "borrowed_readonly" })
+  local winid = assert(win:open())
+  local record = assert(devon.buf.record(original), "open split registers a borrow")
+  expect("borrowed_readonly", record.mode, "the standalone split is a Layer 0 borrower")
+  expect(1, #vim.tbl_keys(record.borrow_tokens), "the standalone split owns one borrow token")
+  expect_error("rendering into a borrowed split", function()
+    devon.render.apply(original, api.nvim_create_namespace(""), {
+      lines = { { text = "replacement", spans = {} } },
+    })
+  end, "does not allow render text writes")
+  expect({ "caller code" }, lines(original), "denied render preserves caller text")
+
+  local actions = devon.actions.attach(original, {
+    { key = "zX", desc = "Run caller action", fn = function() end },
+  }, { winid = winid })
+  expect(1, mapping(original, "zX").buffer, "caller action is installed on the split")
+  expect({}, mapping(original, "g?"), "the borrow record suppresses default help")
+  actions:detach()
+
+  expect(true, win:set_buf(replacement, { attachment = "borrowed_readonly" }), "swap succeeds")
+  expect(nil, devon.buf.record(original), "swap releases the original borrow")
+  expect("borrowed_readonly", devon.buf.record(replacement).mode, "swap acquires a new borrow")
+  win:close()
+  expect(nil, devon.buf.record(replacement), "reversible close releases the borrow")
+  assert(win:open())
+  expect("borrowed_readonly", devon.buf.record(replacement).mode, "reopen acquires a fresh borrow")
+  win:destroy()
+  expect(nil, devon.buf.record(replacement), "destroy releases the reopened borrow")
+  expect({ "replacement code" }, lines(replacement), "destroy preserves the caller buffer")
+end
+
+function cases.window_observes_native_buffer_switches()
+  local original, replacement = code_buffer(), code_buffer({ "native replacement" })
+  local win = devon.win.new("split", { bufnr = original, role = "code" })
+  local id = assert(win:open())
+  vim.cmd.buffer(replacement)
+  expect(id, win:winid(), "native switch keeps the window")
+  expect(replacement, win:bufnr(), "native switch immediately updates the handle")
+  expect(nil, devon.buf.record(original), "native switch releases the old buffer")
+  expect_readonly_borrow(replacement)
+
+  expect(true, win:set_buf(original, { role = "code" }), "set_buf works after a native switch")
+  expect(nil, devon.buf.record(replacement), "set_buf releases the native target")
+  vim.cmd.buffer(replacement)
+  win:close()
+  expect(nil, devon.buf.record(original), "native switch releases the original grant again")
+  expect(nil, devon.buf.record(replacement), "close releases the native target")
+  assert(win:open())
+  win:destroy()
+  expect(nil, devon.buf.record(replacement), "destroy releases the reopened native target")
+
+  local editable = devon.win.new("split", {
+    attachment = "owned_editable",
+    title = "Editable",
+    win_opts = { winfixbuf = false, number = true, wrap = false },
+  })
+  id = assert(editable:open())
+  local owned = editable:bufnr()
+  expect(true, vim.bo[owned].modifiable, "open unlocks the editable buffer")
+  expect(true, vim.wo[id].number, "the editor window applies the requested option")
+  vim.wo[id].wrap = true
+  vim.cmd.buffer(replacement)
+  expect(false, vim.bo[owned].modifiable, "native switch locks the released editable buffer")
+  expect(false, vim.wo[id].number, "native switch releases window options")
+  expect("", vim.wo[id].winbar, "native switch releases Devon chrome")
+  expect(true, vim.wo[id].wrap, "native switch preserves the caller's option change")
+  expect_readonly_borrow(replacement)
+  editable:destroy()
+  expect(nil, devon.buf.record(replacement), "destroy releases the borrowed caller buffer")
+end
+
+function cases.window_shared_owned_editable_attachment()
+  new_grid(120, 40)
+  local shared = devon.buf.create_scratch({ attachment = "owned_editable" })
+  local first = devon.win.new("split", { bufnr = shared, position = "right", width = 20 })
+  local second = devon.win.new("float", { bufnr = shared })
+  expect(false, vim.bo[shared].modifiable, "unmounted editable scratch starts locked")
+  assert(first:open())
+  local survivor = assert(second:open())
+  expect(true, vim.bo[shared].modifiable, "windows derive the editable attachment and unlock it")
+  first:close()
+  expect(survivor, second:winid(), "the other window stays open")
+  expect(true, vim.bo[shared].modifiable, "the surviving window keeps editing enabled")
+  second:close()
+  expect(false, vim.bo[shared].modifiable, "closing the last window locks the scratch")
+  first:destroy()
+  second:destroy()
+  expect(true, api.nvim_buf_is_valid(shared), "the scratch remains with the caller")
+  devon.buf.destroy(shared)
+end
+
+function cases.window_hidden_user_pin_refuses_swap()
+  for _, mode in ipairs(modes) do
+    local original, replacement = code_buffer(), code_buffer({ "replacement code" })
+    local win = devon.win.new(mode, { bufnr = original, role = "code", position = "right" })
+    local winid = assert(win:open())
+    vim.wo[winid].winfixbuf = true
+    expect(true, win:hide(), mode .. " hides its pinned window")
+    local config = api.nvim_win_get_config(winid)
+    expect(true, config.hide, mode .. " window is natively hidden")
+    expect(
+      false,
+      win:set_buf(replacement, { attachment = "borrowed_readonly" }),
+      mode .. " refuses a user-pinned swap while hidden"
+    )
+    expect(winid, win:winid(), mode .. " keeps the hidden window ID")
+    expect(config, api.nvim_win_get_config(winid), mode .. " preserves the hidden geometry")
+    expect(original, win:bufnr(), mode .. " preserves the handle buffer")
+    expect(original, api.nvim_win_get_buf(winid), mode .. " preserves the live buffer")
+    expect(true, vim.wo[winid].winfixbuf, mode .. " keeps the user's pin")
+    expect(nil, devon.buf.record(replacement), mode .. " leaves no borrow on a refused swap")
+    expect(true, win:show(), mode .. " can show its original window again")
+    win:destroy()
+  end
+end
+
+function cases.window_rejects_forbidden_options()
+  local host = api.nvim_get_current_win()
+  for _, mode in ipairs(modes) do
+    for _, sample in ipairs({
+      { opts = { winbl = 37 }, reason = "winblend" },
+      { opts = { statuscolumn = "%!v:lua.foo()" }, reason = "Lua callbacks in statuscolumn" },
+    }) do
+      local win = devon.win.new(mode, { win_opts = sample.opts })
+      expect_error(mode .. " rejects forbidden window options", function()
+        win:open()
+      end, sample.reason)
+      expect(nil, win:winid(), mode .. " publishes no window for a rejected option")
+      expect({ host }, api.nvim_list_wins(), mode .. " preserves the host window")
+      win:destroy()
+    end
+  end
+end
+
+-- T020, Scenario A: a standalone two-pane console.
+
+local function console(mode, overrides)
+  local closes = 0
+  local spec = vim.tbl_extend("force", {
+    mode = mode,
+    panes = { { name = "primary" }, { name = "detail", role = "detail" } },
+    on_close = function()
+      closes = closes + 1
+    end,
+  }, overrides or {})
+  local layout = devon.layout.new(spec)
+  return layout, function()
+    return closes
+  end
+end
+
+local function detail_widget()
+  local ns = api.nvim_create_namespace("")
+  local calls = { attach = 0, dispose = 0, detach = 0, resize = 0, destroy = 0 }
+  local widget = {}
+  local binding
+
+  function widget:attach(ctx)
+    assert(self == widget, "layout reattaches the original widget object")
+    calls.attach = calls.attach + 1
+    binding = ctx
+    expect("detail", ctx.pane, "attachment context names the pane")
+    if ctx.winid then
+      expect(ctx.bufnr, api.nvim_win_get_buf(ctx.winid), "attachment context uses a live binding")
+    end
+    expect(
+      nil,
+      devon.buf.record(ctx.bufnr).text_writer,
+      "caller widget gets an unclaimed writer grant"
+    )
+    local tok = devon.buf.attach(ctx.bufnr, "owned_display", { ns = ns })
+    ctx.on_dispose(function()
+      calls.dispose = calls.dispose + 1
+      devon.buf.detach(ctx.bufnr, tok)
+    end)
+    devon.render.apply(ctx.bufnr, ns, {
+      lines = { { text = "detail-gen:" .. tostring(ctx.generation), spans = {}, id = "sentinel" } },
+    })
+  end
+
+  function widget:detach()
+    assert(self == widget, "layout detaches the original widget object")
+    expect(
+      nil,
+      devon.buf.record(binding.bufnr).text_writer,
+      "dispose releases the writer before detach"
+    )
+    calls.detach = calls.detach + 1
+    binding = nil
+  end
+
+  function widget:on_resize(ctx)
+    assert(self == widget, "layout resizes the original widget object")
+    expect(binding.bufnr, ctx.bufnr, "resize keeps the binding's buffer")
+    expect(binding.winid, ctx.winid, "resize keeps the binding's window")
+    expect(binding.generation, ctx.generation, "resize keeps the attachment generation")
+    calls.resize = calls.resize + 1
+  end
+
+  function widget:destroy()
+    assert(self == widget, "layout destroys the original widget object")
+    calls.destroy = calls.destroy + 1
+  end
+
+  return widget, calls
+end
+
+local function open_pair(layout)
+  expect(true, layout:open(), "two-pane layout opens")
+  expect(true, layout:is_open(), "layout is publicly open")
+  local primary = assert(layout:winid("primary"), "primary pane has a native window")
+  local detail = assert(layout:winid("detail"), "detail pane has a native window")
+  assert(primary ~= detail, "two visible panes have distinct window IDs")
+  return primary, detail
+end
+
+local function expect_closed_layout(layout)
+  expect(false, layout:is_open(), "layout publishes closed state")
+  for _, name in ipairs({ "primary", "detail" }) do
+    expect(nil, layout:winid(name), "layout clears " .. name .. " winid")
+    expect(nil, layout:pane(name):winid(), "pane clears " .. name .. " winid")
+  end
+end
+
+function cases.layout_reversible_close_and_widget()
+  for _, mode in ipairs(modes) do
+    for _, mapped in ipairs({ false, true }) do
+      new_grid(120, 40)
+      local widget, calls = detail_widget()
+      local layout, closes = console(mode, {
+        client = "spike-demo",
+        panes = {
+          { name = "primary", attachment = "owned_editable" },
+          { name = "detail", widget = widget },
+        },
+      })
+      local primary, detail = open_pair(layout)
+      local pane = layout:pane("detail")
+      local primary_buf, detail_buf = layout:pane("primary"):bufnr(), pane:bufnr()
+      expect({ "detail-gen:1" }, lines(detail_buf), "initial widget render owns the pane writer")
+      expect(true, layout:open(), "layout open is idempotent")
+      expect(
+        { primary, detail },
+        { layout:winid("primary"), pane:winid() },
+        "idempotent layout open retains the native windows"
+      )
+      expect(1, calls.attach, "initial widget attachment runs once")
+      expect(true, vim.bo[primary_buf].modifiable, "open layout unlocks its editable pane")
+
+      if mapped then
+        assert(layout:focus("detail"))
+        keys("q")
+        scheduled_checkpoint()
+      else
+        layout:close()
+      end
+      expect_closed_layout(layout)
+      expect(1, closes(), "reversible close emits on_close once")
+      expect(false, api.nvim_win_is_valid(primary), "primary closes physically")
+      expect(false, api.nvim_win_is_valid(detail), "detail closes physically")
+      expect(false, vim.bo[primary_buf].modifiable, "reversible close locks the editable pane")
+      expect({ "detail-gen:1" }, lines(detail_buf), "reversible close retains the rendered buffer")
+      expect(1, calls.dispose, "reversible close releases the widget grant once")
+      expect(1, calls.detach, "reversible close detaches once")
+      expect(0, calls.destroy, "reversible close retains the widget")
+
+      open_pair(layout)
+      expect(detail_buf, pane:bufnr(), "reopen retains the detail buffer")
+      expect(primary_buf, layout:pane("primary"):bufnr(), "reopen retains the primary buffer")
+      expect(
+        { "detail-gen:2" },
+        lines(detail_buf),
+        "the original widget renders with the next generation"
+      )
+      expect(2, calls.attach, "reopen attaches the same widget once more")
+      expect(1, closes(), "reopen emits no on_close")
+      expect(true, vim.bo[primary_buf].modifiable, "reopen unlocks the editable pane")
+      layout:close()
+      expect(2, closes(), "second reversible close emits one more on_close")
+
+      if mapped then
+        local other = devon.win.new("float", { client = "another-client" })
+        assert(other:open())
+        local other_buf = other:bufnr()
+        other:close()
+        devon.close_all({ client = "spike-demo" })
+        expect(
+          true,
+          api.nvim_buf_is_valid(other_buf),
+          "client close leaves the other client's buffer intact"
+        )
+        other:destroy()
+      else
+        layout:destroy()
+      end
+      scheduled_checkpoint()
+      expect(2, calls.dispose, "each binding releases its writer grant once")
+      expect(2, calls.detach, "each binding detaches once")
+      expect(1, calls.destroy, "permanent disposal destroys the widget once")
+      expect(
+        false,
+        api.nvim_buf_is_valid(primary_buf),
+        "permanent disposal deletes the closed primary buffer"
+      )
+      expect(
+        false,
+        api.nvim_buf_is_valid(detail_buf),
+        "permanent disposal deletes the closed detail buffer"
+      )
+      layout:destroy()
+      expect(1, calls.destroy, "repeated destroy does not revisit a disposed widget")
+      expect(2, closes(), "disposing a closed layout does not emit on_close")
+    end
+  end
+end
+
+function cases.layout_attach_swaps_the_live_buffer()
+  for _, mode in ipairs(modes) do
+    new_grid(120, 40)
+    local borrowed = code_buffer({ "attached code" })
+    local pane, scratch
+    local attached, disposed = {}, {}
+    local widget = {
+      attach = function(_, ctx)
+        attached[#attached + 1] = ctx.bufnr
+        expect(ctx.bufnr, api.nvim_win_get_buf(ctx.winid), "attach sees the live buffer")
+        ctx.on_dispose(function()
+          disposed[#disposed + 1] = ctx.bufnr
+        end)
+        if ctx.bufnr == scratch then
+          expect(
+            true,
+            pane:set_buf(borrowed, { attachment = "borrowed_readonly" }),
+            "widget can swap its pane buffer during attach"
+          )
+        end
+      end,
+      detach = function() end,
+      destroy = function() end,
+    }
+    local layout, closes = console(mode, { panes = { { name = "primary", widget = widget } } })
+    pane = layout:pane("primary")
+    scratch = pane:bufnr()
+    expect(true, layout:open(), mode .. " opens after an attach-time buffer swap")
+    local id = assert(pane:winid())
+    expect({ scratch, borrowed }, attached, "widget reattaches to the actual buffer")
+    expect({ scratch }, disposed, "the original attachment is disposed")
+    expect(borrowed, pane:bufnr(), "pane reports the buffer swapped in during attach")
+    expect(borrowed, api.nvim_win_get_buf(id), "native window uses the swapped buffer")
+    expect("borrowed_readonly", devon.buf.record(borrowed).mode, "swapped buffer gets a borrow")
+    expect({}, mapping(scratch, "q"), "the original scratch buffer has no close mapping")
+    expect(1, mapping(borrowed, "q").buffer, "the swapped buffer has the close mapping")
+    expect({}, mapping(borrowed, "g?"), "the borrowed buffer skips the default help mapping")
+    keys("q")
+    expect(false, layout:is_open(), "q on the swapped buffer closes the layout")
+    expect(1, closes(), "mapped close emits one on_close")
+    expect(nil, devon.buf.record(borrowed), "close releases the swapped buffer's borrow")
+
+    assert(layout:open())
+    id = assert(pane:winid())
+    local requested, redirected = code_buffer(), code_buffer({ "BufEnter target" })
+    api.nvim_create_autocmd("BufEnter", {
+      buffer = requested,
+      once = true,
+      callback = function()
+        api.nvim_win_set_buf(id, redirected)
+      end,
+    })
+    expect(
+      false,
+      pane:set_buf(requested, { attachment = "borrowed_readonly" }),
+      "a redirected swap does not report success"
+    )
+    expect(redirected, pane:bufnr(), "pane tracks the actual BufEnter target")
+    expect(redirected, api.nvim_win_get_buf(id), "native window keeps the BufEnter target")
+    expect(redirected, attached[#attached], "widget context follows the redirect")
+    expect({}, mapping(borrowed, "q"), "redirect removes the old buffer's close mapping")
+    expect({}, mapping(requested, "q"), "the rejected target never gets a close mapping")
+    expect(1, mapping(redirected, "q").buffer, "q follows the redirected binding")
+    expect("borrowed_readonly", devon.buf.record(redirected).mode, "redirect acquires a borrow")
+    keys("q")
+    expect(false, layout:is_open(), "q on the redirected buffer still closes the layout")
+    expect(2, closes(), "second mapped close emits once")
+    layout:destroy()
+    expect(false, api.nvim_buf_is_valid(scratch), "destroy reclaims the original scratch")
+  end
+end
+
+function cases.layout_observes_native_buffer_switches()
+  new_grid(120, 40)
+  local original, replacement = code_buffer(), code_buffer({ "new pane buffer" })
+  local attached, disposed, actions = {}, {}, {}
+  local pane, switch_on_resize
+  local widget = {
+    attach = function(_, ctx)
+      attached[#attached + 1] = ctx.bufnr
+      expect(ctx.bufnr, api.nvim_win_get_buf(ctx.winid), "widget attaches to the live pane buffer")
+      ctx.on_dispose(function()
+        disposed[#disposed + 1] = ctx.bufnr
+      end)
+    end,
+    on_resize = function()
+      if switch_on_resize then
+        switch_on_resize = false
+        local count = #attached
+        vim.cmd.buffer(replacement)
+        expect(replacement, pane:bufnr(), "the native switch publishes the buffer during resize")
+        expect(count, #attached, "the widget finishes resizing before its context is replaced")
+      end
+    end,
+    detach = function() end,
+    destroy = function() end,
+  }
+  local layout = console("split", {
+    panes = {
+      {
+        name = "primary",
+        role = "code",
+        bufnr = original,
+        widget = widget,
+        actions = {
+          {
+            key = "zX",
+            fn = function(ctx)
+              actions[#actions + 1] = ctx.bufnr
+            end,
+          },
+        },
+      },
+      { name = "detail" },
+    },
+  })
+  local id = open_pair(layout)
+  pane = layout:pane("primary")
+  expect(id, api.nvim_get_current_win(), "the borrowed pane is focused")
+  vim.cmd.buffer(replacement)
+  expect(replacement, pane:bufnr(), "pane immediately reports the native buffer target")
+  expect({ original, replacement }, attached, "widget immediately attaches to the target")
+  expect({ original }, disposed, "native switch disposes the old widget context")
+  expect(nil, devon.buf.record(original), "native switch releases both old borrow grants")
+  expect_readonly_borrow(replacement)
+  expect({}, mapping(original, "zX"), "native switch removes the old action mapping")
+  keys("zX")
+  expect({ replacement }, actions, "the new mapping dispatches with the target buffer")
+  expect(true, pane:set_buf(original, { role = "code" }), "explicit swap works after native switch")
+  expect(nil, devon.buf.record(replacement), "explicit swap releases the native target")
+  switch_on_resize = true
+  api.nvim_exec_autocmds("VimResized", { modeline = false })
+  scheduled_checkpoint()
+  expect(false, switch_on_resize, "the resize hook ran")
+  expect({ original, replacement, original, replacement }, attached, "resize rebinds the widget")
+  layout:close()
+  expect(nil, devon.buf.record(original), "close retains no borrow on the original buffer")
+  expect(nil, devon.buf.record(replacement), "close releases both target borrow grants")
+  expect({}, mapping(replacement, "zX"), "close removes the target mapping")
+  assert(layout:open())
+  layout:destroy()
+  expect(nil, devon.buf.record(replacement), "destroy releases the reopened native target")
+end
+
+function cases.native_bufwinenter_redirect_guards_the_final_buffer()
+  for _, pane in ipairs({ false, true }) do
+    new_grid(120, 40)
+    local original, requested, final = code_buffer(), code_buffer(), code_buffer()
+    local attached, dispatched
+    local root, handle
+    if pane then
+      root = console("split", {
+        panes = {
+          {
+            name = "primary",
+            role = "code",
+            bufnr = original,
+            widget = {
+              attach = function(_, ctx)
+                attached = ctx.bufnr
+              end,
+              detach = function() end,
+              destroy = function() end,
+            },
+            actions = {
+              {
+                key = "zX",
+                fn = function(ctx)
+                  dispatched = ctx.bufnr
+                end,
+              },
+            },
+          },
+          { name = "detail" },
+        },
+      })
+      handle = root:pane("primary")
+    else
+      root = devon.win.new("split", { bufnr = original, role = "code" })
+      handle = root
+    end
+    assert(root:open())
+    local id = assert(handle:winid())
+    api.nvim_create_autocmd("BufWinEnter", {
+      buffer = requested,
+      once = true,
+      callback = function()
+        api.nvim_win_set_buf(id, final)
+        expect_render_denied(final, "does not allow render text writes")
+      end,
+    })
+    vim.cmd.buffer(requested)
+    expect(final, api.nvim_win_get_buf(id), "the non-nested callback selects the final buffer")
+    expect_readonly_borrow(final)
+    expect(nil, devon.buf.record(original), "the original borrow is released")
+    expect(nil, devon.buf.record(requested), "the intermediate borrow is released")
+    if pane then
+      expect(final, attached, "the widget follows the redirect synchronously")
+      expect({}, mapping(original, "zX"), "the original action is removed")
+      expect({}, mapping(requested, "zX"), "the intermediate action is removed")
+      keys("zX")
+      expect(final, dispatched, "the final buffer dispatches the pane action")
+    end
+    expect(final, handle:bufnr(), "the handle reports the final buffer")
+    root:destroy()
+    expect(nil, devon.buf.record(final), "destroy releases the final borrow")
+  end
+end
+
+function cases.native_code_binding_preserves_a_managed_buffer_writer()
+  for _, pane in ipairs({ false, true }) do
+    for _, mode in ipairs({ "owned_display", "lent_display" }) do
+      new_grid(120, 40)
+      local original = code_buffer()
+      local owned = mode == "owned_display"
+      local managed = owned and devon.buf.create_scratch({ attachment = mode }) or code_buffer()
+      local ns = api.nvim_create_namespace("")
+      local writer = devon.buf.attach(managed, mode, { ns = ns })
+      local root, handle
+      if pane then
+        root = console("split", {
+          panes = { { name = "primary", bufnr = original, role = "code" }, { name = "detail" } },
+        })
+        handle = root:pane("primary")
+      else
+        root = devon.win.new("split", { bufnr = original, role = "code" })
+        handle = root
+      end
+      assert(root:open())
+      vim.cmd.buffer(managed)
+      expect(managed, handle:bufnr(), "the code view adopts the managed buffer")
+      expect(nil, devon.buf.record(original), "adopting the target releases the original borrow")
+      expect_render_denied(managed, "render namespace is not the buffer's text writer")
+      devon.render.apply(managed, ns, { lines = { { text = "writer still renders" } } })
+      expect({ "writer still renders" }, lines(managed), "the existing writer remains authorized")
+      vim.bo[managed].modified = false
+      vim.cmd.buffer(original)
+      expect({}, devon.buf.record(managed).decor_ns, "switching away releases the code guard")
+      vim.cmd.buffer(managed)
+      root:close()
+      expect({}, devon.buf.record(managed).decor_ns, "closing releases the code guard")
+
+      assert(root:open())
+      expect(managed, handle:bufnr(), "the code view reopens on the managed buffer")
+      local id = assert(handle:winid())
+      expect(false, vim.wo[id].winfixbuf, "reopening preserves the unpinned code view")
+      expect("", vim.wo[id].winhighlight, "reopening preserves code highlight isolation")
+      expect(true, writer == devon.buf.record(managed).writer_token, "reopen preserves the writer")
+      if owned then
+        root:destroy()
+        expect(
+          true,
+          writer == devon.buf.record(managed).writer_token,
+          "destroy preserves the writer"
+        )
+        devon.buf.destroy(managed)
+      else
+        devon.buf.detach(managed, writer)
+        expect_render_denied(managed, "does not allow render text writes")
+        root:close()
+        expect(nil, devon.buf.record(managed), "closing releases the decoration-only guard")
+        assert(root:open())
+        expect_readonly_borrow(managed)
+        root:destroy()
+        expect(nil, devon.buf.record(managed), "destroy releases the reopened borrow")
+      end
+    end
+  end
+end
+
+function cases.layout_destroy_retries_vetoed_wipeout()
+  for _, retry in ipairs({ "destroy", "close_all" }) do
+    local host = new_grid(120, 40)
+    local widget, calls = detail_widget()
+    local client = "wipe-" .. retry
+    local layout, closes = console("float", {
+      client = client,
+      panes = { { name = "primary" }, { name = "detail", widget = widget } },
+    })
+    open_pair(layout)
+    local other = layout:pane("primary"):bufnr()
+    local vetoed = layout:pane("detail"):bufnr()
+    api.nvim_create_autocmd("BufWipeout", {
+      buffer = vetoed,
+      once = true,
+      command = "throw 'test pane wipe veto'",
+    })
+
+    local failure
+    -- Let Neovim unwind the Vimscript exception before retrying in Lua.
+    expect_error("native BufWipeout veto runs during destroy", function()
+      api.nvim_win_call(host, function()
+        failure = expect_error("destroy surfaces the buffer deletion failure", function()
+          layout:destroy()
+        end, "failed to delete owned buffer")
+      end)
+    end, "test pane wipe veto")
+    assert(failure, "destroy returned an error before Neovim unwound the veto")
+    expect_closed_layout(layout)
+    expect({ host }, api.nvim_list_wins(), "failed deletion leaves no layout windows")
+    expect(true, api.nvim_buf_is_valid(vetoed), "vetoed buffer remains available for retry")
+    expect(false, api.nvim_buf_is_valid(other), "destroy still deletes the other owned buffer")
+    expect(1, calls.destroy, "the widget is destroyed once before retry")
+    expect(1, closes(), "first destroy closes the layout once")
+    expect(false, layout:open(), "partially disposed layout cannot reopen")
+
+    if retry == "close_all" then
+      devon.close_all({ client = client })
+    else
+      layout:destroy()
+    end
+    expect(false, api.nvim_buf_is_valid(vetoed), retry .. " reclaims the vetoed buffer")
+    expect_error("layout is fully destroyed after retry", function()
+      layout:open()
+    end, "destroyed")
+    expect(1, calls.destroy, "retry never calls widget destroy again")
+    expect(1, closes(), "retry never emits a second on_close")
+  end
+end
+
+local function external_close(layout, primary, detail, mapped)
+  api.nvim_set_current_win(primary)
+  if mapped then
+    keys("<C-w>c")
+  else
+    vim.cmd.close()
+  end
+  expect_closed_layout(layout)
+  expect(false, api.nvim_win_is_valid(primary), "external command closes the requested window")
+  expect(true, api.nvim_win_is_valid(detail), "sibling cleanup is still deferred")
+end
+
+function cases.layout_external_close()
+  for _, mode in ipairs(modes) do
+    for _, mapped in ipairs({ false, true }) do
+      new_grid(120, 40)
+      local layout, closes = console(mode)
+      local primary, detail = open_pair(layout)
+      local detail_buf = layout:pane("detail"):bufnr()
+      external_close(layout, primary, detail, mapped)
+      scheduled_checkpoint()
+      expect(false, api.nvim_win_is_valid(detail), "deferred close retires the sibling")
+      expect_closed_layout(layout)
+      expect(1, closes(), "the external close emits on_close once")
+      expect(true, api.nvim_buf_is_valid(detail_buf), "external close retains the sibling buffer")
+      open_pair(layout)
+      expect(detail_buf, layout:pane("detail"):bufnr(), "reopen uses the retained buffer")
+      layout:destroy()
+    end
+  end
+end
+
+function cases.layout_external_close_reopen_race()
+  for _, mode in ipairs(modes) do
+    new_grid(120, 40)
+    local layout, closes = console(mode)
+    local primary, retiring = open_pair(layout)
+    local detail_buf = layout:pane("detail"):bufnr()
+    external_close(layout, primary, retiring, false)
+    local fresh_primary, fresh_detail = open_pair(layout)
+    assert(
+      retiring ~= fresh_detail,
+      "reopen allocates a fresh detail window before draining cleanup"
+    )
+    scheduled_checkpoint()
+    expect(false, api.nvim_win_is_valid(retiring), "cleanup closes the old sibling after reopen")
+    expect(true, api.nvim_win_is_valid(fresh_primary), "cleanup preserves the new primary")
+    expect(true, api.nvim_win_is_valid(fresh_detail), "cleanup preserves the new detail")
+    expect(true, layout:is_open(), "cleanup leaves the reopened layout open")
+    expect(
+      { fresh_primary, fresh_detail },
+      { layout:winid("primary"), layout:winid("detail") },
+      "cleanup preserves the new public bindings"
+    )
+    expect(
+      detail_buf,
+      api.nvim_win_get_buf(fresh_detail),
+      "the fresh window still displays the retained buffer"
+    )
+    expect(1, closes(), "reopen race emits one on_close")
+    layout:destroy()
+  end
+end
+
+function cases.layout_external_close_destroy_race()
+  for _, mode in ipairs(modes) do
+    local host = new_grid(120, 40)
+    local layout, closes = console(mode)
+    local primary, retiring = open_pair(layout)
+    local primary_buf, detail_buf = layout:pane("primary"):bufnr(), layout:pane("detail"):bufnr()
+    external_close(layout, primary, retiring, false)
+    layout:destroy()
+    scheduled_checkpoint()
+    expect(false, api.nvim_win_is_valid(retiring), "destroy race retires the sibling")
+    expect({ host }, api.nvim_list_wins(), "destroy race preserves the host and leaks no windows")
+    expect(false, api.nvim_buf_is_valid(primary_buf), "destroy race deletes the primary buffer")
+    expect(false, api.nvim_buf_is_valid(detail_buf), "destroy race deletes the sibling buffer")
+    expect(1, closes(), "the destroy race emits on_close once")
+  end
+end
+
+function cases.layout_only_hands_back_the_sole_split()
+  for _, tab_count in ipairs({ 1, 2 }) do
+    new_grid(120, 40)
+    local other_tab
+    if tab_count == 2 then
+      other_tab = api.nvim_get_current_tabpage()
+      vim.cmd.tabnew()
+    end
+    local tab = api.nvim_get_current_tabpage()
+    local host = api.nvim_get_current_buf()
+    local layout, closes = console("split", {
+      panes = { { name = "primary" }, { name = "detail", bufnr = host, role = "code" } },
+    })
+    local primary, detail = open_pair(layout)
+    local primary_buf = layout:pane("primary"):bufnr()
+    expect(true, vim.wo[primary].winfixbuf, "owned pane starts pinned")
+    api.nvim_set_current_win(primary)
+    vim.cmd.only()
+    expect_closed_layout(layout)
+    scheduled_checkpoint()
+    expect(false, api.nvim_win_is_valid(detail), ":only closes the other pane")
+    expect(true, api.nvim_tabpage_is_valid(tab), ":only preserves the affected tabpage")
+    expect(tab, api.nvim_get_current_tabpage(), ":only keeps the affected tabpage current")
+    expect(tab_count, #api.nvim_list_tabpages(), ":only preserves the tab count")
+    expect(
+      { primary },
+      api.nvim_tabpage_list_wins(tab),
+      ":only hands back the sole window in place"
+    )
+    expect(
+      host,
+      api.nvim_win_get_buf(primary),
+      ":only restores the host borrowed by the other pane"
+    )
+    expect(false, vim.wo[primary].winfixbuf, ":only releases the pane pin")
+    expect(1, closes(), ":only emits on_close once")
+    expect(true, api.nvim_buf_is_valid(primary_buf), ":only retains the closed layout buffer")
+    layout:destroy()
+    expect(
+      { primary },
+      api.nvim_tabpage_list_wins(tab),
+      "destroy leaves the handed-back window intact"
+    )
+    if other_tab then
+      expect(true, api.nvim_tabpage_is_valid(other_tab), "the other tabpage survives hand-back")
+      vim.cmd.tabonly()
+    end
+  end
+end
+
+function cases.layout_only_during_widget_hooks_hands_back_the_host()
+  for _, hook in ipairs({ "attach", "on_resize" }) do
+    for _, tab_count in ipairs({ 1, 2 }) do
+      new_grid(120, 40)
+      if tab_count == 2 then
+        vim.cmd.tabnew()
+      end
+      local tab, host = api.nvim_get_current_tabpage(), api.nvim_get_current_buf()
+      local survivor
+      local widget = {
+        attach = function() end,
+        detach = function() end,
+        destroy = function() end,
+      }
+      widget[hook] = function(_, ctx)
+        survivor = ctx.winid
+        api.nvim_set_current_win(survivor)
+        vim.cmd.only()
+      end
+      local layout, closes = console("split", {
+        orientation = "horizontal",
+        panes = {
+          { name = "primary", widget = widget, win_opts = { winfixwidth = true, number = true } },
+          { name = "detail", bufnr = host, role = "code" },
+        },
+      })
+      local owned = layout:pane("primary"):bufnr()
+      if hook == "attach" then
+        expect(false, layout:open(), "attach-time :only cancels opening")
+      else
+        open_pair(layout)
+        api.nvim_exec_autocmds("VimResized", { modeline = false })
+        scheduled_checkpoint()
+      end
+      assert(survivor, "widget hook executes :only in its pane")
+      expect_closed_layout(layout)
+      expect({ survivor }, api.nvim_tabpage_list_wins(tab), ":only returns the existing split")
+      expect(tab, api.nvim_get_current_tabpage(), ":only keeps the affected tab current")
+      expect(tab_count, #api.nvim_list_tabpages(), ":only keeps the tab count")
+      expect(host, api.nvim_win_get_buf(survivor), ":only restores the original host buffer")
+      expect(false, vim.wo[survivor].winfixbuf, ":only releases the Devon pin")
+      expect(false, vim.wo[survivor].winfixwidth, ":only restores the prior width option")
+      expect(false, vim.wo[survivor].number, ":only restores the prior number option")
+      expect(true, api.nvim_buf_is_valid(owned), "rollback retains the owned pane buffer")
+      expect(hook == "attach" and 0 or 1, closes(), "only an open layout emits on_close")
+      layout:destroy()
+      expect(true, api.nvim_win_is_valid(survivor), "destroy keeps the handed-back window")
+      if tab_count == 2 then
+        vim.cmd.tabonly()
+      end
+    end
+  end
+end
+
+function cases.layout_only_keeps_the_shared_host_in_its_lent_pane()
+  new_grid(120, 40)
+  local host_buf = code_buffer({ "host text" })
+  api.nvim_set_current_buf(host_buf)
+  local layout, closes = console("split", {
+    panes = {
+      {
+        name = "primary",
+        bufnr = host_buf,
+        attachment = "lent_display",
+        title = "Lent host",
+        win_opts = { number = true },
+      },
+      { name = "detail", bufnr = host_buf, role = "code" },
+    },
+  })
+  local primary, detail = open_pair(layout)
+  expect(host_buf, api.nvim_win_get_buf(primary), "the lent pane displays the original host")
+  expect(host_buf, api.nvim_win_get_buf(detail), "the code pane shares the host")
+  expect(true, vim.wo[primary].winfixbuf, "Devon pins the lent pane")
+  expect(true, vim.wo[primary].number, "Devon applies the pane option")
+  contains(vim.wo[primary].winbar, "Lent host", "Devon adds the pane title")
+
+  api.nvim_set_current_win(primary)
+  local added = 0
+  local watch = api.nvim_create_autocmd("BufAdd", {
+    callback = function()
+      added = added + 1
+    end,
+  })
+  vim.cmd.only()
+  scheduled_checkpoint()
+  api.nvim_del_autocmd(watch)
+  expect_closed_layout(layout)
+  expect({ primary }, api.nvim_list_wins(), ":only keeps the surviving split")
+  expect(host_buf, api.nvim_win_get_buf(primary), "retirement keeps the original host in place")
+  expect({ "host text" }, lines(host_buf), "retirement preserves the host contents")
+  expect(0, added, "retirement creates no fallback buffer")
+  expect(false, vim.wo[primary].winfixbuf, "retirement releases the Devon pin")
+  expect(false, vim.wo[primary].number, "retirement restores the window option")
+  expect("", vim.wo[primary].winbar, "retirement releases the Devon winbar")
+  expect("", vim.wo[primary].winhighlight, "retirement releases the Devon focus chrome")
+  expect(1, closes(), ":only emits on_close once")
+  layout:destroy()
+end
+
+function cases.layout_only_discards_an_unused_hand_back_buffer()
+  new_grid(120, 40)
+  local host, caller = code_buffer(), code_buffer()
+  api.nvim_set_current_buf(host)
+  vim.bo[host].bufhidden = "wipe"
+  local layout = console("split")
+  local primary = open_pair(layout)
+  vim.cmd.only()
+  expect(false, api.nvim_buf_is_valid(host), "the original host is gone")
+  local blank
+  api.nvim_create_autocmd("BufAdd", {
+    once = true,
+    callback = function(ev)
+      blank = ev.buf
+      api.nvim_win_set_buf(primary, caller)
+    end,
+  })
+  scheduled_checkpoint()
+  expect(caller, api.nvim_win_get_buf(primary), "hand-back keeps the caller's BufAdd selection")
+  expect(false, api.nvim_buf_is_valid(assert(blank)), "the unused fallback buffer is deleted")
+  layout:destroy()
+end
+
+function cases.layout_only_preserves_a_replaced_pin_on_the_same_lent_buffer()
+  for _, phase in ipairs({ "after_close", "attach", "on_resize", "on_close" }) do
+    new_grid(120, 40)
+    local lent = code_buffer({ "lent display" })
+    local survivor
+    local function replace_options()
+      for _, option in ipairs({ "winfixbuf", "winfixwidth", "winfixheight" }) do
+        vim.wo[survivor][option] = false
+        vim.wo[survivor][option] = true
+      end
+    end
+    local widget = { attach = function() end, detach = function() end, destroy = function() end }
+    if phase == "attach" or phase == "on_resize" then
+      widget[phase] = function(_, ctx)
+        survivor = ctx.winid
+        api.nvim_set_current_win(survivor)
+        vim.cmd.only()
+        replace_options()
+      end
+    end
+    local before = api.nvim_get_autocmds({ event = "OptionSet" })
+    local layout = console("split", {
+      panes = {
+        {
+          name = "primary",
+          bufnr = lent,
+          attachment = "lent_display",
+          widget = widget,
+          win_opts = { winfixwidth = true, winfixheight = true, number = true },
+        },
+        { name = "detail" },
+      },
+      on_close = phase == "on_close" and replace_options or nil,
+    })
+    if phase == "attach" then
+      expect(false, layout:open(), ":only in attach cancels opening")
+    else
+      local primary = open_pair(layout)
+      expect(true, vim.wo[primary].winfixbuf, "the lent display starts with a Devon pin")
+      if phase == "on_resize" then
+        api.nvim_exec_autocmds("VimResized", { modeline = false })
+      else
+        survivor = primary
+        vim.cmd.only()
+        if phase == "after_close" then
+          replace_options()
+        end
+      end
+    end
+    scheduled_checkpoint()
+    expect_closed_layout(layout)
+    expect({ survivor }, api.nvim_list_wins(), ":only keeps the surviving window")
+    expect(lent, api.nvim_win_get_buf(survivor), "re-pinning keeps the same lent buffer")
+    expect(true, vim.wo[survivor].winfixbuf, phase .. " preserves the caller's pin")
+    expect(true, vim.wo[survivor].winfixwidth, phase .. " preserves the caller's width option")
+    expect(true, vim.wo[survivor].winfixheight, phase .. " preserves the caller's height option")
+    expect(false, vim.wo[survivor].number, phase .. " restores Devon's number option")
+    expect(before, api.nvim_get_autocmds({ event = "OptionSet" }), "retirement removes observers")
+    layout:destroy()
+  end
+end
+
+function cases.native_buffer_switch_restores_the_outgoing_lent_window_options()
+  for _, retire in ipairs({ false, true }) do
+    local host = new_grid(120, 40)
+    local lent, caller = code_buffer(), code_buffer()
+    local opts = {
+      bufnr = lent,
+      attachment = "lent_display",
+      title = "Lent",
+      win_opts = { number = true, wrap = false, winfixbuf = false },
+    }
+    local root, id
+    if retire then
+      root = console("split", {
+        panes = { vim.tbl_extend("force", opts, { name = "primary" }), { name = "detail" } },
+      })
+      id = open_pair(root)
+    else
+      root = devon.win.new("split", opts)
+      id = assert(root:open())
+    end
+    local function options()
+      return { vim.wo[id].number, vim.wo[id].wrap }
+    end
+    expect({ true, false }, options(), "the display applies Devon options")
+    api.nvim_set_current_win(host)
+    expect({ true, false }, options(), "a focus change leaves the display options active")
+    api.nvim_set_current_win(id)
+    if retire then
+      vim.cmd.only()
+    end
+    vim.cmd.buffer(caller)
+    if retire then
+      scheduled_checkpoint()
+    end
+    expect({ false, true }, options(), "the caller buffer keeps its local options")
+    vim.cmd.buffer(lent)
+    expect({ false, true }, options(), "revisiting the lent buffer keeps its original options")
+    expect("", vim.wo[id].winbar, "revisiting the lent buffer does not restore Devon's winbar")
+    root:destroy()
+  end
+end
+
+function cases.layout_only_releases_recorded_options_after_a_buffer_switch()
+  for _, devon_sets_width in ipairs({ true, false }) do
+    new_grid(120, 40)
+    local opts = { number = true }
+    if devon_sets_width then
+      opts.winfixwidth = true
+    end
+    local layout = console("split", {
+      panes = { { name = "primary", win_opts = opts }, { name = "detail" } },
+    })
+    local primary = open_pair(layout)
+    expect(devon_sets_width, vim.wo[primary].winfixwidth, "Devon only writes requested width")
+    if not devon_sets_width then
+      vim.wo[primary].winfixwidth = true
+    end
+    vim.wo[primary].winfixheight = true
+    vim.cmd.only()
+    expect_closed_layout(layout)
+    vim.wo[primary].winfixbuf = false
+    local caller = code_buffer({ "selected before deferred cleanup" })
+    vim.cmd.buffer(caller)
+    vim.wo[primary].winfixbuf = true
+    scheduled_checkpoint()
+    expect(caller, api.nvim_win_get_buf(primary), "retirement keeps the caller's new buffer")
+    expect(true, vim.wo[primary].winfixbuf, "retirement keeps the caller's pin")
+    expect(
+      not devon_sets_width,
+      vim.wo[primary].winfixwidth,
+      "retirement restores only Devon width"
+    )
+    expect(true, vim.wo[primary].winfixheight, "retirement keeps the caller's height option")
+    expect(false, vim.wo[primary].number, "retirement releases the recorded number option")
+    layout:destroy()
+  end
+end
+
+function cases.layout_only_preserves_caller_pins_and_buffers()
+  for _, pane_spec in ipairs({
+    { name = "primary", role = "code", attachment = "borrowed_readonly" },
+    { name = "primary", win_opts = "inherit", attachment = "lent_display" },
+  }) do
+    new_grid(120, 40)
+    local caller = code_buffer()
+    pane_spec.bufnr = caller
+    local layout, closes = console("split", { panes = { pane_spec, { name = "detail" } } })
+    local primary = open_pair(layout)
+    vim.wo[primary].winfixbuf = true
+    vim.cmd.only()
+    expect_closed_layout(layout)
+    scheduled_checkpoint()
+    expect({ primary }, api.nvim_list_wins(), ":only keeps the caller's window")
+    expect(caller, api.nvim_win_get_buf(primary), ":only keeps the caller's buffer")
+    expect(true, vim.wo[primary].winfixbuf, ":only preserves the caller's winfixbuf")
+    expect({}, mapping(caller, "q"), ":only detaches layout actions from the caller buffer")
+    expect(1, closes(), ":only emits on_close once")
+    layout:destroy()
+    expect(caller, api.nvim_win_get_buf(primary), "destroy preserves caller window and buffer")
+  end
+
+  new_grid(120, 40)
+  local layout, closes = console("split")
+  local primary = open_pair(layout)
+  local caller = code_buffer({ "selected after :only" })
+  vim.cmd.only()
+  expect_closed_layout(layout)
+  vim.wo[primary].winfixbuf = false
+  api.nvim_win_set_buf(primary, caller)
+  vim.wo[primary].winfixbuf = true
+  scheduled_checkpoint()
+  expect({ primary }, api.nvim_list_wins(), "deferred hand-back keeps the surviving window")
+  expect(caller, api.nvim_win_get_buf(primary), "deferred hand-back keeps the user's new buffer")
+  expect(true, vim.wo[primary].winfixbuf, "deferred hand-back preserves the new user pin")
+  expect(1, closes(), ":only emits on_close once after a buffer change")
+  layout:destroy()
+end
+
+function cases.layout_tabclose()
+  for _, mode in ipairs(modes) do
+    local host = new_grid(120, 40)
+    local host_tab = api.nvim_get_current_tabpage()
+    vim.cmd.tabnew()
+    local tab = api.nvim_get_current_tabpage()
+    local layout, closes = console(mode)
+    local primary, detail = open_pair(layout)
+    local bufnr = layout:pane("detail"):bufnr()
+    vim.cmd.tabclose()
+    scheduled_checkpoint()
+    expect_closed_layout(layout)
+    expect(false, api.nvim_tabpage_is_valid(tab), ":tabclose closes the layout's tabpage")
+    expect(false, api.nvim_win_is_valid(primary), ":tabclose closes the primary window")
+    expect(false, api.nvim_win_is_valid(detail), ":tabclose closes the detail window")
+    expect(host_tab, api.nvim_get_current_tabpage(), ":tabclose preserves the host tabpage")
+    expect({ host }, api.nvim_list_wins(), ":tabclose creates no replacement windows")
+    expect(1, closes(), ":tabclose emits on_close once")
+    expect(true, api.nvim_buf_is_valid(bufnr), ":tabclose is reversible")
+    layout:destroy()
+  end
+end
+
+local function vim_resized(cols, usable_rows)
+  vim.o.columns, vim.o.lines = cols, usable_rows + vim.o.cmdheight
+  api.nvim_exec_autocmds("VimResized", { modeline = false })
+  scheduled_checkpoint()
+end
+
+local function win_resized(windows)
+  -- :doautocmd leaves the native read-only v:event empty. Supply its transient payload.
+  local previous = rawget(vim.v, "event")
+  rawset(vim.v, "event", { windows = windows })
+  local ok, err = pcall(api.nvim_exec_autocmds, "WinResized", { modeline = false })
+  rawset(vim.v, "event", previous)
+  assert(ok, err)
+  scheduled_checkpoint()
+end
+
+function cases.layout_global_resize_and_expected_closes()
+  local host = new_grid(120, 40)
+  local host_buf = api.nvim_win_get_buf(host)
+  local widget, calls = detail_widget()
+  local rebinds = {}
+  local layout, closes = console("float", {
+    panes = { { name = "primary" }, { name = "detail", widget = widget } },
+    on_pane_rebind = function(...)
+      expect(2, select("#", ...), "on_pane_rebind passes exactly two arguments")
+      local name, winid = ...
+      expect("string", type(name), "on_pane_rebind passes the pane name")
+      assert(winid == nil or (type(winid) == "number" and winid % 1 == 0), "rebind window ID type")
+      rebinds[#rebinds + 1] = { name, winid }
+    end,
+  })
+  local primary, detail = open_pair(layout)
+  expect({ { "primary", primary }, { "detail", detail } }, rebinds, "opening rebinds both panes")
+  expect("horizontal", layout:orientation(), "wide console opens horizontally")
+  local changes = 0
+  local unsubscribe = layout:on("orientation", function()
+    changes = changes + 1
+  end)
+  api.nvim_set_current_win(host)
+  scheduled_checkpoint()
+
+  local resize_before = calls.resize
+  local width_before = api.nvim_win_get_width(detail)
+  vim_resized(136, 42)
+  expect(host_buf, api.nvim_get_current_buf(), "VimResized runs from the host buffer")
+  expect(
+    { primary, detail },
+    { layout:winid("primary"), layout:winid("detail") },
+    "same-binding resize preserves both windows"
+  )
+  assert(
+    width_before ~= api.nvim_win_get_width(detail),
+    "global VimResized applies new pane geometry"
+  )
+  expect(resize_before + 1, calls.resize, "same-binding resize calls widget on_resize once")
+  expect(1, calls.attach, "same-binding resize does not reattach")
+  expect(0, calls.detach, "same-binding resize does not detach")
+  expect(0, calls.dispose, "same-binding resize retains the writer grant")
+
+  vim.o.columns, vim.o.lines = 70, 55
+  win_resized({ host })
+  expect("horizontal", layout:orientation(), "WinResized ignores unrelated windows")
+  expect(0, changes, "unrelated changes emit no orientation event")
+  win_resized({ host, detail })
+  expect(
+    host_buf,
+    api.nvim_get_current_buf(),
+    "member WinResized is delivered from the host buffer"
+  )
+  expect("vertical", layout:orientation(), "WinResized scans past unrelated IDs in v:event.windows")
+  expect(1, changes, "topology change emits one orientation event")
+  expect(true, layout:is_open(), "expected WinClosed preserves open state")
+  expect(0, closes(), "expected WinClosed does not emit on_close")
+
+  local former_detail = assert(layout:winid("detail"))
+  assert(layout:focus("primary"))
+  api.nvim_set_current_win(host)
+  vim_resized(40, 11)
+  expect("single", layout:orientation(), "global VimResized collapses from the host buffer")
+  expect(nil, layout:winid("detail"), "single orientation unbinds the detail pane")
+  expect(
+    false,
+    api.nvim_win_is_valid(former_detail),
+    "relayout physically retires the detail window"
+  )
+  expect(true, layout:is_open(), "relayout closure is still open")
+  expect(0, closes(), "expected relayout closure leaves on_close untouched")
+  expect(2, changes, "each actual orientation change emits once")
+  expect(
+    { { "primary", primary }, { "detail", detail }, { "detail", nil } },
+    rebinds,
+    "collapse rebinds the hidden detail pane with an explicit nil winid"
+  )
+  unsubscribe()
+  layout:destroy()
+  expect(1, calls.destroy, "layout destroy calls the original widget once")
+end
+
+function cases.layout_background_float_resize_stays_in_its_tab()
+  new_grid(40, 12)
+  local tab = api.nvim_get_current_tabpage()
+  local layout, closes = console("float")
+  expect(true, layout:open(), "narrow float layout opens")
+  expect("single", layout:orientation(), "narrow layout starts with only its primary pane")
+  local primary = assert(layout:winid("primary"))
+  expect(nil, layout:winid("detail"), "detail starts hidden")
+
+  vim.cmd.tabnew()
+  local user_tab, user_win = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+  vim_resized(120, 39)
+  expect("horizontal", layout:orientation(), "background resize reveals the second pane")
+  expect(primary, layout:winid("primary"), "resize preserves the original pane window")
+  local detail = assert(layout:winid("detail"))
+  expect(tab, api.nvim_win_get_tabpage(primary), "primary stays in the original tab")
+  expect(tab, api.nvim_win_get_tabpage(detail), "detail opens in the original tab")
+  expect({ user_win }, api.nvim_tabpage_list_wins(user_tab), "user tab gains no windows")
+  expect(user_tab, api.nvim_get_current_tabpage(), "resize preserves the user's current tab")
+  expect(user_win, api.nvim_get_current_win(), "resize preserves the user's current window")
+
+  vim.cmd("tabclose " .. api.nvim_tabpage_get_number(tab))
+  scheduled_checkpoint()
+  expect_closed_layout(layout)
+  expect(1, closes(), "closing the background tab closes the layout once")
+  expect({ user_win }, api.nvim_list_wins(), "closing the background tab preserves the user window")
+  local reopened_primary, reopened_detail = open_pair(layout)
+  expect(user_tab, api.nvim_win_get_tabpage(reopened_primary), "reopen tracks its new tab")
+  expect(
+    user_tab,
+    api.nvim_win_get_tabpage(reopened_detail),
+    "both reopened floats use the new tab"
+  )
+  layout:destroy()
+end
+
+function cases.layout_failed_split_relayout_closes_atomically()
+  local host = new_grid(120, 40)
+  local layout, closes = console("split")
+  local primary, detail = open_pair(layout)
+  expect("horizontal", layout:orientation(), "wide split layout starts horizontal")
+  local detail_bufnr = layout:pane("detail"):bufnr()
+  api.nvim_set_current_win(host)
+  local attempted_detail
+  api.nvim_create_autocmd("BufWinEnter", {
+    buffer = detail_bufnr,
+    once = true,
+    callback = function()
+      local windows = fn.win_findbuf(detail_bufnr)
+      expect(1, #windows, "relayout opens one replacement detail window")
+      attempted_detail = windows[1]
+      api.nvim_win_close(attempted_detail, true)
+    end,
+  })
+  local changes = 0
+  layout:on("orientation", function()
+    changes = changes + 1
+  end)
+  vim_resized(70, 54)
+  assert(attempted_detail and attempted_detail ~= detail, "BufWinEnter ran on the new detail pane")
+  expect_closed_layout(layout)
+  for _, id in ipairs({ primary, detail, attempted_detail }) do
+    expect(false, api.nvim_win_is_valid(id), "rollback leaves no previous or replacement pane")
+  end
+  expect({ host }, api.nvim_list_wins(), "rollback preserves the host window")
+  expect({}, mapping(detail_bufnr, "q"), "rollback clears the former pane's close mapping")
+  expect(0, changes, "failed relayout emits no orientation change")
+  expect(1, closes(), "failed relayout closes once")
+  open_pair(layout)
+  expect("vertical", layout:orientation(), "closed layout can reopen in the new orientation")
+  expect(detail_bufnr, layout:pane("detail"):bufnr(), "rollback retains the detail buffer")
+
+  api.nvim_set_current_win(host)
+  api.nvim_create_autocmd("BufWinEnter", {
+    buffer = detail_bufnr,
+    once = true,
+    callback = function()
+      layout:close()
+    end,
+  })
+  vim_resized(120, 39)
+  expect_closed_layout(layout)
+  expect({ host }, api.nvim_list_wins(), "closing during relayout also retires the in-flight split")
+  expect(2, closes(), "closing during relayout emits one additional on_close")
+  open_pair(layout)
+  expect("horizontal", layout:orientation(), "a cancelled relayout is also reversible")
+  layout:destroy()
+end
+
+function cases.layout_shared_buffer_views()
+  for _, mode in ipairs(modes) do
+    new_grid(120, 40)
+    vim.o.scrolloff = 0
+    local shared = code_buffer(row_text(80))
+    local layout = console(mode, {
+      panes = {
+        { name = "primary", role = "code", bufnr = shared, attachment = "borrowed_readonly" },
+        { name = "detail", role = "code", bufnr = shared, attachment = "borrowed_readonly" },
+      },
+    })
+    local primary, detail = open_pair(layout)
+    local function view(winid)
+      return api.nvim_win_call(winid, function()
+        local saved = fn.winsaveview()
+        return { lnum = saved.lnum, col = saved.col, topline = saved.topline }
+      end)
+    end
+    local primary_view = { lnum = 24, col = 3, topline = 19 }
+    local detail_view = { lnum = 57, col = 5, topline = 51 }
+    api.nvim_win_call(primary, function()
+      fn.winrestview(primary_view)
+    end)
+    api.nvim_win_call(detail, function()
+      fn.winrestview(detail_view)
+    end)
+    expect(primary_view, view(primary), "primary keeps its own cursor and scrolling")
+    expect(detail_view, view(detail), "detail has a different view on the same buffer")
+    expect(shared, api.nvim_win_get_buf(primary), "primary displays the borrowed buffer")
+    expect(shared, api.nvim_win_get_buf(detail), "detail displays the same borrowed buffer")
+    layout:close()
+    primary, detail = open_pair(layout)
+    expect(primary_view, view(primary), "reopen restores the primary view")
+    expect(detail_view, view(detail), "reopen restores the independent detail view")
+    layout:destroy()
+    expect(row_text(80), lines(shared), "teardown preserves the shared caller buffer")
+  end
+end
+
+local function expect_orientation_steps(layout, steps)
+  for _, step in ipairs(steps) do
+    local cols, rows, expected = unpack(step)
+    vim_resized(cols, rows)
+    expect(expected, layout:orientation(), ("orientation at %dx%d usable cells"):format(cols, rows))
+    expect(true, layout:is_open(), "orientation change keeps the layout open")
+  end
+end
+
+function cases.layout_partial_breakpoints_and_explicit_sizes()
+  -- One configured border contributes two cells on each axis across the two panes.
+  new_grid(92, 41)
+  local layout = console("float", {
+    border = "none",
+    panes = {
+      { name = "primary", size = 40, border = "single" },
+      { name = "detail", size = { cells = 50 } },
+    },
+  })
+  open_pair(layout)
+  expect(
+    "horizontal",
+    layout:orientation(),
+    "number plus cells and border overhead fit at 92 columns"
+  )
+  expect_orientation_steps(layout, {
+    { 91, 40, "single" },
+    { 95, 40, "single" },
+    { 96, 40, "horizontal" },
+  })
+  layout:destroy()
+
+  new_grid(110, 31)
+  layout = console("float", {
+    border = "none",
+    hysteresis = 4,
+    breakpoints = { horizontal = { cols = 110 } },
+    panes = {
+      { name = "primary", size = { min = 12 }, border = "single" },
+      { name = "detail", size = { cells = 14 } },
+    },
+  })
+  open_pair(layout)
+  expect("horizontal", layout:orientation(), "partial override applies its horizontal width")
+  expect_orientation_steps(layout, {
+    { 109, 28, "vertical" },
+    { 113, 28, "vertical" },
+    { 114, 28, "horizontal" },
+    { 109, 27, "single" },
+    { 109, 31, "single" },
+    { 109, 32, "vertical" },
+  })
+  layout:destroy()
+end
+
+function cases.layout_full_breakpoints_and_hysteresis()
+  new_grid(88, 28)
+  local layout = console("float", {
+    border = "none",
+    hysteresis = 4,
+    breakpoints = { horizontal = { cols = 88, lines = 27 }, vertical = { cols = 70, lines = 16 } },
+  })
+  open_pair(layout)
+  expect(
+    "horizontal",
+    layout:orientation(),
+    "full override can enter horizontal below the built-in width"
+  )
+  expect_orientation_steps(layout, {
+    { 88, 26, "vertical" },
+    { 69, 26, "single" },
+    { 74, 19, "single" },
+    { 73, 20, "single" },
+    { 74, 20, "vertical" },
+    { 70, 16, "vertical" },
+    { 70, 15, "single" },
+    { 80, 24, "vertical" },
+    { 91, 31, "vertical" },
+    { 92, 30, "vertical" },
+    { 92, 31, "horizontal" },
+  })
+  layout:destroy()
+end
+
+function cases.layout_aggregate_defaults_for_unspecified_minimums()
+  local sizes = {
+    { label = "{}", value = {} },
+    { label = "max", value = { max = 80 } },
+    { label = "ratio", value = { ratio = 0.4 } },
+    { label = "ratio and max", value = { ratio = 0.4, max = 80 } },
+    { label = "auto", value = "auto" },
+    { label = "nil" },
+  }
+  for index, size in ipairs(sizes) do
+    new_grid(96, 21)
+    local first, second = 8, size.value
+    if index % 2 == 0 then
+      first, second = second, first
+    end
+    local layout = console("float", {
+      border = "none",
+      panes = { { name = "primary", size = first }, { name = "detail", size = second } },
+    })
+    open_pair(layout)
+    expect(
+      "horizontal",
+      layout:orientation(),
+      size.label .. " enters horizontal at default 96 columns"
+    )
+    expect_orientation_steps(layout, {
+      { 95, 20, "vertical" },
+      { 95, 19, "single" },
+      { 64, 23, "single" },
+      { 63, 24, "single" },
+      { 64, 24, "vertical" },
+      { 60, 20, "vertical" },
+      { 59, 20, "single" },
+      { 64, 24, "vertical" },
+      { 99, 24, "vertical" },
+      { 100, 24, "horizontal" },
+    })
+    layout:destroy()
+  end
+end
+
+function cases.layout_resolution_matrix()
+  local border = { "+", "-", "+", "|", "+", "-", "+", "|" }
+  for _, mode in ipairs(modes) do
+    for _, row in ipairs({
+      { 40, 12, "single" },
+      { 60, 20, "single" },
+      { 80, 24, "vertical" },
+      { 70, 55, "vertical" },
+      { 120, 40, "horizontal" },
+      { 220, 65, "horizontal" },
+      { 320, 80, "horizontal" },
+      { 80, 24, "vertical", "unicode" },
+      { 80, 24, "vertical", "nerd" },
+    }) do
+      local cols, rows, orientation, preset = unpack(row)
+      vim.o.termguicolors = not preset
+      vim.o.ambiwidth = preset and "double" or "single"
+      new_grid(cols, rows)
+      local layout = console(mode, { border = border, icons = preset })
+      local label = ("%s %dx%d %s"):format(mode, cols, rows, preset or "ascii")
+      expect(true, layout:open(), label .. " opens")
+      expect(orientation, layout:orientation(), label .. " selects the expected orientation")
+      local visible = 0
+      for _, name in ipairs({ "primary", "detail" }) do
+        local winid = layout:winid(name)
+        if winid then
+          visible = visible + 1
+          local config = api.nvim_win_get_config(winid)
+          assert(
+            api.nvim_win_get_width(winid) > 0 and api.nvim_win_get_height(winid) > 0,
+            label .. " has a positive interior"
+          )
+          if mode == "float" then
+            expect(border, config.border, label .. " retains the configured border")
+          else
+            expect("", config.relative, label .. " keeps an ordinary split")
+            expect(nil, config.border, label .. " split has no float border")
+          end
+        end
+      end
+      expect(orientation == "single" and 1 or 2, visible, label .. " shows the expected panes")
+      layout:destroy()
+    end
+  end
+end
+
+function cases.layout_last_ordinary_window_with_float()
+  new_grid(120, 40)
+  local tab = api.nvim_get_current_tabpage()
+  local layout, closes = console("split", { orientation = "single" })
+  expect(true, layout:open(), "single split layout opens")
+  local primary = assert(layout:winid("primary"))
+  local owned_buf = layout:pane("primary"):bufnr()
+  for _, sibling in ipairs(ordinary_windows(tab)) do
+    if sibling ~= primary then
+      api.nvim_win_close(sibling, true)
+    end
+  end
+  local float_buf = api.nvim_create_buf(false, true)
+  local float = api.nvim_open_win(float_buf, false, {
+    relative = "editor",
+    row = 0,
+    col = 0,
+    width = 8,
+    height = 3,
+    border = "none",
+  })
+  expect({ primary }, ordinary_windows(tab), "E444 fixture has one ordinary window")
+  expect(2, #api.nvim_tabpage_list_wins(tab), "E444 fixture also contains a float")
+  expect(1, #api.nvim_list_tabpages(), "E444 fixture has only one tabpage")
+  local closed
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(primary),
+    once = true,
+    callback = function(ev)
+      closed = tonumber(ev.match)
+    end,
+  })
+  layout:close()
+  scheduled_checkpoint()
+  expect_closed_layout(layout)
+  expect(false, api.nvim_win_is_valid(primary), "original Devon split closes physically")
+  expect(primary, closed, "WinClosed fires for the original Devon split")
+  expect(1, closes(), "protecting the sole ordinary window closes the layout once")
+  local remaining = ordinary_windows(tab)
+  expect(1, #remaining, "the ordinary window has a replacement")
+  local replacement = api.nvim_win_get_buf(remaining[1])
+  assert(replacement ~= owned_buf, "the replacement hands back the owned buffer")
+  expect({ "" }, lines(replacement), "E444 replacement displays a blank buffer")
+  expect(false, vim.wo[remaining[1]].winfixbuf, "E444 replacement has no Devon pin")
+  expect(float_buf, api.nvim_win_get_buf(float), "the unrelated float survives the replacement")
+  layout:destroy()
+end
+
+function cases.layout_attach_closing_a_pane_rolls_back_open()
+  for _, mode in ipairs(modes) do
+    local host = new_grid(120, 40)
+    local layout, closes
+    local ids, disposals, detaches = {}, 0, 0
+    local should_close = true
+    local widget = {
+      attach = function(_, ctx)
+        expect(false, layout:is_open(), "layout stays uncommitted during initial attach")
+        ids = { assert(layout:winid("primary")), assert(ctx.winid) }
+        ctx.on_dispose(function()
+          disposals = disposals + 1
+        end)
+        if should_close then
+          api.nvim_win_close(ids[1], true)
+        end
+      end,
+      detach = function()
+        detaches = detaches + 1
+      end,
+      destroy = function() end,
+    }
+    layout, closes = console(mode, {
+      panes = { { name = "primary" }, { name = "detail", widget = widget } },
+    })
+    for attempt = 1, 2 do
+      expect(false, layout:open(), mode .. " refuses to open with a missing primary pane")
+      expect_closed_layout(layout)
+      for _, id in ipairs(ids) do
+        expect(false, api.nvim_win_is_valid(id), mode .. " rollback closes each pane window")
+      end
+      expect({ host }, api.nvim_list_wins(), mode .. " rollback preserves the host window")
+      expect(attempt, disposals, mode .. " rollback disposes the widget context")
+      expect(attempt, detaches, mode .. " rollback detaches the widget")
+      for _, name in ipairs({ "primary", "detail" }) do
+        expect({}, mapping(layout:pane(name):bufnr(), "q"), mode .. " rollback removes close maps")
+      end
+      expect(0, closes(), mode .. " uncommitted layout emits no close")
+    end
+    should_close = false
+    open_pair(layout)
+    layout:destroy()
+  end
+end
+
+function cases.layout_reserved_root()
+  local diagnostic = expect_error("reserved layout root", function()
+    console("float", { root = {} })
+  end, "root")
+  contains(diagnostic, "reserved", "root validation identifies the reserved field")
+end
+
+-- T020, Scenario B: fit preflight and rollback.
+
+function cases.layout_preflights_all_panes_before_opening()
+  local area, rejected
+  with_available_area("float", function(opts)
+    if opts.role == "detail" then
+      rejected = rejected + 1
+      return area
+    end
+  end, function()
+    local native_opens = 0
+    with_replacement(api, "nvim_open_win", function(open)
+      return function(...)
+        native_opens = native_opens + 1
+        return open(...)
+      end
+    end, function()
+      for _, size in ipairs({ { 0, 1 }, { 1, 0 } }) do
+        area = { avail_width = size[1], avail_height = size[2] }
+        rejected = 0
+        local layout, closes = console("float", { orientation = "horizontal", border = "single" })
+        expect_silent_refusal(function()
+          expect(false, layout:open(), "zero-axis detail preflight declines the whole layout")
+          expect_closed_layout(layout)
+        end)
+        assert(rejected > 0, "preflight reaches the constrained second pane")
+        expect(0, native_opens, "no pane opens before the all-pane preflight passes")
+        expect(0, closes(), "fit refusal emits no on_close")
+        layout:destroy()
+      end
+    end)
+  end)
+end
+
+function cases.layout_one_by_one_rescue()
+  with_available_area("float", function()
+    return { avail_width = 1, avail_height = 1 }
+  end, function()
+    local layout = console("float", { orientation = "single", border = "single", title = "Tiny" })
+    expect(true, layout:open(), "single layout opens at its 1x1 rescue boundary")
+    expect(true, layout:is_open(), "rescued layout publishes open state")
+    local winid = assert(layout:winid("primary"))
+    local config = api.nvim_win_get_config(winid)
+    expect({ 1, 1 }, { config.width, config.height }, "rescued pane has exact 1x1 interior")
+    assert(borderless(config), "rescued layout uses a borderless float")
+    expect("", vim.wo[winid].winbar, "rescued layout omits chrome on one row")
+    expect(nil, layout:winid("detail"), "single layout preflights only its visible pane")
+    layout:destroy()
+  end)
+end
+
+function cases.layout_pane_two_failure_rolls_back()
+  new_grid(120, 40)
+  devon.setup()
+  local attempts, first_win = 0, nil
+  local fault = "injected pane-2 open failure"
+  with_replacement(api, "nvim_open_win", function(open)
+    return function(...)
+      attempts = attempts + 1
+      if attempts == 2 then
+        assert(api.nvim_win_is_valid(first_win), "the first pane is live at the point of failure")
+        error(fault)
+      end
+      first_win = open(...)
+      return first_win
+    end
+  end, function()
+    local layout, closes = console("float", { orientation = "horizontal" })
+    local before = editor_state()
+    expect_error("layout propagates the pane-2 configuration error", function()
+      layout:open()
+    end, fault)
+    scheduled_checkpoint()
+    expect(2, attempts, "failure is injected after acquiring pane 1")
+    expect_closed_layout(layout)
+    expect(false, api.nvim_win_is_valid(first_win), "rollback closes pane 1")
+    expect(before, editor_state(), "rollback leaks no native windows or autocmds")
+    expect(0, closes(), "rollback emits no close for a layout that never opened")
+    open_pair(layout)
+    layout:destroy()
+  end)
+end
+
+-- T020, Scenario D: action ownership on a shared buffer.
+
+local function action(key, callback, opts)
+  return vim.tbl_extend("force", { key = key, desc = "Run " .. key, fn = callback }, opts or {})
+end
+
+local function shared_windows(bufnr)
+  local first = api.nvim_get_current_win()
+  api.nvim_win_set_buf(first, bufnr)
+  local second = api.nvim_open_win(bufnr, false, { win = first, split = "right" })
+  return first, second
+end
+
+function cases.actions_shared_dispatch_and_context()
+  local actions = devon.actions
+  local bufnr = code_buffer(row_text(8))
+  local default_calls = {}
+  local default_spec = action("zX", function(ctx)
+    expect(api.nvim_get_current_win(), ctx.winid, "default action receives the active window")
+    expect(bufnr, ctx.bufnr, "default action receives the shared buffer")
+    default_calls[#default_calls + 1] = ctx.winid
+  end)
+  local fallback = actions.attach(bufnr, { default_spec })
+  local dispatcher = mapping(bufnr, "zX").callback
+  expect("function", type(dispatcher), "pre-open attach installs a local dispatcher")
+  expect(0, mapping(bufnr, "zX").nowait, "the shared dispatcher defaults to nowait false")
+  local first, second = shared_windows(bufnr)
+  for _, winid in ipairs({ first, second }) do
+    api.nvim_set_current_win(winid)
+    keys("zX")
+  end
+  expect({ first, second }, default_calls, "two-argument attach dispatches in either window")
+
+  local widget = detail_widget()
+  local layout = console("float")
+  local item = { label = "record at row 4" }
+  local source_rows, candidate_reads = {}, 0
+  local function candidate()
+    candidate_reads = candidate_reads + 1
+  end
+  local source = {
+    id_at = function(row)
+      source_rows[#source_rows + 1] = { "id", row }
+      return "record-" .. row
+    end,
+    item_at = function(row)
+      source_rows[#source_rows + 1] = { "item", row }
+      return item
+    end,
+    ids_in_range = candidate,
+    marked_ids = candidate,
+    col_at = candidate,
+  }
+  local first_calls = 0
+  local first_handle = actions.attach(bufnr, {
+    action("zX", function(ctx)
+      first_calls = first_calls + 1
+      expect(api.nvim_get_current_win(), ctx.winid, "explicit action receives the active window")
+      expect(first, ctx.winid, "explicit action resolves the correct window")
+      expect(bufnr, ctx.bufnr, "explicit context includes the shared buffer")
+      expect("record-4", ctx.id, "context resolves the active window's 1-based row")
+      assert(ctx.item == item, "context preserves the selected item identity")
+      expect(3, ctx.count, "context carries the native mapping count")
+      expect("detail", ctx.pane, "context carries the pane name")
+      assert(
+        ctx.widget == widget and ctx.layout == layout,
+        "context preserves widget and layout identity"
+      )
+      expect(nil, ctx.ids, "candidate multi-selection is absent")
+      expect(nil, ctx.col_id, "candidate column selection is absent")
+      local fields = vim.tbl_keys(ctx)
+      table.sort(fields)
+      expect(
+        { "bufnr", "count", "id", "item", "layout", "pane", "widget", "winid" },
+        fields,
+        "context exposes only committed fields"
+      )
+    end),
+  }, { winid = first, source = source, pane = "detail", widget = widget, layout = layout })
+  expect(dispatcher, mapping(bufnr, "zX").callback, "explicit attach reuses the dispatcher")
+  api.nvim_win_set_cursor(first, { 4, 2 })
+  api.nvim_win_set_cursor(second, { 7, 0 })
+  api.nvim_set_current_win(first)
+  keys("3zX")
+  expect(1, first_calls, "explicit subscriber takes precedence over the default slot")
+  expect({ first, second }, default_calls, "explicit dispatch leaves the fallback untouched")
+  table.sort(source_rows, function(a, b)
+    return a[1] < b[1]
+  end)
+  expect(
+    { { "id", 4 }, { "item", 4 } },
+    source_rows,
+    "both committed source readers receive the active 1-based row"
+  )
+  expect(0, candidate_reads, "candidate selection source hooks are never called")
+
+  api.nvim_set_current_win(second)
+  keys("zX")
+  expect({ first, second, second }, default_calls, "second window still falls back to the default")
+  local second_calls = 0
+  local second_handle = actions.attach(bufnr, {
+    action("zX", function(ctx)
+      second_calls = second_calls + 1
+      expect(second, ctx.winid, "second explicit subscriber receives its own window")
+      expect(api.nvim_get_current_win(), ctx.winid, "second explicit context uses live focus")
+    end),
+  }, { winid = second })
+  keys("zX")
+  expect(1, second_calls, "second explicit subscriber overrides its fallback")
+  expect(dispatcher, mapping(bufnr, "zX").callback, "all three subscribers share one dispatcher")
+
+  local before = api.nvim_buf_get_keymap(bufnr, "n")
+  expect_error("duplicate default subscriber", function()
+    actions.attach(bufnr, { action("zY", function() end), default_spec })
+  end, "duplicate")
+  expect(
+    before,
+    api.nvim_buf_get_keymap(bufnr, "n"),
+    "duplicate default leaves all local maps intact"
+  )
+  second_handle:detach()
+  keys("zX")
+  expect(
+    { first, second, second, second },
+    default_calls,
+    "default still serves a detached explicit window"
+  )
+  first_handle:detach()
+  fallback:detach()
+  expect({}, mapping(bufnr, "zX"), "last subscriber removes the previously absent mapping")
+  layout:destroy()
+end
+
+function cases.actions_atomic_duplicate_and_nowait_rejection()
+  local bufnr = code_buffer()
+  local first, second = shared_windows(bufnr)
+  local calls = {}
+  local function record(key)
+    return function()
+      calls[#calls + 1] = key
+    end
+  end
+  vim.keymap.set("n", "zY", "<Nop>", { buffer = bufnr, desc = "caller local mapping" })
+  vim.keymap.set("x", "zY", "<Nop>", { buffer = bufnr, desc = "caller visual mapping" })
+  local existing = devon.actions.attach(bufnr, {
+    action("zX", record("default")),
+    action("zZ", record("nowait"), { nowait = true }),
+  }, { winid = first })
+  expect(0, mapping(bufnr, "zX").nowait, "unspecified nowait is false")
+  expect(1, mapping(bufnr, "zZ").nowait, "explicit nowait is true")
+  local function snapshot()
+    return {
+      normal = api.nvim_buf_get_keymap(bufnr, "n"),
+      visual = api.nvim_buf_get_keymap(bufnr, "x"),
+    }
+  end
+  local before = snapshot()
+  local unexpected = record("rejected")
+  local first_spec = action("zY", unexpected)
+  for _, attempt in ipairs({
+    {
+      name = "duplicate mode/key across mode lists",
+      reason = "duplicate",
+      specs = { action("zY", unexpected, { mode = { "x", "n" } }), first_spec },
+    },
+    {
+      name = "true nowait conflicts with the existing false slot",
+      reason = "nowait",
+      specs = { first_spec, action("zX", unexpected, { nowait = true }) },
+    },
+    {
+      name = "implicit false nowait conflicts with the existing true slot",
+      reason = "nowait",
+      specs = { first_spec, action("zZ", unexpected) },
+    },
+  }) do
+    expect_error(attempt.name, function()
+      devon.actions.attach(bufnr, attempt.specs, { winid = second })
+    end, attempt.reason)
+    expect(before, snapshot(), attempt.name .. " leaves every native mapping unchanged")
+  end
+
+  api.nvim_set_current_win(second)
+  keys("zXzZ")
+  expect({}, calls, "rejected attachments leave no subscriber in the second window")
+  api.nvim_set_current_win(first)
+  keys("zXzZ")
+  expect({ "default", "nowait" }, calls, "both existing action slots still dispatch")
+  local valid = devon.actions.attach(bufnr, {
+    first_spec,
+    action("zX", record("second"), { nowait = false }),
+    action("zZ", record("second nowait"), { nowait = true }),
+  }, { winid = second })
+  api.nvim_set_current_win(second)
+  keys("zXzZ")
+  expect(
+    { "default", "nowait", "second", "second nowait" },
+    calls,
+    "a compatible retry can acquire every slot"
+  )
+  valid:detach()
+  existing:detach()
+end
+
+function cases.actions_mapping_restoration_in_both_orders()
+  for _, order in ipairs({ { 1, 2 }, { 2, 1 } }) do
+    new_grid(120, 40)
+    local bufnr = code_buffer()
+    local observer = api.nvim_create_buf(false, true)
+    local lua_calls, replacement_calls = 0, 0
+    local function saved_callback()
+      lua_calls = lua_calls + 1
+      return "<Ignore>"
+    end
+    vim.keymap.set("n", "zX", saved_callback, {
+      buffer = bufnr,
+      expr = true,
+      nowait = true,
+      silent = true,
+      desc = "original Lua callback",
+    })
+    vim.keymap.set("n", "zY", "<Cmd>let b:devon_test_restored = 1<CR>", {
+      buffer = bufnr,
+      remap = true,
+      desc = "original string RHS",
+    })
+    vim.keymap.set("n", "zI", "<Nop>", { desc = "inherited global" })
+    local saved_lua, saved_string = mapping(bufnr, "zX"), mapping(bufnr, "zY")
+    expect(saved_callback, saved_lua.callback, "Lua mapping fixture uses its exact callback")
+    expect(0, mapping(bufnr, "zI").buffer, "inherited fixture starts without a local mapping")
+    expect({}, mapping(bufnr, "zM"), "absent fixture starts without a mapping")
+    local first, second = shared_windows(bufnr)
+    local wins, handles, dispatches = { first, second }, {}, {}
+    local maps = { "zX", "zY", "zI", "zM", "zQ", "zR" }
+    for index, winid in ipairs(wins) do
+      local specs = vim.tbl_map(function(key)
+        return action(key, function(ctx)
+          dispatches[#dispatches + 1] = ctx.winid
+        end)
+      end, maps)
+      handles[index] = devon.actions.attach(bufnr, specs, { winid = winid })
+    end
+    local owned = {}
+    for _, key in ipairs(maps) do
+      owned[key] = mapping(bufnr, key)
+      expect(1, owned[key].buffer, "dispatcher is local for " .. key)
+      expect("function", type(owned[key].callback), "dispatcher callback is installed for " .. key)
+    end
+
+    vim.keymap.set(
+      "n",
+      "zI",
+      "<Cmd>let g:devon_test_global = 2<CR>",
+      { desc = "current inherited global" }
+    )
+    vim.keymap.set("n", "zM", "<Nop>", { desc = "global added while attached" })
+    vim.keymap.set("n", "zR", function()
+      replacement_calls = replacement_calls + 1
+    end, { buffer = bufnr, desc = owned.zR.desc })
+    local replacement = mapping(bufnr, "zR")
+    assert(replacement.callback ~= owned.zR.callback, "user replacement has a different callback")
+
+    handles[order[1]]:detach()
+    for _, key in ipairs(maps) do
+      expect(
+        key == "zR" and replacement or owned[key],
+        mapping(bufnr, key),
+        "first detach preserves live mapping " .. key
+      )
+    end
+    api.nvim_set_current_win(wins[order[2]])
+    keys("zX")
+    expect(
+      { wins[order[2]] },
+      dispatches,
+      "remaining subscriber still dispatches after first detach"
+    )
+    handles[order[2]]:detach()
+    expect(
+      saved_lua,
+      mapping(bufnr, "zX"),
+      "last detach restores exact local Lua callback and flags"
+    )
+    expect(
+      saved_string,
+      mapping(bufnr, "zY"),
+      "last detach restores exact local string RHS and flags"
+    )
+    expect(
+      mapping(observer, "zI"),
+      mapping(bufnr, "zI"),
+      "detach re-exposes the current inherited global"
+    )
+    expect(
+      mapping(observer, "zM"),
+      mapping(bufnr, "zM"),
+      "detach exposes a global added to a formerly absent slot"
+    )
+    expect({}, mapping(bufnr, "zQ"), "detach removes an originally absent dispatcher")
+    expect(replacement, mapping(bufnr, "zR"), "last detach leaves the user's replacement untouched")
+    keys("zXzYzIzR")
+    expect(1, lua_calls, "the original Lua callback runs after detach")
+    expect(1, vim.b[bufnr].devon_test_restored, "the original string RHS runs after detach")
+    expect(2, vim.g.devon_test_global, "the current inherited global mapping runs after detach")
+    expect(1, replacement_calls, "the later user replacement runs after detach")
+    vim.keymap.del("n", "zI")
+    vim.keymap.del("n", "zM")
+  end
+end
+
+function cases.actions_detach_restores_each_control_key_alias()
+  for _, pair in ipairs({ { "<C-I>", "<Tab>" }, { "<C-J>", "<NL>" }, { "<C-M>", "<CR>" } }) do
+    local control, alias = unpack(pair)
+    for _, bind_control in ipairs({ true, false }) do
+      local key, replacement = control, alias
+      if not bind_control then
+        key, replacement = alias, control
+      end
+      for _, prior_local in ipairs({ true, false }) do
+        local bufnr = code_buffer()
+        api.nvim_set_current_buf(bufnr)
+        local prior_calls, caller_calls = 0, 0
+        -- A local control mapping initially supplies both halves of the pair.
+        local prior_key = prior_local and control or key
+        vim.keymap.set("n", prior_key, function()
+          prior_calls = prior_calls + 1
+        end, { buffer = prior_local and bufnr or nil, desc = "prior " .. prior_key })
+        local prior = mapping(bufnr, key)
+        local handle = devon.actions.attach(bufnr, {
+          action(key, function() end),
+        }, { help_key = false })
+        local dispatcher = mapping(bufnr, key).callback
+        assert(dispatcher ~= prior.callback, "the action installs a different callback")
+        if bind_control then
+          expect(dispatcher, mapping(bufnr, alias).callback, "control action installs its alias")
+        end
+        vim.keymap.set("n", replacement, function()
+          caller_calls = caller_calls + 1
+        end, { buffer = bufnr, desc = "later " .. replacement })
+        local later = mapping(bufnr, replacement)
+        local raw_control = mapping(bufnr, control).lhsraw
+        expect(dispatcher, mapping(bufnr, key).callback, "replacement changes only one half")
+        handle:detach()
+        expect(later, mapping(bufnr, replacement), "detach preserves the caller's " .. replacement)
+        expect(prior, mapping(bufnr, key), "detach restores the prior " .. key)
+        for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, "n")) do
+          assert(map.callback ~= dispatcher, "no local mapping retains the detached dispatcher")
+        end
+        api.nvim_feedkeys(raw_control, "mx", false)
+        keys(alias)
+        expect(1, caller_calls, "the later mapping runs once")
+        expect(1, prior_calls, "the prior mapping runs once")
+        if not prior_local then
+          vim.keymap.del("n", prior_key)
+        end
+      end
+    end
+  end
+end
+
+function cases.actions_detach_cleans_the_alias_after_a_primary_only_replacement()
+  for _, pair in ipairs({ { "<C-I>", "<Tab>" }, { "<C-J>", "<NL>" }, { "<C-M>", "<CR>" } }) do
+    local control, alias = unpack(pair)
+    local bufnr = code_buffer()
+    api.nvim_set_current_buf(bufnr)
+    local handle = devon.actions.attach(bufnr, {
+      action(control, function() end),
+    }, { help_key = false })
+    local dispatcher = assert(mapping(bufnr, control).callback)
+    local simplified = mapping(bufnr, alias)
+    expect(dispatcher, simplified.callback, "the control action installs both halves")
+    -- Restoring the simplified dictionary makes that half independent in Neovim.
+    fn.mapset("n", false, simplified)
+
+    local calls = 0
+    vim.keymap.set("n", control, function()
+      calls = calls + 1
+    end, { buffer = bufnr, desc = "replacement primary key" })
+    local replacement = mapping(bufnr, control)
+    expect(dispatcher, mapping(bufnr, alias).callback, "the simplified half still belongs to Devon")
+    handle:detach()
+    expect(replacement, mapping(bufnr, control), "detach keeps the replacement primary mapping")
+    expect({}, mapping(bufnr, alias), "detach removes the stale simplified mapping")
+    for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, "n")) do
+      assert(map.callback ~= dispatcher, "no local mapping retains the detached dispatcher")
+    end
+    api.nvim_feedkeys(replacement.lhsraw, "mx", false)
+    expect(1, calls, "the caller's primary mapping still runs")
+  end
+end
+
+function cases.actions_detach_uses_the_original_localleader()
+  local bufnr = code_buffer()
+  api.nvim_set_current_buf(bufnr)
+  vim.g.maplocalleader = ","
+  local original_calls, action_calls, later_calls = 0, 0, 0
+  vim.keymap.set("n", ",x", function()
+    original_calls = original_calls + 1
+  end, { buffer = bufnr })
+  local original = mapping(bufnr, ",x")
+  local handle = devon.actions.attach(bufnr, {
+    action("<LocalLeader>x", function()
+      action_calls = action_calls + 1
+    end),
+  }, { help_key = false })
+  keys(",x")
+  expect(1, action_calls, "action maps the original local leader")
+
+  vim.g.maplocalleader = ";"
+  vim.keymap.set("n", ";x", function()
+    later_calls = later_calls + 1
+  end, { buffer = bufnr })
+  local later = mapping(bufnr, ";x")
+  handle:detach()
+  expect(original, mapping(bufnr, ",x"), "detach restores the mapping at the original leader")
+  expect(later, mapping(bufnr, ";x"), "detach preserves the mapping at the new leader")
+  keys(",x;x")
+  expect(1, original_calls, "the restored original leader mapping runs")
+  expect(1, later_calls, "the new leader mapping still runs")
+  expect(1, action_calls, "neither leader dispatches the detached action")
+end
+
+function cases.actions_help_window_and_focus()
+  local origin = new_grid(120, 40)
+  local bufnr = api.nvim_get_current_buf()
+  local other = api.nvim_open_win(0, false, { win = origin, split = "left" })
+  local tab = api.nvim_get_current_tabpage()
+  local reverse_search = mapping(bufnr, "?")
+  local specs = { action("zX", function() end) }
+  local handle = devon.actions.attach(bufnr, specs, { winid = origin })
+  expect(1, mapping(bufnr, "g?").buffer, "g? is the default local help mapping")
+  expect(reverse_search, mapping(bufnr, "?"), "help preserves native reverse search")
+  local help = handle:open_help()
+  local help_win = assert(help:winid(), "open_help returns a live DevonWin")
+  expect(true, help:is_open(), "the help handle reports open state")
+  expect(help_win, help:open(), "the returned help window supports idempotent open")
+  local zindex = api.nvim_win_get_config(help_win).zindex
+  expect(80, zindex, "help uses its default zindex")
+  assert(zindex < 100, "help stays below completion UI")
+  expect(help_win, api.nvim_get_current_win(), "help receives focus")
+  api.nvim_set_current_win(other)
+  assert(help:focus())
+  help:close()
+  expect(false, help:is_open(), "help closes through its window handle")
+  expect(origin, api.nvim_get_current_win(), "focused help restores its recorded window")
+  expect(tab, api.nvim_get_current_tabpage(), "focused help restores its recorded tabpage")
+  help:destroy()
+
+  help = handle:open_help()
+  api.nvim_set_current_win(other)
+  help:destroy()
+  expect(other, api.nvim_get_current_win(), "background help teardown preserves user focus")
+
+  api.nvim_set_current_win(origin)
+  keys("g?")
+  help_win = api.nvim_get_current_win()
+  assert(help_win ~= origin, "the default help mapping opens and enters a window")
+  expect(80, api.nvim_win_get_config(help_win).zindex, "mapped help uses the help zindex")
+  api.nvim_win_close(help_win, true)
+  handle:detach()
+  expect({}, mapping(bufnr, "g?"), "detach releases the default help mapping")
+
+  local code = code_buffer()
+  local token = devon.buf.attach(code, "borrowed_readonly", { role = "code" })
+  api.nvim_win_set_buf(origin, code)
+  local original_help = mapping(code, "g?")
+  local code_handle = devon.actions.attach(code, specs, { winid = origin, role = "code" })
+  expect(true, vim.bo[code].modifiable, "borrowed help fixture remains editable to its caller")
+  expect(1, mapping(code, "zX").buffer, "code can attach caller actions")
+  expect(
+    original_help,
+    mapping(code, "g?"),
+    "borrowed editable code skips the default help mapping"
+  )
+  expect(reverse_search, mapping(code, "?"), "borrowed editable code keeps native reverse search")
+  code_handle:detach()
+  devon.buf.detach(code, token)
+end
+
+if arg[1] then
+  vim.o.runtimepath = assert(arg[2], "child runtimepath required")
+  vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
+  vim.o.equalalways = false
+  vim.v.errmsg = ""
+  devon = require("devon")
+  assert(cases[arg[1]], "unknown contract case " .. arg[1])()
+  scheduled_checkpoint()
+  return
+end
+
+local script = fn.fnamemodify(arg[0], ":p")
+local names = vim.tbl_keys(cases)
+table.sort(names)
+local failures = {}
+for _, name in ipairs(names) do
+  -- Isolate lazy theme initialization, editor topology and mapping ownership by case.
+  local result = vim
+    .system({
+      vim.v.progpath,
+      "--headless",
+      "-u",
+      "NONE",
+      "-i",
+      "NONE",
+      "-n",
+      "--noplugin",
+      "-l",
+      script,
+      name,
+      vim.o.runtimepath,
+    }, { text = true, timeout = 10000 })
+    :wait()
+  if result.code ~= 0 or result.signal ~= 0 then
+    failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
+      name,
+      result.code,
+      result.signal,
+      result.stdout or "",
+      result.stderr or ""
+    )
+  end
+end
+assert(#failures == 0, "\n" .. table.concat(failures, "\n"))
