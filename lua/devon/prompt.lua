@@ -1,0 +1,603 @@
+local buf = require("devon.buf")
+local guard = require("devon.guard")
+local style = require("devon.style")
+local text = require("devon.text")
+local theme = require("devon.theme")
+local win = require("devon.win")
+
+local api, fn = vim.api, vim.fn
+local M = {}
+local Prompt = {}
+Prompt.__index = Prompt
+
+local function visible(winid)
+  return api.nvim_win_is_valid(winid) and not api.nvim_win_get_config(winid).hide
+end
+
+function Prompt:_active()
+  return self.phase == "open" or self.phase == "commit_requested"
+end
+
+function Prompt:_owns_buffer()
+  return self.winid ~= nil
+    and visible(self.winid)
+    and api.nvim_win_get_buf(self.winid) == self.bufnr
+    and (not self.lease or self.lease:is_current())
+end
+
+function Prompt:is_open()
+  return not self.cancel_requested
+    and self:_active()
+    and (vim.in_fast_event() or self:_owns_buffer())
+end
+
+function Prompt:_read()
+  return table.concat(api.nvim_buf_get_lines(self.bufnr, 0, -1, true), self.join_newlines)
+end
+
+function Prompt:_render_prefix()
+  local width = api.nvim_win_get_width(self.winid)
+  local padding = math.min(self.padding, math.floor((width - 1) / 2))
+  local prefix = string.rep(" ", padding) .. self.prefix
+  local fitted = text.fit({ prefix }, width - 1, { icons = self.icons })
+  self.prefix_mark = api.nvim_buf_set_extmark(self.bufnr, self.ns, 0, 0, {
+    id = self.prefix_mark,
+    virt_text = { { fitted[1] or "", self.prefix_hl } },
+    virt_text_pos = "inline",
+    right_gravity = false,
+  })
+end
+
+function Prompt:_set_title(title)
+  if self.lease then
+    local surface = self.lease.window
+    if
+      not self.title_overridden or not rawequal(surface.chrome_slots.left, self.title_override)
+    then
+      self.prior_title = surface.chrome_slots.left
+    end
+    self.title_override = type(title) == "string" and { title } or vim.deepcopy(title)
+    self.title_overridden = true
+    surface:set_chrome("left", self.title_override)
+  else
+    self.float:update({ title = title })
+  end
+end
+
+function Prompt:_restore_title()
+  if self.title_overridden then
+    local surface = self.lease.window
+    if rawequal(surface.chrome_slots.left, self.title_override) then
+      surface:set_chrome("left", self.prior_title)
+    end
+  end
+end
+
+function Prompt:_apply_update(patch)
+  if not self:is_open() then
+    return
+  end
+  if patch.title ~= nil then
+    self:_set_title(patch.title)
+  end
+  if patch.prompt ~= nil and self:is_open() then
+    self.prefix = text.normalize(patch.prompt)
+    self:_render_prefix()
+  end
+end
+
+function Prompt:update(patch)
+  vim.validate("prompt update", patch, "table")
+  style._validate_fragments("title", patch.title, true)
+  vim.validate("prompt", patch.prompt, "string", true)
+  self.updates.push({ title = vim.deepcopy(patch.title), prompt = patch.prompt })
+end
+
+function Prompt:_stop_work()
+  theme._set_active_icons(self, nil)
+  self.updates.cancel()
+  self.change_delivery.cancel()
+  self.finish_delivery.cancel()
+  if self.augroup then
+    pcall(api.nvim_del_augroup_by_id, self.augroup)
+    self.augroup = nil
+  end
+  if self.changes then
+    self.changes.cancel()
+  end
+  if self.timer then
+    self.timer:stop()
+    self.timer:close()
+    self.timer = nil
+  end
+  guard.unregister_instance(self.registry)
+  self.registry = nil
+end
+
+function Prompt:_restore_origin(owned_focus, restored)
+  local origin = self.origin
+  local focused_pane_closed = self.lease
+    and not api.nvim_win_is_valid(self.winid)
+    and win._can_restore_after_close(self.pane_close_focus)
+  if not owned_focus and not focused_pane_closed then
+    return
+  end
+  if
+    self.lease
+    and ((restored and api.nvim_get_current_win() == self.winid) or focused_pane_closed)
+  then
+    win._restore_focus(origin, self.winid)
+  end
+  if
+    origin.insert
+    and api.nvim_get_current_tabpage() == origin.tabpage
+    and api.nvim_get_current_win() == origin.winid
+    and visible(origin.winid)
+  then
+    vim.cmd.startinsert()
+  end
+end
+
+function Prompt:_settle()
+  if self.phase ~= "finishing" then
+    return
+  end
+  if self.lease and self.lease.released and not self.lease.disposed then
+    -- The layout still owns scratch cleanup after WinClosed and will deliver on_lost.
+    return
+  end
+  self.stopping_insert = false
+  if self.float and not self.float:is_open() and not self.native_closed then
+    -- The window's native close callback runs after its focus restoration.
+    self.float:_reconcile_modal_close()
+    return
+  end
+  self.phase = "settling"
+  local owns_buffer = self:_owns_buffer()
+  local focused = owns_buffer and api.nvim_get_current_win() == self.winid
+  local value = self.pending_value
+  self.pending_value, self.last_change = nil, nil
+  if
+    self.cancel_requested
+    or not owns_buffer
+    or (self.owner_win and not visible(self.owner_win))
+  then
+    value = nil
+  end
+  self:_stop_work()
+  if api.nvim_buf_is_valid(self.bufnr) then
+    buf.set_editable_locked(self.bufnr, true)
+  end
+
+  local restored, release_error = false, nil
+  if self.lease then
+    self:_restore_title()
+    local ok, released = pcall(self.lease.release, self.lease)
+    restored = ok and released == true and not self.lease_lost
+    if not restored then
+      value = nil
+    end
+    if not ok then
+      release_error = { err = released }
+    end
+  else
+    self.float:destroy()
+    buf.destroy(self.bufnr)
+  end
+
+  self:_restore_origin(focused or self.native_focus, restored)
+  -- Host callbacks during release, teardown or focus restoration can close the owner.
+  if value ~= nil and self.owner_win and not visible(self.owner_win) then
+    value = nil
+  end
+  self.lease, self.float = nil, nil
+  self.phase = "closed"
+  self.events.finish(value == nil and "cancel" or "submit", value)
+  if release_error then
+    error(release_error.err, 0)
+  end
+end
+
+function Prompt:_finish(value, external)
+  if self.phase == "settling" or self.phase == "closed" then
+    return
+  end
+  if external then
+    self.native_closed = true
+    self.cancel_requested = true
+  end
+  self.finish_delivery.run(value)
+end
+
+function Prompt:_begin_finish(value)
+  local external = self.native_closed
+  if not external and self.float and not self.float:is_open() then
+    self.float:_reconcile_modal_close()
+    return
+  end
+  if self.phase == "finishing" then
+    if not self.stopping_insert then
+      self:_settle()
+    end
+    return
+  end
+  if not self:_active() then
+    return
+  end
+  self.phase = "finishing"
+  self.pending_value = value
+  local current = api.nvim_get_current_win()
+  local leaving_prompt = current == self.winid and self:_owns_buffer()
+  local leaving_closed_prompt = external
+    and self.native_focus
+    and current == self.origin.winid
+    and not self.origin.insert
+  if (leaving_prompt or leaving_closed_prompt) and fn.mode() == "i" then
+    -- stopinsert() takes effect on return to the input loop. Finishing there
+    -- would move the restored pane's cursor or consume a chained startinsert!.
+    self.stopping_insert = true
+    api.nvim_create_autocmd("ModeChanged", {
+      group = self.augroup,
+      pattern = "i*:*",
+      callback = function()
+        if vim.v.event.new_mode:sub(1, 1) == "i" then
+          return
+        end
+        vim.schedule(function()
+          if self.phase == "finishing" then
+            self.stopping_insert = false
+            self:_finish(nil)
+          end
+        end)
+        return true
+      end,
+    })
+    vim.cmd.stopinsert()
+    return
+  end
+  if leaving_prompt then
+    vim.cmd.stopinsert()
+  end
+  self:_settle()
+end
+
+function Prompt:cancel()
+  if self.phase ~= "opening" and not self:_active() and self.phase ~= "finishing" then
+    return
+  end
+  self.cancel_requested = true
+  self:_finish(nil)
+end
+
+Prompt.close = Prompt.cancel
+
+local function dispatch_change(self)
+  local function can_deliver()
+    return self.phase == "open"
+      and not self.cancel_requested
+      and self:_owns_buffer()
+      and (not self.owner_win or visible(self.owner_win))
+  end
+  if not can_deliver() then
+    return
+  end
+  local value = self:_read()
+  if value ~= self.last_change then
+    self.last_change = value
+    self.events.emit("change", can_deliver, value)
+  end
+end
+
+local function queue_change(self)
+  if self.phase ~= "open" or self.cancel_requested then
+    return
+  end
+  if self.changes then
+    self.changes.trigger()
+    return
+  end
+  local token = self.change_guard:next()
+  self.change_delivery.cancel()
+  self.timer = self.timer or assert(vim.uv.new_timer())
+  self.timer:stop()
+  self.timer:start(self.debounce_ms, 0, function()
+    vim.schedule(function()
+      if
+        self.phase == "open"
+        and not self.cancel_requested
+        and self.change_guard:is_current(token)
+      then
+        self.change_delivery.run()
+      end
+    end)
+  end)
+end
+
+function Prompt:_commit()
+  if self.phase ~= "commit_requested" then
+    return
+  end
+  if
+    self.cancel_requested
+    or api.nvim_get_current_win() ~= self.winid
+    or not self:_owns_buffer()
+    or (self.owner_win and not visible(self.owner_win))
+  then
+    self:_finish(nil)
+    return
+  end
+  self:_finish(self:_read())
+end
+
+function Prompt:_request_commit()
+  if self.phase ~= "open" or self.cancel_requested or api.nvim_get_current_win() ~= self.winid then
+    return ""
+  end
+  if fn.pumvisible() ~= 0 then
+    return fn.complete_info({ "selected" }).selected == -1 and "<C-e>" or "<C-y>"
+  end
+  self.phase = "commit_requested"
+  -- The host can redirect focus without WinLeave. Check the pending commit
+  -- at the next input boundary even if it belongs to another buffer.
+  api.nvim_create_autocmd("SafeState", {
+    group = self.augroup,
+    once = true,
+    callback = function()
+      vim.schedule(function()
+        self:_commit()
+      end)
+    end,
+  })
+  return ""
+end
+
+function Prompt:_watch()
+  local group = api.nvim_create_augroup("DevonPrompt" .. self.bufnr, { clear = true })
+  self.augroup = group
+  if self.lease then
+    self.pane_close_focus = win._close_focus_snapshot(self.winid)
+    api.nvim_create_autocmd({ "WinEnter", "WinClosed", "SafeState" }, {
+      group = group,
+      callback = function(ev)
+        -- A cancel from the layout's close callback can still be awaiting native teardown.
+        if not self:_active() and self.phase ~= "finishing" then
+          return
+        end
+        local focus = self.pane_close_focus
+        if ev.event == "WinClosed" and tonumber(ev.match) == self.winid then
+          self.pane_close_focus = win._close_focus_snapshot(self.winid, true)
+        elseif ev.event == "WinEnter" and focus.observe_enter then
+          win._observe_close_enter(focus, self.winid, ev)
+        elseif self.lease:is_current() and (not self.owner_win or visible(self.owner_win)) then
+          -- Keep the last live snapshot for a close that suppresses WinClosed.
+          self.pane_close_focus = win._close_focus_snapshot(self.winid)
+        elseif ev.event == "SafeState" then
+          -- WinClosed and BufWinLeave can both be suppressed by a non-nested
+          -- host event. Release outside this autocmd so pane rebinds can run.
+          vim.schedule(function()
+            if self:_active() then
+              self:cancel()
+            end
+          end)
+          return true
+        end
+      end,
+    })
+  end
+  api.nvim_create_autocmd({ "TextChangedI", "TextChanged", "TextChangedP" }, {
+    group = group,
+    buffer = self.bufnr,
+    callback = function()
+      queue_change(self)
+    end,
+  })
+  api.nvim_create_autocmd("BufWinLeave", {
+    group = group,
+    buffer = self.bufnr,
+    callback = function()
+      vim.schedule(function()
+        if self:_active() and not self:_owns_buffer() then
+          self:cancel()
+        end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("WinLeave", {
+    group = group,
+    callback = function()
+      if self.phase == "commit_requested" and api.nvim_get_current_win() == self.winid then
+        vim.schedule(function()
+          if self.phase == "commit_requested" and api.nvim_get_current_win() ~= self.winid then
+            self:cancel()
+          end
+        end)
+      end
+    end,
+  })
+  if self.owner_win then
+    api.nvim_create_autocmd("WinClosed", {
+      group = group,
+      pattern = tostring(self.owner_win),
+      once = true,
+      callback = function()
+        self.cancel_requested = true
+        vim.schedule(function()
+          self:_finish(nil)
+        end)
+      end,
+    })
+  end
+end
+
+function Prompt:_bind_keys(escape)
+  vim.keymap.set("i", "<CR>", function()
+    return self:_request_commit()
+  end, { buffer = self.bufnr, expr = true, silent = true, desc = "Submit prompt" })
+  local function cancel()
+    if api.nvim_get_current_win() == self.winid then
+      self:cancel()
+    end
+  end
+  local opts = { buffer = self.bufnr, silent = true, desc = "Cancel prompt" }
+  vim.keymap.set("i", "<C-c>", cancel, opts)
+  if escape == "normal" then
+    vim.keymap.set("i", "<Esc>", "<Esc>", { buffer = self.bufnr, silent = true })
+  else
+    vim.keymap.set("i", "<Esc>", cancel, opts)
+  end
+  vim.keymap.set("n", "<Esc>", cancel, opts)
+  vim.keymap.set("n", "q", cancel, opts)
+end
+
+local function validate(opts, done)
+  vim.validate("prompt options", opts, "table")
+  vim.validate("done", done, "function")
+  for _, key in ipairs({ "prompt", "default", "join_newlines" }) do
+    vim.validate(key, opts[key], "string", true)
+  end
+  vim.validate("on_change", opts.on_change, "function", true)
+  local delay = opts.debounce_ms
+  assert(
+    delay == nil or (type(delay) == "number" and delay >= 0 and delay % 1 == 0),
+    "invalid debounce_ms"
+  )
+  local escape = opts.esc_behavior
+  assert(escape == nil or escape == "normal" or escape == "cancel", "invalid esc_behavior")
+  if opts.pane ~= nil then
+    vim.validate("pane", opts.pane, "table")
+    vim.validate("pane._takeover", opts.pane._takeover, "function")
+  end
+  return style._modal_window_opts(opts, "prompt")
+end
+
+---@param opts DevonPromptOpts
+---@param done fun(value: string | nil)
+---@return DevonHandle
+function M.open(opts, done)
+  assert(not vim.in_fast_event(), "prompt.open requires the main loop")
+  local win_opts = validate(opts, done)
+  local pane = opts.pane
+  local events = guard._modal_events({ "change", "submit", "cancel", "close" }, done)
+  local self = setmetatable({
+    phase = "opening",
+    origin = {
+      winid = api.nvim_get_current_win(),
+      tabpage = api.nvim_get_current_tabpage(),
+      insert = fn.mode() == "i",
+    },
+    owner_win = win_opts.owner_win,
+    debounce_ms = opts.debounce_ms or 0,
+    join_newlines = opts.join_newlines or " ",
+    events = events,
+    on = events.on,
+  }, Prompt)
+  self.updates = guard._ordered_updates(function(patch)
+    self:_apply_update(patch)
+  end)
+  self.finish_delivery = guard._outside_textlock(function(value)
+    self:_begin_finish(value)
+  end)
+  self.change_delivery = guard._outside_textlock(function()
+    dispatch_change(self)
+  end)
+  if pane and not (opts.anchor or opts.owner or opts.owner_win) then
+    self.owner_win = nil
+  end
+  if opts.on_change then
+    self:on("change", opts.on_change)
+  end
+  if self.debounce_ms == 0 then
+    self.changes = guard.coalesce(self.change_delivery.run)
+  else
+    self.change_guard = guard.new()
+  end
+
+  local function create_buffer()
+    local bufnr = buf.create_scratch({
+      role = "prompt",
+      filetype = "devon_prompt",
+      attachment = "owned_editable",
+      modifiable = true,
+      client = opts.client,
+    })
+    self.bufnr = bufnr
+    local seed = vim.split(opts.default or "", "\n", { plain = true })
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, seed)
+    return bufnr
+  end
+
+  local ok, err = pcall(function()
+    self.registry = guard.register_instance({
+      client = opts.client,
+      owned_scratch = true,
+      destroy = function()
+        self:cancel()
+      end,
+    })
+    if pane then
+      self.lease = pane:_takeover(create_buffer, function()
+        self.lease_lost = true
+        self:_finish(nil)
+      end)
+      self.winid = self.lease.winid
+      assert(pane:focus(), "could not focus the prompt pane")
+      if opts.title ~= nil then
+        self:_set_title(opts.title)
+      end
+    else
+      win_opts.bufnr = create_buffer()
+      win_opts.attachment = "owned_editable"
+      win_opts.on_close = function(focused)
+        self.native_focus = focused
+        self:_finish(nil, true)
+      end
+      self.float = win.popup(win_opts)
+      self.winid = assert(self.float:open(), "the prompt does not fit")
+    end
+
+    assert(self:_owns_buffer(), "prompt buffer was replaced while opening")
+    if self.float then
+      self.float:_watch_modal_close(self.bufnr, function()
+        self:cancel()
+      end)
+    end
+    theme.ensure_highlights()
+    self.icons = theme.resolve_icons(opts.icons)
+    self.prefix = text.normalize(opts.prompt or self.icons.prompt)
+    self.prefix_hl = theme.resolve_hl("DevonAccent", opts.highlights)
+    self.padding = opts.padding or (api.nvim_win_get_config(self.winid).relative == "" and 0 or 1)
+    self.ns = api.nvim_create_namespace("devon.prompt")
+    self:_render_prefix()
+    theme._set_active_icons(self, opts.icons, Prompt._owns_buffer)
+    self.last_change = self:_read()
+    self:_watch()
+    self:_bind_keys(opts.esc_behavior)
+    local last = api.nvim_buf_line_count(self.bufnr)
+    local line = api.nvim_buf_get_lines(self.bufnr, last - 1, last, true)[1]
+    api.nvim_win_set_cursor(self.winid, { last, #line })
+    if api.nvim_get_current_win() == self.winid then
+      vim.cmd.startinsert({ bang = true })
+    end
+  end)
+  if not ok then
+    self.phase = "closed"
+    self:_stop_work()
+    if self.lease then
+      pcall(self._restore_title, self)
+      pcall(self.lease.release, self.lease)
+    elseif self.float then
+      pcall(self.float.destroy, self.float)
+    end
+    if self.bufnr and api.nvim_buf_is_valid(self.bufnr) then
+      pcall(buf.destroy, self.bufnr)
+    end
+    error(err, 0)
+  end
+  self.phase = "open"
+  if self.cancel_requested or (self.owner_win and not visible(self.owner_win)) then
+    self:_finish(nil)
+  end
+  return self
+end
+
+return M
