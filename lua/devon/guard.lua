@@ -132,6 +132,176 @@ function guard.schedule(fn)
   end
 end
 
+function guard._outside_textlock(deliver)
+  local pending, value, scheduled, autocmd
+  local check
+
+  local function cancel()
+    pending, value = nil, nil
+    if autocmd then
+      pcall(vim.api.nvim_del_autocmd, autocmd)
+      autocmd = nil
+    end
+  end
+
+  local function schedule_check()
+    if not scheduled then
+      scheduled = true
+      vim.schedule(function()
+        scheduled = false
+        check()
+      end)
+    end
+  end
+
+  function check()
+    if not pending then
+      return
+    end
+    -- An empty put changes nothing but still checks Neovim's textlock. A
+    -- host's nested vim.wait() can run scheduled callbacks with the lock held.
+    local ok, err = pcall(vim.api.nvim_put, {}, "c", false, false)
+    if not ok then
+      if not tostring(err):find("E565:", 1, true) then
+        error(err, 0)
+      end
+      autocmd = autocmd or vim.api.nvim_create_autocmd("SafeState", { callback = schedule_check })
+      return
+    end
+    local input = value
+    cancel()
+    deliver(input)
+  end
+
+  local function run(input)
+    pending, value = true, input
+    if vim.in_fast_event() then
+      schedule_check()
+    else
+      check()
+    end
+  end
+
+  return { run = run, cancel = cancel }
+end
+
+-- Keep synchronous updates immediate while draining earlier fast-event work first.
+function guard._ordered_updates(apply)
+  local pending = {}
+  local running, cancelled = false, false
+
+  local delivery = guard._outside_textlock(function()
+    running = true
+    local failure
+    for _, patch in ipairs(pending) do
+      local ok, err = pcall(apply, patch)
+      if not ok and not failure then
+        failure = { err = err }
+      end
+    end
+    pending, running = {}, false
+    if failure then
+      error(failure.err, 0)
+    end
+  end)
+
+  local function push(patch)
+    if cancelled then
+      return
+    end
+    pending[#pending + 1] = patch
+    if not running then
+      delivery.run()
+    end
+  end
+
+  local function cancel()
+    cancelled, pending = true, {}
+    delivery.cancel()
+  end
+
+  return { push = push, cancel = cancel }
+end
+
+-- Modal outcomes share ordered delivery, including cleanup after a listener throws.
+function guard._modal_events(names, done)
+  local listeners = {}
+  for _, name in ipairs(names) do
+    listeners[name] = {}
+  end
+  local finished = false
+
+  local function on(_, event, callback)
+    local entries = assert(listeners[event], "unknown modal event " .. tostring(event))
+    vim.validate("listener", callback, "function")
+    if finished then
+      return function() end
+    end
+    local entry = { callback = callback }
+    entries[#entries + 1] = entry
+    return function()
+      entry.callback = nil
+      for index, registered in ipairs(entries) do
+        if registered == entry then
+          table.remove(entries, index)
+          break
+        end
+      end
+    end
+  end
+
+  local function deliver(event, active, ...)
+    local failure
+    for _, entry in ipairs(vim.list_slice(listeners[event])) do
+      if active and not active() then
+        break
+      end
+      if entry.callback then
+        local ok, err = pcall(entry.callback, ...)
+        if not ok and not failure then
+          failure = { err = err }
+        end
+      end
+    end
+    return failure
+  end
+
+  local function emit(event, active, value)
+    local failure = deliver(event, active, value)
+    if failure then
+      error(failure.err, 0)
+    end
+  end
+
+  local function finish(event, value)
+    finished = true
+    local result
+    if event == "submit" then
+      result = deliver(event, nil, value)
+    else
+      result = deliver(event, nil)
+    end
+    local close_error = deliver("close", nil, value)
+    for _, entries in pairs(listeners) do
+      for _, entry in ipairs(entries) do
+        entry.callback = nil
+      end
+    end
+    local callback = done
+    done = nil
+    local ok, err = pcall(callback, value)
+    local failure = result or close_error
+    if failure then
+      error(failure.err, 0)
+    end
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  return { on = on, emit = emit, finish = finish }
+end
+
 ---@param fn fun()
 ---@return { trigger: fun(), cancel: fun(), flush: fun(), batch: fun(work: fun()) }
 function guard.coalesce(fn)

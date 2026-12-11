@@ -1098,6 +1098,518 @@ local function scheduled_checkpoint()
   )
 end
 
+local function display_context(bufnr, winid, set_right_chrome)
+  local dispose = guard.token()
+  local ctx = {
+    pane = "rows",
+    bufnr = bufnr,
+    winid = winid,
+    attachment = "lent_display",
+    role = "panel",
+    generation = 1,
+    on_dispose = function(callback)
+      return dispose:on_cancel(callback)
+    end,
+    _set_right_chrome = set_right_chrome,
+  }
+  return ctx, dispose
+end
+
+local function fixture_row(id, label, data)
+  return { id = id, cells = { label = label }, data = data }
+end
+
+local function table_engine(opts, build_doc, raw_chrome)
+  return render._new_row_engine({
+    kind = "table",
+    opts = opts,
+    raw_chrome = raw_chrome,
+    build_doc = function(dataset, ctx)
+      local doc = { lines = { devon.text.compile({ { "Label", "DevonHeader" } }) } }
+      for _, row in ipairs(dataset.ordered_inputs) do
+        local fragments = { row.cells.label }
+        doc.lines[#doc.lines + 1] =
+          devon.text.compile(devon.text.fit(fragments, ctx.width), { id = row.id })
+      end
+      return doc, build_doc and build_doc(ctx)
+    end,
+  })
+end
+
+local function drain_row_engine(engine)
+  assert(
+    vim.wait(2000, function()
+      return not engine.paint_pending and not engine.pending_recovery and not engine.cursor_pending
+    end, 1),
+    "row engine work did not drain"
+  )
+  scheduled_checkpoint()
+end
+
+function cases.row_engine_accepted_membership_and_committed_selection()
+  local bufnr = caller_buffer({ "unpainted" })
+  local winid = api.nvim_get_current_win()
+  local engine = table_engine({ bufnr = bufnr })
+  local source = engine:selection_source()
+  local old_item, new_item = {}, {}
+  local first = { fixture_row("one", "first", old_item), fixture_row("two", "second", "second") }
+  local reordered = { fixture_row("two", "SECOND", false), fixture_row("one", "FIRST", new_item) }
+  local seen = {}
+  local unsubscribe = engine:_on_model_change(function()
+    seen[#seen + 1] = { engine:_membership("one") }
+  end)
+  local hidden, hidden_dispose = display_context(bufnr)
+  engine:attach(hidden)
+  engine:batch(function()
+    engine:render(first)
+    expect({ { true, true } }, seen, "hidden accepted rows notify synchronously inside a batch")
+    assert(rawequal(old_item, engine:get("one").data), "get preserves the opaque payload")
+    scheduled_checkpoint()
+    expect({ "unpainted" }, lines(bufnr), "no text is painted while every context is hidden")
+  end)
+  drain_row_engine(engine)
+  expect(nil, engine.effective_width, "hidden context has no usable width")
+  expect(nil, source.id_at(2), "no visible projection before show")
+
+  api.nvim_win_set_buf(winid, bufnr)
+  local shown = display_context(bufnr, winid)
+  engine:attach(shown)
+  local allowed, token = engine._can_attach(shown)
+  expect(true, allowed, "a compatible context can reuse the writer")
+  assert(
+    rawequal(token, buf.record(bufnr).writer_token),
+    "preflight returns the exact writer token"
+  )
+  hidden_dispose:cancel()
+  engine:detach(hidden)
+  assert(
+    rawequal(token, buf.record(bufnr).writer_token),
+    "stale detach keeps the newer context's writer"
+  )
+  drain_row_engine(engine)
+  expect("one", source.id_at(2), "first ready paint publishes its row IDs")
+  assert(rawequal(old_item, source.item_at(2)), "first ready paint publishes its payload")
+  expect(nil, source.id_at(1), "header does not participate in selection")
+
+  engine:render(reordered)
+  assert(rawequal(new_item, engine:get("one").data), "get sees the replacement immediately")
+  expect("one", source.id_at(2), "selection keeps the old physical order before paint")
+  assert(rawequal(old_item, source.item_at(2)), "selection keeps the old payload before paint")
+  local version = engine.input_version
+  expect_error("duplicate IDs", function()
+    engine:render({ reordered[1], reordered[1] })
+  end, "duplicate")
+  expect(version, engine.input_version, "duplicate IDs cannot publish a new dataset")
+  expect(2, #seen, "rejected data sends no model change notification")
+  drain_row_engine(engine)
+  assert(
+    rawequal(source, engine:selection_source()),
+    "the selection source stays live across paints"
+  )
+  expect("two", source.id_at(2), "new physical order publishes after commit")
+  expect(false, source.item_at(2), "false is a supplied opaque payload")
+  assert(rawequal(new_item, source.item_at(3)), "new payload publishes after commit")
+
+  engine:set_state("loading", "Waiting")
+  drain_row_engine(engine)
+  expect({ "... Waiting" }, lines(bufnr), "loading paints a static real-text overlay")
+  expect(nil, source.id_at(1), "overlay does not carry an item ID")
+  engine:_replace_row(fixture_row("two", "updated offscreen", "updated"))
+  drain_row_engine(engine)
+  expect({ "... Waiting" }, lines(bufnr), "table update preserves the active overlay")
+  expect("updated", engine:get("two").data, "overlay leaves the accepted dataset available")
+  engine:set_state("ready")
+  drain_row_engine(engine)
+  expect("updated", source.item_at(2), "returning to ready paints the updated row")
+  unsubscribe()
+  unsubscribe()
+  engine:destroy()
+  expect({ false, false }, { engine:_membership("one") }, "destroy clears accepted membership")
+  assert(api.nvim_buf_is_valid(bufnr) and not buf.record(bufnr), "destroy releases the lent grant")
+end
+
+function cases.row_engine_single_recovery_after_intervening_write()
+  local bufnr = caller_buffer()
+  local winid = api.nvim_get_current_win()
+  api.nvim_win_set_buf(winid, bufnr)
+  local engine = table_engine()
+  engine:attach(display_context(bufnr, winid))
+  engine:render({ fixture_row("old", "initial", "old payload") })
+  drain_row_engine(engine)
+  local source = engine:selection_source()
+  local commits = {}
+
+  with_replacement(render, "_apply_internal", function(original)
+    return function(...)
+      local result, committed = original(...)
+      commits[#commits + 1] = committed
+      return result, committed
+    end
+  end, function()
+    engine:render({ fixture_row("new", "replacement", "new payload") })
+    with_replacement(api, "nvim_buf_set_text", function(original)
+      return function(target, start_row, start_col, end_row, end_col, replacement)
+        original(target, start_row, start_col, end_row, end_col, replacement)
+        -- This write leaves live text different from the desired patch.
+        original(target, start_row, 0, start_row, 0, { "intervening: " })
+      end
+    end, function()
+      engine.coalescer.flush()
+    end)
+    expect({ false }, commits, "an intervening write makes the private apply result uncommitted")
+    expect(nil, source.id_at(2), "failed patch invalidates the live ID lookup")
+    expect(nil, source.item_at(2), "failed patch invalidates the live payload lookup")
+    expect({}, engine.projection.id_to_row, "failed patch invalidates reverse row lookup")
+    expect("new payload", engine:get("new").data, "failed paint leaves accepted data intact")
+
+    assert(
+      vim.wait(2000, function()
+        return source.id_at(2) == "new"
+      end, 1),
+      "one scheduled recovery should commit the latest accepted rows"
+    )
+    drain_row_engine(engine)
+    expect({ false, true }, commits, "a single recovery commits after the intervening write")
+    expect({ "Label", "replacement" }, lines(bufnr), "recovery repairs the physical document")
+    expect("new payload", source.item_at(2), "recovery republishes metadata to the original source")
+  end)
+  engine:destroy()
+end
+
+function cases.row_engine_partial_write_errors_consume_recovery()
+  local bufnr = caller_buffer()
+  local winid = api.nvim_get_current_win()
+  api.nvim_win_set_buf(winid, bufnr)
+  local engine = table_engine()
+  local ctx = display_context(bufnr, winid)
+  engine:attach(ctx)
+  engine:render({ fixture_row("one", "original") })
+  drain_row_engine(engine)
+
+  local failing = { fixture_row("two", "next") }
+  local source = engine:selection_source()
+  local failures, calls = { {}, {} }, 0
+  with_replacement(render, "_apply_internal", function(original)
+    return function(...)
+      calls = calls + 1
+      if failures[calls] then
+        api.nvim_buf_set_text(bufnr, 1, 0, 1, 0, { "partial " })
+        error(failures[calls], 0)
+      end
+      return original(...)
+    end
+  end, function()
+    engine:render(failing)
+    for _, failure in ipairs(failures) do
+      local ok, err = pcall(engine.coalescer.flush)
+      assert(
+        not ok and rawequal(err, failure),
+        "paint rethrows the original object after invalidation"
+      )
+      expect(nil, source.id_at(2), "partial write invalidates the row ID")
+      expect(nil, source.item_at(2), "partial write invalidates the row payload")
+      expect({}, engine.projection.id_to_row, "partial write invalidates the reverse map")
+    end
+    engine:render(failing)
+    engine:on_resize(ctx)
+    drain_row_engine(engine)
+    expect(2, calls, "an unchanged render and resize cannot renew exhausted recovery")
+
+    engine:render({ fixture_row("three", "fresh input") })
+    drain_row_engine(engine)
+    expect(3, calls, "changed model permits a fresh paint")
+    expect("three", source.id_at(2), "fresh model restores projection")
+  end)
+  engine:destroy()
+end
+
+function cases.row_engine_recovery_requires_exact_writer()
+  for _, timing in ipairs({ "during paint", "before retry" }) do
+    local bufnr = caller_buffer()
+    local winid = api.nvim_get_current_win()
+    api.nvim_win_set_buf(winid, bufnr)
+    local engine = table_engine()
+    local ctx = display_context(bufnr, winid)
+    engine:attach(ctx)
+    engine:render({ fixture_row("old", "initial") })
+    drain_row_engine(engine)
+    local owner = buf.record(bufnr)
+    local source, competitor = engine:selection_source()
+    local function replace_writer()
+      buf.detach(bufnr, owner.writer_token)
+      competitor = buf.attach(bufnr, "lent_display", { ns = owner.text_writer })
+    end
+
+    local calls = 0
+    with_replacement(render, "_apply_internal", function()
+      return function()
+        calls = calls + 1
+        if timing == "during paint" then
+          replace_writer()
+        end
+        return { writes = 0 }, false
+      end
+    end, function()
+      engine:render({ fixture_row("latest", timing) })
+      engine.coalescer.flush()
+      expect(nil, source.id_at(2), "non-commit invalidates selection on ownership loss")
+      if timing == "before retry" then
+        assert(engine.pending_recovery, "a live grant schedules recovery")
+        replace_writer()
+      else
+        expect(nil, engine.pending_recovery, "a lost grant suppresses recovery scheduling")
+      end
+      drain_row_engine(engine)
+      expect(1, calls, "a different token using the same namespace cannot deliver recovery")
+      expect(false, engine._can_attach(ctx), "preflight refuses a competing same-namespace writer")
+      local mark = api.nvim_buf_set_extmark(bufnr, owner.text_writer, 0, 0, {})
+      engine:detach(ctx)
+      assert(
+        rawequal(competitor, buf.record(bufnr).writer_token),
+        "old disposal preserves the successor grant"
+      )
+      expect(
+        { 0, 0 },
+        api.nvim_buf_get_extmark_by_id(bufnr, owner.text_writer, mark, {}),
+        "old disposal leaves successor extmarks"
+      )
+    end)
+    buf.detach(bufnr, competitor)
+    engine:attach(display_context(bufnr, winid))
+    drain_row_engine(engine)
+    expect("latest", source.id_at(2), "a new compatible attachment paints the existing dataset")
+    engine:destroy()
+  end
+end
+
+local function fixture_window(bufnr, width, row)
+  return api.nvim_open_win(bufnr, false, {
+    relative = "editor",
+    row = row,
+    col = 0,
+    width = width,
+    height = 7,
+    border = "none",
+  })
+end
+
+local function fixture_view(winid, row, top)
+  api.nvim_win_call(winid, function()
+    fn.winrestview({ lnum = row, topline = top, col = 0 })
+  end)
+end
+
+local function view_offset(winid)
+  local view = api.nvim_win_call(winid, fn.winsaveview)
+  return view.lnum - view.topline
+end
+
+function cases.row_engine_narrowest_window_and_ready_views()
+  local bufnr = caller_buffer()
+  local wide, narrow = fixture_window(bufnr, 40, 0), fixture_window(bufnr, 20, 8)
+  vim.wo[narrow].signcolumn = "yes"
+  local hints, events = {}, {}
+  local engine = table_engine({
+    padding = 2,
+    on_cursor = function(id, ctx)
+      events[#events + 1] = { id = id, winid = ctx.winid, item = ctx.item }
+    end,
+  }, function(ctx)
+    return ctx.width < 20 and 2 or 0
+  end)
+  local wide_ctx = display_context(bufnr, wide, function(fragments)
+    hints[wide] = fragments
+  end)
+  local narrow_ctx = display_context(bufnr, narrow, function(fragments)
+    hints[narrow] = fragments
+  end)
+  local rows = {}
+  for i = 1, 24 do
+    rows[i] = fixture_row(tostring(i), "行 " .. i, i)
+  end
+  engine:attach(wide_ctx)
+  engine:attach(narrow_ctx)
+  engine:render(rows)
+  drain_row_engine(engine)
+  expect(14, engine.effective_width, "minimum text width excludes sign column and both paddings")
+  expect(
+    { { "+2 cols", "DevonDim" } },
+    hints[wide],
+    "wide participant receives shared hidden columns"
+  )
+  expect(hints[wide], hints[narrow], "narrow participant receives its own binding contribution")
+
+  api.nvim_set_current_win(wide)
+  fixture_view(wide, 10, 7)
+  fixture_view(narrow, 14, 10)
+  drain_row_engine(engine)
+  local offsets = { view_offset(wide), view_offset(narrow) }
+  expect({ 3, 4 }, offsets, "fixture starts with independent offsets")
+  local tick = api.nvim_buf_get_changedtick(bufnr)
+  api.nvim_set_current_win(narrow)
+  drain_row_engine(engine)
+  expect(tick, api.nvim_buf_get_changedtick(bufnr), "focus change does not write shared text")
+  api.nvim_set_current_win(wide)
+  drain_row_engine(engine)
+  events = {}
+
+  engine:render(vim.list_extend({ unpack(rows, 3) }, { rows[1], rows[2] }))
+  api.nvim_set_current_win(narrow)
+  drain_row_engine(engine)
+  expect("9", engine:current_id(wide), "wide window follows its own item after reorder")
+  expect("13", engine:current_id(narrow), "narrow window follows its own item after reorder")
+  expect(
+    offsets,
+    { view_offset(wide), view_offset(narrow) },
+    "reorder preserves both relative offsets"
+  )
+  expect(
+    { { id = "13", winid = narrow, item = 13 } },
+    events,
+    "reorder and focus coalesce to the active cursor"
+  )
+
+  for _, state in ipairs({ "loading", "error", "ready" }) do
+    engine:set_state(state)
+    drain_row_engine(engine)
+  end
+  expect("9", engine:current_id(wide), "wide ready cursor returns after consecutive overlays")
+  expect("13", engine:current_id(narrow), "narrow ready cursor returns after consecutive overlays")
+  expect(
+    offsets,
+    { view_offset(wide), view_offset(narrow) },
+    "overlays preserve both original ready offsets"
+  )
+
+  local token = buf.record(bufnr).writer_token
+  api.nvim_win_close(narrow, true)
+  engine:detach(narrow_ctx)
+  drain_row_engine(engine)
+  expect(36, engine.effective_width, "closing the narrow participant widens the remaining content")
+  expect({}, hints, "both stale hidden-column contributions were withdrawn")
+  assert(
+    rawequal(token, buf.record(bufnr).writer_token),
+    "out-of-order detach keeps the remaining writer"
+  )
+  engine:destroy()
+end
+
+function cases.row_engine_tree_accepts_hidden_descendants()
+  local bufnr = caller_buffer()
+  local engine = render._new_row_engine({
+    kind = "tree",
+    build_doc = function(dataset)
+      local doc = { lines = {} }
+      local function append(nodes)
+        for _, node in ipairs(nodes) do
+          doc.lines[#doc.lines + 1] = devon.text.compile({ node.label }, { id = node.id })
+          if dataset.expanded_by_id[node.id] and node.children then
+            append(node.children)
+          end
+        end
+      end
+      append(dataset.ordered_inputs)
+      return doc
+    end,
+  })
+  local calls = {}
+  engine:_on_model_change(function()
+    calls[#calls + 1] = { engine:_membership("child") }
+  end)
+  local child = { id = "child", label = "界" }
+  local root = { id = "root", label = "Parent", expanded = true, children = { child } }
+  engine:render({ root })
+  engine:_set_expanded("root", false)
+  expect(
+    { { true, true }, { true, false } },
+    calls,
+    "expansion updates tree membership before mount"
+  )
+  expect_error("duplicate descendant of a collapsed node", function()
+    engine:render({ { id = "root", label = "other", children = { child, child } } })
+  end, "duplicate")
+  expect(2, #calls, "duplicate descendant rejects the entire dataset")
+  expect("Parent", engine:get("root").label, "accepted root is preserved on rejection")
+
+  root.label = "Updated parent"
+  engine:render({ root })
+  expect(
+    { true, false },
+    { engine:_membership("child") },
+    "previous expand state overrides later seeds"
+  )
+  local winid = api.nvim_get_current_win()
+  api.nvim_win_set_buf(winid, bufnr)
+  engine:attach(display_context(bufnr, winid))
+  drain_row_engine(engine)
+  expect({ "Updated parent" }, lines(bufnr), "first visible paint respects accepted collapse")
+  engine:_set_expanded("root", true)
+  drain_row_engine(engine)
+  assert(engine:select_by_id("child"), "expanded child can be selected")
+  engine:_set_expanded("root", false)
+  drain_row_engine(engine)
+  expect(
+    "root",
+    engine:current_id(),
+    "collapsing a selected child falls back to its visible ancestor"
+  )
+  engine:destroy()
+  expect({ false, false }, calls[#calls], "destroy synchronously notifies model listeners")
+end
+
+function cases.row_engine_raw_mount_restores_only_its_own_window()
+  local first, second = caller_buffer({ "first" }), caller_buffer({ "second", "prior view" })
+  local left, right = fixture_window(first, 30, 0), fixture_window(second, 30, 8)
+  fixture_view(right, 2, 1)
+  local owners, hints = {}, {}
+  local engine = table_engine(nil, function()
+    return 1
+  end, function(winid, _, owner)
+    owners[winid] = owner
+    return function(fragments)
+      hints[winid] = fragments
+    end
+  end)
+  engine:mount(left)
+  local scratch = api.nvim_win_get_buf(left)
+  local token = buf.record(scratch).writer_token
+  engine:mount(right)
+  engine:render({ fixture_row("one", "shared row") })
+  drain_row_engine(engine)
+  expect(scratch, api.nvim_win_get_buf(right), "raw participants share the scratch")
+  assert(
+    owners[left] and owners[right] and not rawequal(owners[left], owners[right]),
+    "raw chrome owners are per attachment"
+  )
+  assert(
+    rawequal(token, buf.record(scratch).writer_token),
+    "raw participants reuse the exact writer"
+  )
+  expect({ { "+1 cols", "DevonDim" } }, hints[left], "raw chrome adapter receives the contribution")
+  local successor = caller_buffer({ "successor" })
+  api.nvim_win_set_buf(left, successor)
+  assert(
+    vim.wait(2000, function()
+      return hints[left] == nil
+    end, 1),
+    "raw buffer redirect should withdraw its chrome contribution"
+  )
+  assert(
+    rawequal(token, buf.record(scratch).writer_token),
+    "redirect keeps the other raw writer live"
+  )
+
+  engine:detach()
+  expect(successor, api.nvim_win_get_buf(left), "stale raw mount leaves the successor displayed")
+  expect(second, api.nvim_win_get_buf(right), "raw detach restores the previous buffer")
+  expect({ 2, 0 }, api.nvim_win_get_cursor(right), "raw detach restores its previous view")
+  expect({}, hints, "raw detach clears its remaining chrome contribution")
+  expect(nil, buf.record(scratch).writer_token, "last raw detach releases the writer")
+  engine:destroy()
+  expect(false, api.nvim_buf_is_valid(scratch), "destroy deletes the widget's own scratch")
+  assert(api.nvim_buf_is_valid(second), "destroy leaves caller-owned buffers intact")
+end
+
 function cases.coalesced_triggers_and_batches()
   local runs = 0
   local coalesced = guard.coalesce(function()
