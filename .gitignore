@@ -43,6 +43,7 @@ cache/
 *.shada.tmp.*
 Session.vim
 doc/tags
+/plugin/
 
 # Build and dependency caches
 dist/

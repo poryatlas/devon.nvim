@@ -1,0 +1,310 @@
+*devon.txt*     Native UI primitives for Neovim tool consoles
+
+Devon UI kernel                                                        *devon*
+
+Requires Neovim 0.11.0 or later. Devon uses native Lua and Neovim APIs and
+has zero third-party runtime dependencies. Loading require("devon") is pure.
+Standalone clients can use the API directly. There is no plugin/ entry script.
+>lua
+
+    local ui = require("devon")
+    local ok, reason = ui.require({ api = 1, features = { "table" } })
+    assert(ok, reason)
+<
+ui.api_level is 1. ui.features.stable lists render, buf, guard, win, layout,
+chrome, actions, table, tree, log, prompt, confirm, status and health.
+ui.features.experimental lists testing and testing.grid.
+ui.has(name) -> boolean tests for a feature in either tier.
+ui.require(spec) -> boolean, string? checks spec.api (minimum API level) and
+spec.features (a list of keys). The second result explains a failed check.
+Level 0 clients remain supported.
+
+HOST SETUP                                                       *devon-setup*
+
+A host may call ui.setup(opts?) before or after a client loads Devon. Setup
+updates shared defaults. Omitted keys keep their values. Supplying highlights
+or icons replaces that configuration. Windows resolve defaults at open time.
+Highlight registration is lazy until setup or the first operation that needs
+highlights. The public options include border, help_key, zindex_base, icons,
+highlights, notify_sink, progress_sink and on_status_change. Example: >lua
+
+    ui.setup({
+      border = "single",
+      highlights = { DevonAccent = "Special" },
+      progress_sink = function(item) host_progress(item) end,
+      on_status_change = function() vim.cmd.redrawstatus() end,
+    })
+<
+progress_sink(item: DevonStatusItem) receives a fresh snapshot after a keyed
+publication. Hosts can mutate the snapshot. Expiry is silent to both sinks.
+ui.close_all(opts?) releases registered Devon-owned instances. Set opts.client
+to target one client, for example ui.close_all({ client = "build" }).
+
+APPEARANCE                                                       *devon-style*
+
+DevonStyle includes title (string or fragments), title_pos, border, padding,
+width, height, icons, highlights and zindex_base. Padding is horizontal.
+DevonSize accepts a number, "auto", or a table with ratio, cells, min and max.
+A visible float checks its own border, the host default, nonempty 'winborder',
+then "rounded". Structural floats and tiny-screen fit rescue use "none".
+
+ui.style.resolve_border(opts, setup_opts, is_structural?) returns the border
+using instance and setup defaults. Pass true for a structural float.
+ui.style.border_edges(border) returns the occupied cells as a table with top,
+right, bottom and left. ui.style.resolve_size(size, avail, role_default?)
+clamps a DevonSize to avail cells, using role_default for "auto".
+ui.style.resolve_zindex(role, opts, setup_opts, owner_zindex?) resolves the
+role's float stacking index within 1 to 99 and accounts for an owner.
+ui.style.popup_opts(opts?, setup_opts?) and ui.style.split_opts(opts?,
+setup_opts?) take window options and host defaults. Both return fits,
+inner_width, inner_height and win_opts for geometry preflight. The float
+result also holds config for nvim_open_win() and a degraded_border flag.
+
+                                                            *devon-highlights*
+The 21 semantic groups are:
+    DevonNormal       DevonBorder       DevonBorderActive  DevonTitle
+    DevonTitleActive  DevonFooter       DevonCursorLine    DevonHeader
+    DevonAccent       DevonKey          DevonDim           DevonMatch
+    DevonOk           DevonWarn         DevonError         DevonInfo
+    DevonMuted        DevonStale        DevonUnknown       DevonEstimated
+    DevonMark
+
+Host highlights accept links, attribute tables, or a callback taking
+{ get, truecolor, background, colors_name } and returning a token map.
+Pair explicit fg/bg with ctermfg/ctermbg. Existing user highlight definitions
+take precedence. Instance highlights remap token names to groups locally.
+
+ui.theme.resolve_hl(hl, instance_remap?) -> DevonHl applies a remap to one
+group name or a list of names. ui.theme.ensure_highlights() registers default
+groups and the ColorScheme hook. ui.theme.apply_setup(opts?) also applies the
+supplied highlights and icons. ui.theme.diagnostics() -> table[] returns a
+copy of recorded theme diagnostics.
+
+                                                                 *devon-icons*
+Choose "ascii", "unicode" or "nerd". A table with preset and slot overrides
+customizes a preset. The 14 slots are expanded, collapsed, leaf, indent_guide,
+mark, truncate, separator, hint_sep, prompt, ok, warn, error, info and
+loading. Widths follow 'ambiwidth' and setcellwidths(). Tree twisties align
+across each group. See |devon-health| for terminal diagnostics.
+
+ui.theme.resolve_icons(spec?) returns a map of slot names to measured glyphs
+using the host defaults and optional instance spec. Use
+ui.theme.inspect_icons(spec?) -> table[] to read diagnostics for the current
+width settings without updating the recorded diagnostics.
+
+WINDOWS, DOCUMENTS AND ACTIONS                                  *devon-layout*
+
+ui.win.new(mode, opts?) -> DevonWin takes "float" or "split" and optional
+DevonWinOpts. ui.popup(opts?) and ui.split(opts?) also construct these handles
+and have .new(opts?) aliases. The handle supports :open(), :hide(), :show(),
+:focus(), :update(cfg), :close() and :destroy(). :open() returns the window
+ID on success or nil if the window cannot open.
+
+ui.layout.new(spec) -> DevonLayout uses a DevonLayoutSpec with mode, panes
+and optional orientation and appearance settings. layout:open() returns a
+boolean. Use layout:pane(name) to mount a widget or access its buffer, window,
+focus, chrome or scroll position. layout:close() keeps the layout reusable.
+layout:destroy() releases it. The layout manages action mappings and chrome.
+
+ui.chrome.fit(slots, width, opts?) -> ChromeFitResult
+    Fits chrome within width display cells. Pass optional left, center and
+    right titles as strings or fragment lists, and counter and help_hint as
+    fragment lists. opts.gap sets the spacing in cells (default 1).
+    opts.compact_help or opts.help_key configures compact help, and
+    opts.truncate or opts.icons.truncate supplies a truncation marker.
+    Returns fitted left, center and right fragment lists, level (0 to 5)
+    and omit_winbar. As space shrinks it drops the center, compacts the hints,
+    and truncates the title. opts.borderless_float = true with opts.height = 1
+    produces level 5 with omit_winbar = true. Use this pure function to
+    plan chrome for a custom view.
+ui.chrome.apply(handle, slots, opts?) puts the slots on the handle's live
+window, using a float title and footer or a winbar. The fit options also
+apply here, with optional highlight remaps and title_pos and footer_pos.
+ui.chrome.set_focus(handle, active) updates focus cues for UI panes.
+ui.chrome.restore(winid, owner_token?) releases chrome and focus styling
+owned by the matching caller. These operations return no value.
+
+ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle
+    Binds a list of action specs (key, desc and fn) to a buffer. opts.winid
+    scopes the actions to one window, and opts.source supplies a selection
+    source for action context. The handle's :detach() releases the mappings
+    and :open_help() displays the cheat sheet. The default help key is g?
+    in display panes. Set opts.help_key to choose a mapping for a code pane.
+    Native reverse search remains available.
+    ui.help.attach(bufnr, specs, opts?) is an alias for this call.
+ui.actions.hints(specs, opts?) -> DevonFragment[] builds compact styled key
+hints. opts.max limits the number and opts.icons sets the separators.
+ui.help(specs, opts?) -> DevonWin?
+    Opens a cheat sheet float for the supplied action specs, using two
+    columns when there is room. opts accepts appearance settings such as
+    title, width and border, plus owner_win to associate the float with a
+    window. Returns an open handle, or nil if it cannot open. Close it with
+    q, <Esc> or handle:destroy().
+    ui.actions.open_help(specs, opts?) performs the same call.
+
+A custom widget implements attach(ctx), detach(ctx?) and destroy().
+on_resize(ctx) and selection_source() are optional. ctx carries the buffer,
+pane, optional window, generation and on_dispose(cleanup). Release only the
+writer token acquired for your context. Code panes are read-only to Devon.
+
+ui.text.normalize(str, opts?) -> string replaces control bytes and tabs
+with spaces. Set opts.keep_tabs to keep tabs. ui.text.display_width(str)
+returns the width in cells under the current terminal settings.
+ui.text.compile(fragments, opts?) -> DevonLine builds normalized text and
+UTF-8 byte spans. Supply id, depth or meta in opts for line metadata.
+ui.text.fit(fragments, width, opts?) -> DevonFragment[] fits the fragments to
+a display-cell budget. opts.truncate or opts.icons.truncate sets the marker.
+
+ui.render.apply(bufnr, ns, doc, opts?) -> { writes, selection }
+    Incrementally patches a display buffer from the DevonLine list in
+    doc.lines.
+    Pass 0 for the current buffer and use the renderer's namespace for ns.
+    opts.padding sets leading spaces and opts.highlights remaps tokens.
+    The result reports the number of text writes and a DevonSelectionSource
+    for the committed rows. Use it to render custom widget content.
+ui.render.clear(bufnr, ns)
+    Clears extmarks and cached render state for this buffer and namespace,
+    preserving its text and other namespaces. Pass 0 for the current buffer.
+    Use it when disposing a renderer. The call returns no value.
+ui.render.allocate_columns(columns, raw_widths, avail_width, opts?)
+    Plans a custom view's columns from ordered DevonColumnSpec entries,
+    measured display widths keyed by column ID or index, and a width budget
+    in cells. opts.title_widths gives title measurements keyed the same way.
+    opts.gap or opts.sep_width sets the separator width (default 1).
+    opts.indicator_width can reserve cells when dropping columns.
+    For a positive budget the pure allocator keeps the first column. It uses
+    min_width, width and max_width to fit the measured text, drops columns
+    by priority, and allocates spare space by flex. Returns { visible,
+    hidden_count, widths }, with visible columns in input order and widths
+    keyed by ID or index. Use hidden_count for a +N cols hint.
+
+ui.buf.create_scratch(opts?) returns the new owned buffer number. Set
+opts.role, opts.filetype or opts.client to apply buffer metadata. Choose
+owned_display (default) or owned_editable with opts.attachment.
+ui.buf.attach(bufnr, mode, opts?) returns a grant token. Pass opts.ns for a
+display writer. The modes are owned_display, owned_editable, lent_display
+and borrowed_readonly. ui.buf.attach_decor(bufnr, ns) grants a decoration
+token for a namespace. ui.buf.record(bufnr) returns a snapshot of ownership
+or nil. ui.buf.detach(bufnr, token) releases a grant. ui.buf.destroy(bufnr)
+disposes an owned scratch buffer. ui.yank(text, opts?) writes to the unnamed
+register by default. Set opts.register to target another register explicitly.
+
+ui.guard.new() -> DevonGuard supplies :next(scope?), :is_current(token,
+scope?) and :cancel(scope?) for generation-checked async work.
+ui.guard.token() -> DevonCancelToken supplies :cancel(), :is_cancelled() and
+:on_cancel(fn) for cancellation, including the confirm cancel_on option.
+ui.guard.schedule(fn) runs on the main loop, deferring from fast events.
+ui.guard.coalesce(fn) returns { trigger, cancel, flush, batch } to combine
+repeated requests within a tick. Use batch(work) to group multiple requests.
+
+CORE WIDGETS                                                   *devon-widgets*
+
+ui.table.new({ columns = columns, show_header = true })
+    mount(pane_or_winid), render(rows), update_cell(id, column_id, cell).
+    Each column and row needs a unique id. Cells are keyed by column id.
+    get(id) returns the full row even when narrow windows hide a column.
+ui.tree.new(opts?)
+    render(nodes), expand(id?), collapse(id?), toggle(id?). Node ids must be
+    unique across the entire tree. children and expanded describe a branch.
+    format_node(node, ctx) can return text or fragments. ctx includes depth,
+    expanded, marked, width and the resolved icons.
+Both widgets provide current_id(winid?), select_by_id(id, winid?), batch(fn),
+on("cursor", fn), selection_source(), set_state(kind, msg?) and destroy().
+The selection source describes committed screen rows. Model lookup describes
+the latest accepted data. A narrow shared window sets the width for all views.
+The states ready, loading, empty and error preserve the underlying data.
+
+ui.log.new(opts?)
+    append(string_or_chunks), clear(), set_follow(bool), set_state(kind, msg),
+    mount(pane_or_winid), bufnr() and destroy(). Newline completes a record.
+    The streaming parser strips ANSI and handles carriage-return overwrites.
+    Defaults: max_lines 2000, max_queue_bytes 262144, max_partial_bytes 16384,
+    flush_ms 50 and follow true. Each complete queued line costs its bytes
+    plus one delimiter. Overflow drops oldest complete lines. Each reader's
+    scroll position is preserved unless following from the tail.
+
+ui.prompt(opts, done) and ui.confirm(opts, done)
+    Both return a handle synchronously and support .open(opts, done).
+    handle:cancel(), :close(), :is_open(), :on(event, fn) and :update(patch)
+    are available. Unsubscribe using the function returned by :on().
+    Unknown event names raise an error. Unsubscribe is safe during delivery.
+
+    A prompt uses a float or opts.pane. opts.default seeds text, opts.prompt
+    supplies a display prefix and opts.join_newlines defaults to one space.
+    Enter commits after pending paste. Enter with a completion menu accepts
+    or dismisses completion. Esc normally cancels. Update title or prompt.
+    change(value) and submit(value) receive strings. Cancellation emits
+    cancel() and yields nil. close(value_or_nil) follows either outcome.
+
+    A confirmation requires title and starts on Cancel. Left/h selects Cancel,
+    Right/l selects Confirm, and Tab or Shift-Tab toggles. Enter accepts the
+    choice; Esc or q cancels. Updating title, message, confirm_label or
+    cancel_label resets changed wording to Cancel. Events are select(choice),
+    confirm(), cancel() and close(boolean). Both modal handles finish cleanup,
+    dispatch the outcome and close in order, then call done once.
+    DevonConfirmHandle.mark_stale is optional and deferred until v0.2.0.
+
+    bind = { widget = rows, id = id, cancel_on_hidden = false } cancels when
+    the accepted dataset loses id. Set cancel_on_hidden to include collapsed
+    descendants. bind and cancel_on operate independently. When a table is
+    filtered externally, pass only a backend-driven cancel_on token to keep
+    the dialog open across filtering. Cancel that token on backend deletion.
+    Validate the operation against the backend again before executing it.
+
+STATUS AND HEALTH                                               *devon-status*
+
+ui.notify(text, level?, opts?) forwards a keyless message to the configured
+notify_sink or vim.notify. For progress supply key and optional status,
+percent (0..100), title, source and done. Status values are running, success,
+failed and cancel. Terminal items are retained for clear_after_ms (default
+3000). A value of 0 removes the item after delivery. Terminal WARN and higher
+also reach the notification sink.
+ui.status_items() returns copies in most-recent-first order. ui.status(opts?)
+fits max_width (default 48), with a count of other items. Use
+escape_statusline = true in a statusline. Both getters are read-only.
+Observe User DevonStatus or configure on_status_change for coalesced redraws
+spaced at least 100 ms apart.
+
+                                                                *devon-health*
+:checkhealth devon
+    Reports runtime support, feature tiers, host configuration, terminal
+    settings, kernel hygiene, and live highlight and icon diagnostics.
+
+RECIPES                                                        *devon-recipes*
+
+Select the host's preferred icon preset: >lua
+
+    ui.setup({ icons = vim.g.have_nerd_font and "nerd" or "unicode" })
+<
+Compose a file icon with searchable text in a tree column: >lua
+
+    local files = ui.tree.new({
+      format_node = function(node)
+        return { { "L ", "DevonAccent" }, node.label }
+      end,
+    })
+<
+Blend RGB values in host configuration, alongside a terminal fallback: >lua
+
+    local function blend(a, b, amount)
+      local rgb = 0
+      for shift = 2, 0, -1 do
+        local scale = 256 ^ shift
+        local x, y = math.floor(a / scale) % 256, math.floor(b / scale) % 256
+        rgb = rgb + math.floor(x + (y - x) * amount + 0.5) * scale
+      end
+      return rgb
+    end
+    ui.setup({ highlights = {
+      DevonDim = { fg = blend(0x808080, 0xffffff, 0.25), ctermfg = 8 },
+    } })
+<
+Create a tabpage workspace with native splits: >lua
+
+    vim.cmd.tabnew()
+    local console = ui.layout.new({
+      mode = "split", panes = { { name = "builds" }, { name = "detail" } },
+    })
+    console:open()
+<
+vim:tw=78:ts=8:ft=help:norl:
