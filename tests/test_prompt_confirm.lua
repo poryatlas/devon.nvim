@@ -1,0 +1,1981 @@
+local api, fn = vim.api, vim.fn
+local devon = require("devon")
+local buf = require("devon.buf")
+local guard = require("devon.guard")
+local cases = {}
+
+local function expect(expected, actual, label)
+  if not vim.deep_equal(expected, actual) then
+    error(
+      ("%s\nexpected %s\nactual   %s"):format(label, vim.inspect(expected), vim.inspect(actual)),
+      2
+    )
+  end
+end
+
+local function fails(work, reason)
+  local ok, err = pcall(work)
+  assert(
+    not ok and tostring(err):find(reason, 1, true),
+    "expected " .. reason .. ", got " .. tostring(err)
+  )
+end
+
+local function arguments(...)
+  return { n = select("#", ...), ... }
+end
+
+local function record(events, event)
+  return function(...)
+    events[#events + 1] = { event, arguments(...) }
+  end
+end
+
+local function wait_for(predicate, label)
+  assert(vim.wait(1500, predicate, 1), label)
+  expect("", vim.v.errmsg, "no editor error while waiting")
+end
+
+local function drain(ms)
+  local ready = false
+  vim.defer_fn(function()
+    ready = true
+  end, ms or 1)
+  wait_for(function()
+    return ready
+  end, "main loop did not drain")
+end
+
+local function keys(sequence)
+  api.nvim_feedkeys(api.nvim_replace_termcodes(sequence, true, true, true), "mx", false)
+end
+
+local function from_fast_event(callback)
+  local async, drained
+  async = assert(vim.uv.new_async(function()
+    assert(vim.in_fast_event(), "presentation updates use a real fast event")
+    async:close()
+    callback()
+    vim.schedule(function()
+      drained = true
+    end)
+  end))
+  assert(async:send())
+  wait_for(function()
+    return drained
+  end, "presentation updates did not drain")
+end
+
+local function insert_keys(sequence)
+  -- Headless -l needs one normal command to process the deferred :startinsert!.
+  vim.keymap.set("n", "<F13>", function() end, { buffer = api.nvim_get_current_buf() })
+  keys("<F13>" .. sequence)
+end
+
+local function mapping(bufnr, key, mode)
+  return api.nvim_buf_call(bufnr, function()
+    return fn.maparg(key, mode or "n", false, true)
+  end)
+end
+
+local function contents(bufnr)
+  return api.nvim_buf_get_lines(bufnr, 0, -1, true)
+end
+
+local function prompt(opts, done)
+  return require("devon.prompt").open(opts, done)
+end
+
+local function confirm(opts, done)
+  return require("devon.confirm").open(opts, done)
+end
+
+local function request_commit(bufnr)
+  local enter = mapping(bufnr, "<CR>", "i")
+  assert(enter.expr == 1 and type(enter.callback) == "function", "prompt Enter is an expr mapping")
+  expect("", enter.callback(), "Enter requests a commit without returning inserted text")
+end
+
+local function safe_state(bufnr)
+  api.nvim_exec_autocmds("SafeState", { buffer = bufnr })
+end
+
+local function still_closed(handle, bufnr)
+  expect(false, handle:is_open(), "handle is settled")
+  expect(false, api.nvim_buf_is_valid(bufnr), "scratch buffer is disposed")
+end
+
+local function watch_terminal(handle, outcome, events)
+  handle:on(outcome, record(events, outcome))
+  handle:on("close", record(events, "close"))
+end
+
+local function expected_terminal(outcome, outcome_args, result)
+  return { { outcome, outcome_args }, { "close", arguments(result) }, { "done", arguments(result) } }
+end
+
+local function during_textlock(work)
+  local source = api.nvim_create_buf(false, true)
+  local ok, err
+  assert(api.nvim_buf_attach(source, false, {
+    on_lines = function()
+      ok, err = xpcall(work, debug.traceback)
+      return true
+    end,
+  }))
+  api.nvim_buf_set_lines(source, 0, -1, true, { "host update" })
+  api.nvim_buf_delete(source, { force = true })
+  assert(ok, err)
+end
+
+function cases.prompt_change_waits_for_textlock_to_end()
+  for _, debounce in ipairs({ 0, 1 }) do
+    local target = api.nvim_create_buf(false, false)
+    local locked, calls = false, {}
+    local handle = prompt({
+      default = "old",
+      debounce_ms = debounce,
+      on_change = function(value)
+        calls[#calls + 1] = { value, locked }
+        api.nvim_buf_set_lines(target, 0, -1, true, { "host rendered " .. value })
+      end,
+    }, function() end)
+    local bufnr = api.nvim_get_current_buf()
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, { "new" })
+    api.nvim_exec_autocmds("TextChangedI", { buffer = bufnr })
+
+    during_textlock(function()
+      locked = true
+      drain(15)
+      safe_state(bufnr)
+      drain()
+      expect({}, calls, "nested waits and SafeState cannot deliver under textlock")
+      locked = false
+    end)
+
+    safe_state(bufnr)
+    wait_for(function()
+      return #calls > 0
+    end, "prompt change did not resume after textlock")
+    drain()
+    expect({ { "new", false } }, calls, "the latest prompt change runs exactly once")
+    expect({ "host rendered new" }, contents(target), "on_change can edit an ordinary buffer")
+    handle:cancel()
+    api.nvim_buf_delete(target, { force = true })
+  end
+end
+
+function cases.modal_cancellation_waits_for_textlock_to_end()
+  for _, kind in ipairs({ "prompt", "confirm" }) do
+    local origin = api.nvim_get_current_win()
+    local events, token = {}, guard.token()
+    local is_prompt = kind == "prompt"
+    local handle = is_prompt and prompt({ default = "old" }, record(events, "done"))
+      or confirm({ title = "Approve?", cancel_on = token }, record(events, "done"))
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    handle:on(is_prompt and "submit" or "confirm", record(events, "positive"))
+    if is_prompt then
+      handle:on("change", record(events, "change"))
+      api.nvim_buf_set_lines(bufnr, 0, -1, true, { "stale change" })
+      api.nvim_exec_autocmds("TextChangedI", { buffer = bufnr })
+    else
+      keys("l")
+    end
+    local enter = mapping(bufnr, "<CR>", is_prompt and "i" or "n").callback
+
+    during_textlock(function()
+      if is_prompt then
+        handle:cancel()
+      else
+        token:cancel()
+      end
+      expect(false, handle:is_open(), "cancellation immediately invalidates the handle")
+      enter()
+      drain()
+      expect({}, events, "invalidation suppresses stale actions before teardown")
+      assert(api.nvim_win_is_valid(winid) and api.nvim_buf_is_valid(bufnr))
+    end)
+
+    safe_state(bufnr)
+    wait_for(function()
+      return #events >= 3
+    end, kind .. " cancellation did not resume after textlock")
+    handle:cancel()
+    drain()
+    local result
+    if not is_prompt then
+      result = false
+    end
+    expect(expected_terminal("cancel", arguments(), result), events, kind .. " cancellation order")
+    still_closed(handle, bufnr)
+    expect(false, api.nvim_win_is_valid(winid), "the modal window is reclaimed")
+    expect(origin, api.nvim_get_current_win(), "cancel restores host focus")
+  end
+end
+
+function cases.prompt_live_text_and_commit_fence()
+  local origin = api.nvim_get_current_win()
+  local changed, events = {}, {}
+  local handle = prompt({
+    client = "filters",
+    title = "Find",
+    prompt = "❯ ",
+    default = "seed词",
+    esc_behavior = "normal",
+    join_newlines = "\n",
+    on_change = function(value)
+      assert(not vim.in_fast_event(), "change runs on the main loop")
+      api.nvim_buf_set_lines(api.nvim_win_get_buf(origin), 0, -1, true, { "changed elsewhere" })
+      changed[#changed + 1] = value
+    end,
+  }, record(events, "done"))
+  local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  expect("devon_prompt", vim.bo[bufnr].filetype, "prompt filetype")
+  expect("prompt", vim.b[bufnr].devon_role, "prompt buffer role")
+  expect("filters", vim.b[bufnr].devon_client, "prompt buffer client")
+  expect(true, vim.bo[bufnr].modifiable, "prompt starts unlocked")
+  expect(60, api.nvim_win_get_config(winid).zindex, "default prompt zindex")
+  expect({ "seed词" }, contents(bufnr), "display prefix stays outside the input buffer")
+  local function has_prefix(prefix)
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(bufnr, -1, 0, -1, { details = true })) do
+      local details = mark[4]
+      if details.virt_text_pos == "inline" and details.virt_text[1][1]:find(prefix, 1, true) then
+        expect(
+          { 0, 0, false },
+          { mark[2], mark[3], details.right_gravity },
+          "prefix remains at the start"
+        )
+        return true
+      end
+    end
+    return false
+  end
+  assert(has_prefix("❯ "), "inline prompt prefix")
+  handle:update({ title = "Search", prompt = "Query: " })
+  assert(has_prefix("Query: "), "presentation update refreshes the prefix")
+  assert(vim.inspect(api.nvim_win_get_config(winid).title):find("Search", 1, true), "title updates")
+
+  handle:on("change", record(events, "change"))
+  for _, event in ipairs({ "TextChangedI", "TextChanged", "TextChangedP" }) do
+    api.nvim_exec_autocmds(event, { buffer = bufnr })
+  end
+  drain()
+  expect({}, changed, "seed does not fire an initial change")
+
+  local entered = 0
+  api.nvim_create_autocmd("InsertEnter", {
+    buffer = bufnr,
+    once = true,
+    callback = function()
+      entered = entered + 1
+    end,
+  })
+  insert_keys("!<Esc>")
+  expect(1, entered, "prompt starts in Insert mode")
+  expect({ "seed词!" }, contents(bufnr), "typing starts at the end of the default")
+  handle:cancel()
+  still_closed(handle, bufnr)
+
+  changed, events = {}, {}
+  handle = prompt({
+    default = "seed",
+    join_newlines = "\n",
+    on_change = function(value)
+      api.nvim_buf_set_lines(api.nvim_win_get_buf(origin), 0, -1, true, { "changed elsewhere" })
+      changed[#changed + 1] = value
+    end,
+  }, record(events, "done"))
+  bufnr = api.nvim_get_current_buf()
+  watch_terminal(handle, "submit", events)
+  handle:on("change", record(events, "change"))
+  handle:on("cancel", function()
+    error("submit must not emit cancel")
+  end)
+  for _, event in ipairs({ "TextChangedI", "TextChanged", "TextChangedP" }) do
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, { event })
+    api.nvim_exec_autocmds(event, { buffer = bufnr })
+  end
+  drain()
+  expect({ "TextChangedP" }, changed, "change callbacks coalesce and read the latest live text")
+  api.nvim_exec_autocmds("TextChangedP", { buffer = bufnr })
+  drain()
+  expect({ "TextChangedP" }, changed, "same-value changes deduplicate")
+  api.nvim_buf_set_lines(bufnr, 0, -1, true, { "pending change" })
+  api.nvim_exec_autocmds("TextChangedI", { buffer = bufnr })
+  request_commit(bufnr)
+  request_commit(bufnr)
+  drain()
+  assert(handle:is_open(), "commit waits for SafeState")
+  expect(bufnr, api.nvim_get_current_buf(), "request preserves input focus")
+  api.nvim_buf_set_lines(bufnr, 0, -1, true, { " 甲 ", "", "乙 " })
+  safe_state(bufnr)
+  assert(handle:is_open(), "SafeState schedules the finalizer outside the event")
+  wait_for(function()
+    return not handle:is_open()
+  end, "commit did not settle")
+  handle:close()
+  drain()
+  expect({ "TextChangedP" }, changed, "commit suppresses the queued change")
+  expect({
+    { "change", arguments("TextChangedP") },
+    { "submit", arguments(" 甲 \n\n乙 ") },
+    { "close", arguments(" 甲 \n\n乙 ") },
+    { "done", arguments(" 甲 \n\n乙 ") },
+  }, events, "commit uses the live lines and preserves blank lines and spaces")
+  still_closed(handle, bufnr)
+  expect(origin, api.nvim_get_current_win(), "commit restores focus")
+end
+
+function cases.prompt_cancel_paths()
+  for _, route in ipairs({
+    "interrupt",
+    "escape",
+    "normal_escape",
+    "normal_q",
+    "cancel",
+    "close",
+    "all",
+    "owner",
+  }) do
+    local origin = api.nvim_get_current_win()
+    local owner = route == "owner"
+        and api.nvim_open_win(0, false, { win = origin, split = "right" })
+      or nil
+    local events = {}
+    local handle = prompt({
+      owner_win = owner,
+      esc_behavior = route:find("normal", 1, true) and "normal" or nil,
+      default = "cancel me",
+    }, record(events, "done"))
+    local bufnr = api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    if route == "interrupt" or route == "escape" then
+      insert_keys(route == "interrupt" and "<C-c>" or "<Esc>")
+    elseif route == "normal_escape" or route == "normal_q" then
+      insert_keys("<Esc>")
+      assert(handle:is_open(), "esc_behavior normal leaves the prompt open")
+      expect("n", fn.mode(), "native Escape returns to Normal mode")
+      keys(route == "normal_escape" and "<Esc>" or "q")
+    else
+      request_commit(bufnr)
+      if route == "all" then
+        devon.close_all()
+      elseif route == "owner" then
+        api.nvim_win_close(owner, true)
+      else
+        handle[route](handle)
+      end
+    end
+    wait_for(function()
+      return #events >= 3
+    end, "prompt cancellation did not settle via " .. route)
+    handle:cancel()
+    drain()
+    still_closed(handle, bufnr)
+    expect(
+      expected_terminal("cancel", arguments(), nil),
+      events,
+      "cancel exactly once via " .. route
+    )
+    expect(origin, api.nvim_get_current_win(), "prompt cancel returns to origin")
+  end
+end
+
+function cases.prompt_debounced_change_can_cancel()
+  local handle, bufnr
+  local calls, events = {}, {}
+  handle = prompt({
+    debounce_ms = 15,
+    on_change = function(value)
+      calls[#calls + 1] = value
+      -- A real buffer write and modal teardown are both forbidden by on_lines textlock.
+      api.nvim_buf_set_lines(bufnr, 0, -1, true, { "change callback wrote this" })
+      handle:cancel()
+    end,
+  }, record(events, "done"))
+  bufnr = api.nvim_get_current_buf()
+  watch_terminal(handle, "cancel", events)
+  handle:on("change", record(events, "late change"))
+  for _, value in ipairs({ "first", "last" }) do
+    api.nvim_buf_set_lines(bufnr, 0, -1, true, { value })
+    api.nvim_exec_autocmds("TextChangedI", { buffer = bufnr })
+  end
+  expect({}, calls, "on_change is deferred")
+  wait_for(function()
+    return #events >= 3
+  end, "debounced change did not cancel")
+  drain(25)
+  expect({ "last" }, calls, "debounce delivers only the final edit")
+  expect(
+    expected_terminal("cancel", arguments(), nil),
+    events,
+    "change cancellation stops further change delivery"
+  )
+  still_closed(handle, bufnr)
+end
+
+function cases.prompt_external_close_and_chaining()
+  local origin = api.nvim_get_current_win()
+  local alternate = api.nvim_open_win(0, false, { win = origin, split = "right" })
+  local first, next_prompt, next_win
+  local calls = 0
+  first = prompt({ default = "first" }, function(value)
+    expect(nil, value, "native close cancels")
+    expect(false, first:is_open(), "first prompt settled")
+    expect(origin, api.nvim_get_current_win(), "origin restored before opening the follow-up")
+    calls = calls + 1
+    next_prompt = prompt({ default = "second" }, function() end)
+    next_win = api.nvim_get_current_win()
+  end)
+  local native = api.nvim_get_current_win()
+  api.nvim_set_current_win(alternate)
+  api.nvim_set_current_win(native)
+  api.nvim_win_close(native, true)
+  wait_for(function()
+    return next_prompt ~= nil
+  end, "native close did not deliver done")
+  expect(1, calls, "external close delivered once")
+  expect(next_win, api.nvim_get_current_win(), "chained prompt retains focus")
+  next_prompt:cancel()
+  api.nvim_win_close(alternate, true)
+end
+
+function cases.modals_settle_after_nonnested_native_close()
+  for _, kind in ipairs({ "prompt", "confirm" }) do
+    for _, route in ipairs({ "focused", "background", "redirect", "close_all" }) do
+      local origin = api.nvim_get_current_win()
+      local alternate = api.nvim_open_win(0, false, { win = origin, split = "right" })
+      local chosen = api.nvim_open_win(0, false, { win = origin, split = "below" })
+      local events = {}
+      local open = kind == "prompt" and prompt or confirm
+      local handle =
+        open({ title = "Native close", client = "native-close" }, record(events, "done"))
+      local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+      local target = route == "background" and alternate or route == "redirect" and chosen or origin
+      handle:on("cancel", function()
+        expect(false, api.nvim_buf_is_valid(bufnr), "cancel runs after the scratch is reclaimed")
+        expect(target, api.nvim_get_current_win(), "cancel runs after eligible focus restoration")
+        record(events, "cancel")()
+      end)
+      handle:on("close", record(events, "close"))
+      handle:on(kind == "prompt" and "submit" or "confirm", record(events, "unexpected outcome"))
+      api.nvim_set_current_win(alternate)
+      if route ~= "background" then
+        api.nvim_set_current_win(winid)
+      end
+
+      local closed = 0
+      local observer = api.nvim_create_autocmd("WinClosed", {
+        pattern = tostring(winid),
+        callback = function()
+          closed = closed + 1
+        end,
+      })
+      api.nvim_create_autocmd("User", {
+        pattern = "DevonCloseModal",
+        once = true,
+        callback = function()
+          api.nvim_win_close(winid, true)
+          if route == "redirect" then
+            api.nvim_set_current_win(chosen)
+          end
+        end,
+      })
+      api.nvim_exec_autocmds("User", { pattern = "DevonCloseModal" })
+      expect(false, api.nvim_win_is_valid(winid), "the User autocmd closes the native window")
+      expect(0, closed, "the non-nested host suppresses WinClosed")
+      api.nvim_del_autocmd(observer)
+      if route == "close_all" then
+        handle:cancel()
+        devon.close_all({ client = "native-close" })
+      end
+      wait_for(function()
+        return #events >= 3
+      end, "native window loss did not settle " .. kind .. " via " .. route)
+      handle:cancel()
+      handle:close()
+      devon.close_all({ client = "native-close" })
+      drain()
+      still_closed(handle, bufnr)
+      local result
+      if kind == "confirm" then
+        result = false
+      end
+      expect(expected_terminal("cancel", arguments(), result), events, "native close settles once")
+      api.nvim_set_current_win(origin)
+      api.nvim_win_close(chosen, true)
+      api.nvim_win_close(alternate, true)
+    end
+  end
+end
+
+function cases.modals_settle_after_nonnested_close_with_shared_scratch()
+  for _, kind in ipairs({ "prompt", "confirm" }) do
+    for _, route in ipairs({ "observe", "safe_state", "cancel", "close_all" }) do
+      local origin = api.nvim_get_current_win()
+      local alternate = api.nvim_open_win(0, false, { win = origin, split = "right" })
+      local group = api.nvim_create_augroup("DevonTestSharedModalHost", { clear = true })
+      local winid
+      local host_event = route == "safe_state" and "CursorHold" or "User"
+      api.nvim_create_autocmd(host_event, {
+        group = group,
+        pattern = "DevonCloseSharedModal",
+        once = true,
+        callback = function()
+          api.nvim_win_close(winid, true)
+        end,
+      })
+
+      local events = {}
+      local open = kind == "prompt" and prompt or confirm
+      local handle =
+        open({ title = "Shared modal", client = "shared-modal" }, record(events, "done"))
+      winid = api.nvim_get_current_win()
+      local bufnr = api.nvim_get_current_buf()
+      local mirror = api.nvim_open_win(bufnr, false, {
+        relative = "editor",
+        row = 1,
+        col = 1,
+        height = 2,
+        width = 20,
+        border = "none",
+      })
+      handle:on("cancel", function()
+        expect(
+          false,
+          api.nvim_buf_is_valid(bufnr),
+          "shared scratch is reclaimed before cancellation"
+        )
+        expect(origin, api.nvim_get_current_win(), "shared scratch close restores eligible focus")
+        record(events, "cancel")()
+      end)
+      handle:on("close", record(events, "close"))
+      api.nvim_set_current_win(alternate)
+      api.nvim_set_current_win(winid)
+      api.nvim_exec_autocmds(host_event, {
+        pattern = "DevonCloseSharedModal",
+        group = route ~= "observe" and group or nil,
+      })
+      api.nvim_del_augroup_by_id(group)
+      expect(false, api.nvim_win_is_valid(winid), "the original float closes")
+      expect(true, api.nvim_buf_is_valid(bufnr), "the mirror prevents native buffer detach")
+      if route == "safe_state" then
+        -- The interactive input loop delivers this after the host callback unwinds.
+        api.nvim_exec_autocmds("SafeState", {})
+      elseif route == "cancel" then
+        handle:cancel()
+      elseif route == "close_all" then
+        devon.close_all({ client = "shared-modal" })
+      end
+      wait_for(function()
+        return #events >= 3
+      end, "shared " .. kind .. " did not settle via " .. route)
+      handle:cancel()
+      devon.close_all({ client = "shared-modal" })
+      drain()
+      still_closed(handle, bufnr)
+      local result
+      if kind == "confirm" then
+        result = false
+      end
+      expect(expected_terminal("cancel", arguments(), result), events, "shared modal settles once")
+      if api.nvim_win_is_valid(mirror) then
+        api.nvim_win_close(mirror, true)
+      end
+      api.nvim_win_close(alternate, true)
+    end
+  end
+end
+
+function cases.prompt_pending_commit_can_lose_focus()
+  local origin = api.nvim_get_current_win()
+  local other = api.nvim_open_win(0, false, { win = origin, split = "right" })
+  local events = {}
+  local handle = prompt({ default = "pending" }, record(events, "done"))
+  local bufnr = api.nvim_get_current_buf()
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "unexpected submit"))
+  request_commit(bufnr)
+  api.nvim_set_current_win(other)
+  wait_for(function()
+    return #events == 3
+  end, "background commit cancellation did not settle")
+  still_closed(handle, bufnr)
+  expect(
+    expected_terminal("cancel", arguments(), nil),
+    events,
+    "focus loss cancels a pending commit"
+  )
+  expect(other, api.nvim_get_current_win(), "background settlement preserves the chosen window")
+  api.nvim_win_close(other, true)
+end
+
+function cases.prompt_pending_commit_observes_owner_loss_from_host_safe_state()
+  local origin, origin_buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local owner = api.nvim_open_win(0, false, { win = origin, split = "right" })
+  local events = {}
+  local handle = prompt({ owner_win = owner, default = "pending" }, record(events, "done"))
+  local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "unexpected submit"))
+  local native_events = 0
+  local group = api.nvim_create_augroup("DevonTestOwnerLoss", { clear = true })
+  api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    pattern = tostring(owner),
+    callback = function()
+      native_events = native_events + 1
+    end,
+  })
+  api.nvim_create_autocmd("WinLeave", {
+    group = group,
+    buffer = bufnr,
+    callback = function()
+      native_events = native_events + 1
+    end,
+  })
+  api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "DevonLosePromptOwner",
+    once = true,
+    callback = function()
+      api.nvim_win_close(owner, true)
+      api.nvim_set_current_win(origin)
+    end,
+  })
+
+  request_commit(bufnr)
+  api.nvim_exec_autocmds("User", { pattern = "DevonLosePromptOwner" })
+  expect(0, native_events, "the host suppresses WinClosed and WinLeave")
+  expect(origin_buf, api.nvim_get_current_buf(), "the next SafeState belongs to the host")
+  expect(false, api.nvim_win_is_valid(owner), "the explicit owner was closed")
+  safe_state(origin_buf)
+  wait_for(function()
+    return #events >= 3
+  end, "the host SafeState did not settle the orphaned commit")
+  drain()
+  expect(expected_terminal("cancel", arguments(), nil), events, "owner loss cancels exactly once")
+  still_closed(handle, bufnr)
+  expect(false, api.nvim_win_is_valid(winid), "the orphaned float is reclaimed")
+  expect(origin, api.nvim_get_current_win(), "settlement preserves the host's chosen focus")
+  api.nvim_del_augroup_by_id(group)
+end
+
+local function ordinary_buffer()
+  local bufnr = api.nvim_create_buf(false, false)
+  local rows = {}
+  for row = 1, 35 do
+    rows[row] = ("row %02d"):format(row)
+  end
+  api.nvim_buf_set_lines(bufnr, 0, -1, true, rows)
+  vim.bo[bufnr].modified = false
+  return bufnr
+end
+
+local function view(winid, lnum)
+  return api.nvim_win_call(winid, function()
+    if lnum then
+      fn.winrestview({ lnum = lnum, topline = lnum - 2, col = 2 })
+    end
+    return fn.winsaveview()
+  end)
+end
+
+local function pane_fixture(settings)
+  settings = settings or {}
+  local original = ordinary_buffer()
+  local origin = api.nvim_get_current_win()
+  local stats = { attached = 0, detached = 0, destroyed = 0, acted = 0 }
+  local ns, writer = api.nvim_create_namespace(""), nil
+  local widget = {}
+  function widget._can_attach(info)
+    return info.role ~= "code" and info.attachment == "lent_display", writer
+  end
+  function widget:attach(ctx)
+    stats.attached = stats.attached + 1
+    if not self.skip_writer then
+      writer = buf.attach(ctx.bufnr, ctx.attachment, { ns = ns })
+    end
+    ctx.on_dispose(function()
+      buf.detach(ctx.bufnr, writer)
+      writer = nil
+    end)
+    if self.on_attach then
+      self.on_attach()
+    end
+  end
+  function widget:detach()
+    stats.detached = stats.detached + 1
+  end
+  function widget:destroy()
+    stats.destroyed = stats.destroyed + 1
+  end
+
+  local primary = {
+    name = "rows",
+    bufnr = original,
+    title = "Rows",
+    role = settings.role,
+    attachment = settings.attachment,
+    widget = not settings.role and not settings.attachment and widget or nil,
+    actions = {
+      {
+        key = "zX",
+        desc = "Inspect",
+        fn = function()
+          stats.acted = stats.acted + 1
+        end,
+      },
+    },
+  }
+  local layout = devon.layout.new({
+    mode = "float",
+    orientation = "single",
+    client = "layout",
+    panes = {
+      primary,
+      { name = "other", bufnr = original, role = settings.role, attachment = settings.attachment },
+    },
+    close_keys = { "q" },
+    on_pane_rebind = settings.on_pane_rebind,
+  })
+  assert(layout:open())
+  local pane = layout:pane("rows")
+  local winid = assert(pane:winid())
+  return {
+    layout = layout,
+    pane = pane,
+    state = pane._pane,
+    winid = winid,
+    origin = origin,
+    original = original,
+    widget = widget,
+    stats = stats,
+    destroy = function()
+      layout:destroy()
+      api.nvim_buf_delete(original, { force = true })
+    end,
+  }
+end
+
+function cases.modals_cancel_when_host_suppresses_owner_close()
+  for _, route in ipairs({ "prompt", "embedded", "confirm", "enter" }) do
+    local host = api.nvim_get_current_win()
+    local owner = api.nvim_open_win(0, false, { win = host, split = "right" })
+    local f = route == "embedded" and pane_fixture() or nil
+    local is_confirm = route == "confirm" or route == "enter"
+    local events = {}
+    local open = is_confirm and confirm or prompt
+    local handle =
+      open({ title = "Owner", owner_win = owner, pane = f and f.pane }, record(events, "done"))
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    handle:on(is_confirm and "confirm" or "submit", record(events, "unexpected outcome"))
+    if is_confirm then
+      keys("l")
+    end
+    api.nvim_create_autocmd("User", {
+      pattern = "DevonHostClosesOwner",
+      once = true,
+      callback = function()
+        api.nvim_win_close(owner, true)
+      end,
+    })
+    api.nvim_exec_autocmds("User", { pattern = "DevonHostClosesOwner" })
+    if route == "enter" then
+      -- Enter can precede the scheduled ownership check.
+      mapping(bufnr, "<CR>").callback()
+    else
+      safe_state(bufnr)
+    end
+    wait_for(function()
+      return #events >= 3
+    end, "owner loss did not cancel " .. route)
+    drain()
+    local result
+    if is_confirm then
+      result = false
+    end
+    expect(expected_terminal("cancel", arguments(), result), events, "owner loss via " .. route)
+    still_closed(handle, bufnr)
+    if f then
+      expect(f.original, api.nvim_win_get_buf(winid), "owner loss restores the embedded pane")
+      f.destroy()
+    else
+      expect(false, api.nvim_win_is_valid(winid), "orphaned modal float is reclaimed")
+    end
+  end
+end
+
+function cases.modals_release_a_float_repurposed_by_the_host()
+  for _, open in ipairs({ prompt, confirm }) do
+    for _, route in ipairs({ "direct", "suppressed", "cancel" }) do
+      local events = {}
+      local next_buf = ordinary_buffer()
+      local handle = open({ title = "Redirect" }, record(events, "done"))
+      local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+      watch_terminal(handle, "cancel", events)
+      local saved
+      local function repurpose()
+        vim.wo[winid].winfixbuf = false
+        api.nvim_win_set_buf(winid, next_buf)
+        if route == "cancel" then
+          api.nvim_win_set_config(winid, { title = "Host", footer = "Status" })
+        end
+        saved = view(winid, 8)
+      end
+      if route == "direct" then
+        repurpose()
+      else
+        api.nvim_create_autocmd("User", {
+          pattern = "DevonHostRepurposesFloat",
+          once = true,
+          callback = repurpose,
+        })
+        api.nvim_exec_autocmds("User", { pattern = "DevonHostRepurposesFloat" })
+      end
+      if route == "cancel" then
+        handle:cancel()
+      end
+      safe_state(next_buf)
+      wait_for(function()
+        return #events >= 3
+      end, "buffer replacement did not settle the modal")
+      drain()
+      local result
+      if open == confirm then
+        result = false
+      end
+      expect(expected_terminal("cancel", arguments(), result), events, "replacement via " .. route)
+      still_closed(handle, bufnr)
+      expect(winid, api.nvim_get_current_win(), "preserve the new occupant's focus")
+      expect(next_buf, api.nvim_win_get_buf(winid), "preserve the replacement buffer")
+      expect(saved, view(winid), "preserve the replacement view")
+      local config = api.nvim_win_get_config(winid)
+      if route == "cancel" then
+        expect("Host", config.title[1][1], "preserve the host title")
+        expect("Status", config.footer[1][1], "preserve the host footer")
+      else
+        expect(nil, config.title, "remove the old modal title")
+      end
+      api.nvim_win_close(winid, true)
+      api.nvim_buf_delete(next_buf, { force = true })
+    end
+  end
+end
+
+function cases.modals_leave_focus_visible_when_the_recorded_origin_is_hidden()
+  for _, kind in ipairs({ "prompt", "confirm", "embedded" }) do
+    for _, route in ipairs({
+      "cancel",
+      "external",
+      "external_from_host",
+      "background",
+      "suppressed",
+    }) do
+      local host = api.nvim_get_current_win()
+      local f = kind == "embedded" and pane_fixture()
+      local origin = api.nvim_open_win(api.nvim_win_get_buf(host), true, {
+        relative = "editor",
+        row = 1,
+        col = 1,
+        width = 18,
+        height = 2,
+        border = "none",
+      })
+      local events, focused = {}, {}
+      local function observe(name)
+        return function(...)
+          local winid = api.nvim_get_current_win()
+          focused[#focused + 1] = { winid, api.nvim_win_get_config(winid).hide == true }
+          record(events, name)(...)
+        end
+      end
+      local open = kind == "confirm" and confirm or prompt
+      local handle =
+        open({ title = "Focus", owner_win = host, pane = f and f.pane or nil }, observe("done"))
+      handle:on("cancel", observe("cancel"))
+      handle:on("close", observe("close"))
+      local modal = api.nvim_get_current_win()
+      api.nvim_win_set_config(origin, { hide = true })
+      if route == "external_from_host" then
+        api.nvim_set_current_win(host)
+        api.nvim_set_current_win(modal)
+      elseif route == "background" then
+        api.nvim_set_current_win(host)
+      end
+      if route == "cancel" then
+        handle:cancel()
+      elseif route == "suppressed" then
+        api.nvim_create_autocmd("User", {
+          pattern = "DevonTestCloseWithHiddenOrigin",
+          once = true,
+          callback = function()
+            api.nvim_win_close(modal, true)
+          end,
+        })
+        api.nvim_exec_autocmds("User", { pattern = "DevonTestCloseWithHiddenOrigin" })
+        safe_state(api.nvim_get_current_buf())
+      else
+        api.nvim_win_close(modal, true)
+      end
+      wait_for(function()
+        return #events >= 3
+      end, "no terminal callbacks after " .. kind .. " " .. route)
+      local value
+      if kind == "confirm" then
+        value = false
+      end
+      expect(expected_terminal("cancel", arguments(), value), events, kind .. " " .. route)
+      local target = f and route == "cancel" and modal or host
+      expect(
+        { { target, false }, { target, false }, { target, false } },
+        focused,
+        kind .. " callback focus after " .. route
+      )
+      expect(true, api.nvim_win_get_config(origin).hide, "leave the host's origin hidden")
+      api.nvim_win_close(origin, true)
+      if f then
+        f.destroy()
+      end
+    end
+  end
+end
+
+local function expect_restored(f, saved)
+  expect(f.original, api.nvim_win_get_buf(f.winid), "original buffer restored")
+  expect("lent_display", f.state.attachment, "original attachment restored")
+  assert(rawequal(f.widget, f.state.widget), "original widget restored")
+  expect(2, f.stats.attached, "widget reattaches once")
+  expect(1, f.stats.detached, "original widget only suspended once")
+  expect(nil, f.state.lease, "lease cleared")
+  expect(1, mapping(f.original, "zX").buffer, "pane actions restored")
+  expect(1, mapping(f.original, "q").buffer, "layout close key restored")
+  expect(saved, view(f.winid), "original pane view restored")
+end
+
+function cases.prompt_embedded_commit_rechecks_focus_after_safe_state()
+  local f = pane_fixture()
+  local saved = view(f.winid, 20)
+  local destination = api.nvim_open_win(0, false, { win = f.origin, split = "right" })
+  api.nvim_set_current_win(f.origin)
+  local events = {}
+  local handle = prompt({ pane = f.pane, default = "pending" }, record(events, "done"))
+  local temp = api.nvim_get_current_buf()
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "submit"))
+  request_commit(temp)
+  safe_state(temp)
+  assert(handle:is_open(), "SafeState queued the commit without settling")
+  api.nvim_set_current_win(destination)
+  wait_for(function()
+    return #events >= 3
+  end, "commit after focus loss did not settle")
+  drain()
+  expect(
+    expected_terminal("cancel", arguments(), nil),
+    events,
+    "focus loss cancels the queued commit"
+  )
+  expect(destination, api.nvim_get_current_win(), "settlement preserves destination focus")
+  still_closed(handle, temp)
+  expect_restored(f, saved)
+  api.nvim_win_close(destination, true)
+  f.destroy()
+end
+
+function cases.prompt_embedded_commit_rechecks_owner_after_release()
+  local f = pane_fixture()
+  local saved = view(f.winid, 20)
+  local owner = api.nvim_open_win(0, false, { win = f.origin, split = "right" })
+  api.nvim_set_current_win(f.origin)
+  local events = {}
+  local handle =
+    prompt({ pane = f.pane, owner_win = owner, default = "pending" }, record(events, "done"))
+  local temp = api.nvim_get_current_buf()
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "submit"))
+  api.nvim_create_autocmd("BufEnter", {
+    buffer = f.original,
+    once = true,
+    nested = true,
+    callback = function()
+      api.nvim_win_close(owner, true)
+    end,
+  })
+  request_commit(temp)
+  safe_state(temp)
+  wait_for(function()
+    return #events >= 3
+  end, "commit with invalidated owner did not settle")
+  drain()
+  expect(false, api.nvim_win_is_valid(owner), "owner closed during the release swap")
+  expect(
+    expected_terminal("cancel", arguments(), nil),
+    events,
+    "owner loss cancels the queued commit"
+  )
+  expect(f.origin, api.nvim_get_current_win(), "release restores focus to the live origin")
+  still_closed(handle, temp)
+  expect_restored(f, saved)
+  f.destroy()
+end
+
+function cases.prompt_float_commit_rechecks_owner_after_teardown()
+  for _, event in ipairs({ "WinClosed", "BufWipeout" }) do
+    local origin = api.nvim_get_current_win()
+    local owner = api.nvim_open_win(0, false, { win = origin, split = "right" })
+    local events = {}
+    local handle = prompt({ owner_win = owner, default = "pending" }, record(events, "done"))
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    handle:on("cancel", function()
+      expect(false, api.nvim_win_is_valid(owner), "owner is gone before cancellation")
+      expect(false, api.nvim_win_is_valid(winid), "float is gone before cancellation")
+      expect(false, api.nvim_buf_is_valid(bufnr), "scratch is gone before cancellation")
+      expect(origin, api.nvim_get_current_win(), "eligible origin has focus before cancellation")
+      record(events, "cancel")()
+    end)
+    handle:on("close", record(events, "close"))
+    handle:on("submit", record(events, "submit"))
+    local hook = {
+      once = true,
+      callback = function()
+        api.nvim_win_close(owner, true)
+      end,
+    }
+    if event == "WinClosed" then
+      hook.pattern = tostring(winid)
+    else
+      hook.buffer = bufnr
+    end
+    api.nvim_create_autocmd(event, hook)
+
+    request_commit(bufnr)
+    safe_state(bufnr)
+    wait_for(function()
+      return #events >= 3
+    end, "prompt did not settle after owner loss during " .. event)
+    drain()
+    still_closed(handle, bufnr)
+    expect(false, api.nvim_win_is_valid(owner), "explicit owner closes during " .. event)
+    expect(expected_terminal("cancel", arguments(), nil), events, "owner loss cancels the commit")
+  end
+end
+
+function cases.prompt_takeover_success_and_close_all()
+  for _, route in ipairs({ "submit", "q", "all", "client" }) do
+    local f = pane_fixture()
+    local saved = view(f.winid, 18)
+    local title = api.nvim_win_get_config(f.winid).title
+    local events = {}
+    local handle, temp
+    handle = prompt(
+      { pane = f.pane, client = "prompt", title = "Filter", default = " a\n\nb " },
+      function(...)
+        still_closed(handle, temp)
+        expect_restored(f, saved)
+        expect(
+          title,
+          api.nvim_win_get_config(f.winid).title,
+          "pane title restored before completion"
+        )
+        expect(f.winid, api.nvim_get_current_win(), "restored pane keeps focus")
+        record(events, "done")(...)
+      end
+    )
+    temp = api.nvim_get_current_buf()
+    handle:update({ title = "Query" })
+    assert(
+      vim.inspect(api.nvim_win_get_config(f.winid).title):find("Query", 1, true),
+      "embedded title updates"
+    )
+    expect(temp, f.pane:bufnr(), "prompt takes over the chosen pane")
+    expect(1, f.stats.detached, "mounted widget suspended")
+    expect(nil, mapping(f.original, "zX").buffer, "pane actions suspended")
+    expect(nil, mapping(f.original, "q").buffer, "layout close keys suspended")
+    watch_terminal(handle, route == "submit" and "submit" or "cancel", events)
+    if route == "submit" then
+      request_commit(temp)
+      safe_state(temp)
+    elseif route == "q" then
+      vim.cmd.stopinsert()
+      keys("q")
+    elseif route == "client" then
+      devon.close_all({ client = "unrelated" })
+      assert(handle:is_open(), "unrelated client does not own the prompt")
+      devon.close_all({ client = "prompt" })
+    else
+      devon.close_all()
+    end
+    wait_for(function()
+      return #events >= 3
+    end, "embedded prompt did not finish via " .. route)
+    assert(f.layout:is_open(), "embedded cancellation preserves caller-lent layout via " .. route)
+    if route == "submit" then
+      expect(
+        expected_terminal("submit", arguments(" a  b "), " a  b "),
+        events,
+        "submit follows restored pane"
+      )
+    else
+      expect(
+        expected_terminal("cancel", arguments(), nil),
+        events,
+        "embedded cancellation via " .. route
+      )
+    end
+    keys("zX")
+    expect(1, f.stats.acted, "restored mapping dispatches")
+    f.destroy()
+  end
+end
+
+function cases.prompt_releases_lost_pane_before_propagating_layout_error()
+  local origin = api.nvim_get_current_win()
+  local layout = devon.layout.new({
+    mode = "float",
+    panes = { { name = "rows" } },
+    on_close = function()
+      error("layout listener failed")
+    end,
+  })
+  assert(layout:open())
+  local pane = layout:pane("rows")
+  local winid = pane:winid()
+  local events, scratch = {}, nil
+  local function observe(name)
+    return function()
+      events[#events + 1] = { name, api.nvim_buf_is_valid(scratch) }
+    end
+  end
+  local handle = prompt({ pane = pane }, observe("done"))
+  scratch = api.nvim_win_get_buf(winid)
+  handle:on("cancel", observe("cancel"))
+  handle:on("close", observe("close"))
+  api.nvim_create_autocmd("User", {
+    pattern = "DevonTestClosePane",
+    once = true,
+    callback = function()
+      api.nvim_win_close(winid, true)
+      api.nvim_set_current_win(origin)
+    end,
+  })
+  api.nvim_exec_autocmds("User", { pattern = "DevonTestClosePane" })
+  fails(function()
+    handle:cancel()
+  end, "layout listener failed")
+  drain()
+  expect({ { "cancel", false }, { "close", false }, { "done", false } }, events, "cleanup order")
+  layout:destroy()
+end
+
+function cases.prompt_takeover_preflights_before_allocation()
+  for _, surface in ipairs({ "hidden", "closed", "borrowed", "code" }) do
+    local f = pane_fixture({
+      role = surface == "code" and "code" or nil,
+      attachment = surface == "borrowed" and "borrowed_readonly" or nil,
+    })
+    local pane = surface == "hidden" and f.layout:pane("other") or f.pane
+    if surface == "closed" then
+      f.layout:close()
+    end
+    local before = api.nvim_list_bufs()
+    fails(function()
+      prompt({ pane = pane }, function()
+        error("refused creation cannot deliver done")
+      end)
+    end, (surface == "hidden" or surface == "closed") and "visible" or "display pane")
+    expect(before, api.nvim_list_bufs(), "takeover preflight allocates nothing for " .. surface)
+    f.destroy()
+  end
+end
+
+local function watch_temp(f, wrapped)
+  local takeover = f.pane._takeover
+  f.pane._takeover = function(pane, make, on_lost)
+    return takeover(pane, function()
+      f.temp = make()
+      if wrapped then
+        wrapped(f.temp)
+      end
+      return f.temp
+    end, on_lost)
+  end
+end
+
+local function install_successor(bufnr, winid)
+  for _, lhs in ipairs({ "q", "zX" }) do
+    vim.keymap.set("n", lhs, function() end, { buffer = bufnr, desc = "successor " .. lhs })
+  end
+  return view(winid, 11)
+end
+
+local function expect_loss(f, successor, attachment, saved, writer, borrow)
+  expect(nil, f.state.lease, "lost lease is cleared")
+  expect(false, api.nvim_buf_is_valid(f.temp), "temporary prompt is gone")
+  expect(nil, f.state.widget, "old widget remains detached")
+  assert(
+    rawequal(f.widget, f.state.suspended_widget),
+    "old widget is retained for layout destruction"
+  )
+  expect(1, f.stats.attached, "no unexpected reattachment")
+  expect(successor, api.nvim_win_get_buf(f.winid), "successor buffer survives")
+  expect(attachment, f.state.attachment, "successor attachment survives")
+  expect(saved, view(f.winid), "successor view survives")
+  expect("successor q", mapping(successor, "q").desc, "successor close key survives")
+  expect("successor zX", mapping(successor, "zX").desc, "successor action survives")
+  local record = buf.record(successor)
+  assert(rawequal(writer, record.writer_token), "successor writer stays intact")
+  if borrow then
+    assert(record.borrow_tokens[borrow], "successor borrow stays intact")
+  end
+end
+
+function cases.prompt_refused_swap_rolls_back()
+  local f = pane_fixture()
+  local original_view = view(f.winid, 20)
+  watch_temp(f)
+  f.state.win.set_buf = function()
+    view(f.winid, 8)
+    return false
+  end
+  fails(function()
+    prompt({ pane = f.pane }, function()
+      error("refused creation cannot deliver done")
+    end)
+  end, "could not take over")
+  expect(false, api.nvim_buf_is_valid(f.temp), "refused swap disposes its scratch")
+  expect_restored(f, original_view)
+  f.destroy()
+end
+
+function cases.prompt_embedded_commit_cancels_on_rebind_writer_loss()
+  local compete
+  local f = pane_fixture({
+    on_pane_rebind = function(name, winid)
+      if name == "rows" and compete then
+        compete(winid)
+      end
+    end,
+  })
+  local other = api.nvim_open_win(f.original, false, { win = f.origin, split = "right" })
+  local successor = devon.table.new({
+    bufnr = f.original,
+    columns = { { id = "label", title = "Label" } },
+    show_header = false,
+  })
+  local rows = {}
+  for row, content in ipairs(contents(f.original)) do
+    rows[row] = { id = tostring(row), cells = { label = content } }
+  end
+  successor:render(rows)
+  view(f.winid, 20)
+  api.nvim_set_current_win(f.origin)
+  local events = {}
+  local handle = prompt({ pane = f.pane, default = "accepted value" }, record(events, "done"))
+  local temp, lease = api.nvim_get_current_buf(), assert(f.state.lease)
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "submit"))
+  local writer, pane_after, other_after
+  compete = function(winid)
+    expect(f.winid, winid, "callback runs for the restoring pane")
+    buf.detach(f.original, assert(buf.record(f.original).writer_token))
+    successor:mount(other)
+    writer = assert(buf.record(f.original).writer_token)
+    pane_after = view(f.winid, 9)
+    other_after = view(other, 25)
+  end
+
+  request_commit(temp)
+  safe_state(temp)
+  wait_for(function()
+    return #events >= 3
+  end, "writer loss during rebind did not settle the prompt")
+  drain()
+  assert(writer and pane_after and other_after, "on_pane_rebind mounted the competing table")
+  expect(expected_terminal("cancel", arguments(), nil), events, "rebind writer loss cancels once")
+  still_closed(handle, temp)
+  expect(false, lease:release(), "release records writer loss")
+  expect(nil, f.state.widget, "the original widget stays detached")
+  expect(2, f.stats.detached, "the partial widget context was disposed")
+  expect({}, mapping(f.original, "zX"), "the old action stays detached")
+  expect(f.winid, api.nvim_get_current_win(), "writer loss preserves the pane focus")
+  expect(pane_after, view(f.winid), "writer loss preserves the pane view")
+  expect(other_after, view(other), "the competing table retains its view")
+  f.layout:destroy()
+  expect(1, f.stats.destroyed, "layout destroys the detached widget")
+  assert(
+    rawequal(writer, buf.record(f.original).writer_token),
+    "the competing table keeps its grant"
+  )
+  successor:destroy()
+  api.nvim_win_close(other, true)
+  api.nvim_buf_delete(f.original, { force = true })
+end
+
+local function prompt_embedded_commit_loses_writer(callback_kind)
+  local f = pane_fixture()
+  local other = api.nvim_open_win(f.original, false, { win = f.origin, split = "right" })
+  view(f.winid, 20)
+  api.nvim_set_current_win(f.origin)
+  local events = {}
+  local handle = prompt({ pane = f.pane, default = "accepted value" }, record(events, "done"))
+  local temp, lease = api.nvim_get_current_buf(), assert(f.state.lease)
+  watch_terminal(handle, "cancel", events)
+  handle:on("submit", record(events, "submit"))
+
+  local writer, other_after, trigger
+  local function compete()
+    api.nvim_win_call(other, function()
+      writer = buf.attach(f.original, "lent_display", { ns = api.nvim_create_namespace("") })
+      other_after = view(other, 25)
+    end)
+    local callback = mapping(f.original, "zX").callback
+    if callback then
+      callback()
+    end
+    return true
+  end
+  f.widget._can_attach = nil
+  f.widget.skip_writer = true
+  if callback_kind == "User" then
+    api.nvim_create_autocmd("User", {
+      pattern = "DevonPromptCompetitor",
+      once = true,
+      callback = compete,
+    })
+    f.widget.on_attach = function()
+      api.nvim_exec_autocmds("User", { pattern = "DevonPromptCompetitor" })
+    end
+  else
+    trigger = api.nvim_create_buf(false, true)
+    assert(api.nvim_buf_attach(trigger, false, { on_lines = compete }))
+    f.widget.on_attach = function()
+      api.nvim_buf_set_lines(trigger, 0, -1, true, { "host buffer update" })
+    end
+  end
+
+  request_commit(temp)
+  safe_state(temp)
+  wait_for(function()
+    return #events >= 3
+  end, "writer loss during attach did not settle the prompt")
+  drain()
+  assert(writer and other_after, callback_kind .. " consumer acquired its own grant")
+  expect(expected_terminal("cancel", arguments(), nil), events, "foreign writer cancels once")
+  still_closed(handle, temp)
+  expect(false, lease:release(), "release records writer loss")
+  expect(nil, f.state.widget, "the original widget stays detached")
+  expect(2, f.stats.detached, "the partial widget context was disposed")
+  expect({}, mapping(f.original, "zX"), "the old action stays detached")
+  expect(0, f.stats.acted, "the old action cannot dispatch")
+  expect(other_after, view(other), "the competing consumer retains its cursor and view")
+  f.layout:destroy()
+  expect(1, f.stats.destroyed, "layout destroys the detached widget")
+  assert(rawequal(writer, buf.record(f.original).writer_token), "the exact grant survives")
+  buf.detach(f.original, writer)
+  api.nvim_win_close(other, true)
+  api.nvim_buf_delete(f.original, { force = true })
+  if trigger then
+    api.nvim_buf_delete(trigger, { force = true })
+  end
+end
+
+function cases.prompt_embedded_commit_cancels_on_host_writer_loss()
+  prompt_embedded_commit_loses_writer("User")
+  prompt_embedded_commit_loses_writer("on_lines")
+end
+
+function cases.prompt_embedded_loss_during_initial_swap_or_submission()
+  for _, stage in ipairs({ "initial", "release" }) do
+    for _, kind in
+      ipairs(
+        stage == "initial" and { "readonly", "redirect" } or { "readonly", "redirect", "writer" }
+      )
+    do
+      local f = pane_fixture()
+      view(f.winid, 20)
+      local target = kind == "redirect" and ordinary_buffer() or f.original
+      local namespace = api.nvim_create_namespace("")
+      local attachment = kind == "writer" and "lent_display" or "borrowed_readonly"
+      local writer, borrow, successor_view, has_read
+      if kind == "redirect" then
+        writer = buf.attach(target, "lent_display", { ns = namespace })
+      end
+      local function successor()
+        if kind == "redirect" then
+          api.nvim_win_set_buf(f.winid, target)
+        elseif kind == "writer" then
+          writer = buf.attach(target, attachment, { ns = namespace })
+        else
+          borrow = buf.attach(target, attachment, { ns = namespace })
+        end
+        successor_view = install_successor(target, f.winid)
+      end
+      local function on_enter(bufnr)
+        api.nvim_create_autocmd(
+          "BufEnter",
+          { buffer = bufnr, once = true, nested = true, callback = successor }
+        )
+      end
+      if stage == "initial" then
+        if kind == "readonly" then
+          f.state.win.set_buf = function()
+            successor()
+            return false
+          end
+        end
+        watch_temp(f, kind == "redirect" and on_enter or nil)
+        fails(function()
+          prompt({ pane = f.pane }, function()
+            error("refused creation cannot deliver done")
+          end)
+        end, "could not take over")
+      else
+        local events = {}
+        local handle = prompt({ pane = f.pane, default = "accepted value" }, record(events, "done"))
+        f.temp = api.nvim_get_current_buf()
+        handle:on("submit", record(events, "submit"))
+        handle:on("cancel", function(...)
+          still_closed(handle, f.temp)
+          expect_loss(f, target, attachment, successor_view, writer, borrow)
+          expect(f.winid, api.nvim_get_current_win(), "release loss preserves current focus")
+          record(events, "cancel")(...)
+        end)
+        handle:on("close", record(events, "close"))
+        on_enter(f.original)
+        request_commit(f.temp)
+        local get_lines = api.nvim_buf_get_lines
+        api.nvim_buf_get_lines = function(bufnr, ...)
+          local lines = get_lines(bufnr, ...)
+          if bufnr == f.temp then
+            has_read = lines[1] == "accepted value"
+          end
+          return lines
+        end
+        local ok, err = pcall(function()
+          safe_state(f.temp)
+          wait_for(function()
+            return #events >= 3
+          end, "release loss did not deliver completion")
+        end)
+        api.nvim_buf_get_lines = get_lines
+        if not ok then
+          error(err, 0)
+        end
+        assert(has_read, "submission reads the accepted value before release")
+        handle:close()
+        drain()
+        expect(
+          expected_terminal("cancel", arguments(), nil),
+          events,
+          "loss wins over a provisional submit"
+        )
+      end
+      expect_loss(f, target, attachment, successor_view, writer, borrow)
+      f.layout:destroy()
+      expect(1, f.stats.destroyed, "layout destroys the suspended widget")
+      if writer or borrow then
+        buf.detach(target, writer or borrow)
+      end
+      if target ~= f.original then
+        api.nvim_buf_delete(target, { force = true })
+      end
+      api.nvim_buf_delete(f.original, { force = true })
+    end
+  end
+end
+
+function cases.confirm_keyboard_navigation_and_presentation()
+  for _, check in ipairs({
+    { "<CR>", false, {} },
+    { "<Right><CR>", true, { "confirm" } },
+    { "l<CR>", true, { "confirm" } },
+    { "l<Left><CR>", false, { "confirm", "cancel" } },
+    { "lh<CR>", false, { "confirm", "cancel" } },
+    { "<Tab><CR>", true, { "confirm" } },
+    { "<S-Tab><CR>", true, { "confirm" } },
+    { "l<Tab><CR>", false, { "confirm", "cancel" } },
+    { "l<S-Tab><CR>", false, { "confirm", "cancel" } },
+  }) do
+    local events, choices = {}, {}
+    local handle = confirm(
+      { title = "Approve?", confirm_label = "Same", cancel_label = "Same" },
+      record(events, "done")
+    )
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    local config = api.nvim_win_get_config(winid)
+    expect(40, config.width, "short auto confirmation uses its minimum width")
+    expect(70, config.zindex, "default confirmation zindex")
+    expect("center", config.title_pos, "default title alignment")
+    expect(false, vim.bo[bufnr].modifiable, "confirmation buffer is read-only")
+    for _, key in ipairs({ "l", "h", "<CR>", "<Tab>", "<Esc>", "q" }) do
+      expect(0, mapping(bufnr, key).nowait, "keymap waits for longer sequences")
+    end
+    handle:on("select", function(choice)
+      choices[#choices + 1] = choice
+    end)
+    local outcome = check[2] and "confirm" or "cancel"
+    watch_terminal(handle, outcome, events)
+    expect({}, choices, "initial selection does not emit a change")
+    keys(check[1])
+    still_closed(handle, bufnr)
+    expect(check[3], choices, "choice changes with " .. check[1])
+    expect(expected_terminal(outcome, arguments(), check[2]), events, "Enter uses the enum choice")
+  end
+
+  local events, choices = {}, {}
+  local handle = confirm({ title = "Update?", message = "before" }, record(events, "done"))
+  local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  handle:on("select", function(choice)
+    choices[#choices + 1] = choice
+  end)
+  keys("l")
+  handle:update({
+    title = "Updated?",
+    message = "first\n" .. string.rep("字", 55),
+    confirm_label = "Yes",
+    cancel_label = "Back",
+  })
+  expect({ "confirm", "cancel" }, choices, "wording changes reset choice and emit select")
+  expect(80, api.nvim_win_get_config(winid).width, "auto width is clamped")
+  local body = table.concat(contents(bufnr), "\n")
+  for _, label in ipairs({ "first", "字", "Yes", "Back" }) do
+    assert(body:find(label, 1, true), label .. " is visible as real buffer text")
+  end
+  keys("<CR>")
+  expect({ { "done", arguments(false) } }, events, "changed wording requires a fresh confirmation")
+end
+
+function cases.confirm_only_accepts_current_wording()
+  for _, fixture in ipairs({
+    { patches = { { message = "Second request" } }, confirmed = false },
+    {
+      patches = { { message = "Second request" }, { message = "First request" } },
+      confirmed = false,
+    },
+    { patches = { { message = "First request" }, {} }, confirmed = true },
+  }) do
+    local events = {}
+    local handle =
+      confirm({ title = "Approve?", message = "First request" }, record(events, "done"))
+    local bufnr = api.nvim_get_current_buf()
+    handle:on("confirm", record(events, "confirm"))
+    watch_terminal(handle, "cancel", events)
+    keys("l")
+    from_fast_event(function()
+      vim.schedule(function()
+        assert(contents(bufnr)[1]:find("First request", 1, true), "the update is still queued")
+        keys("<CR>")
+      end)
+      for _, patch in ipairs(fixture.patches) do
+        handle:update(patch)
+      end
+    end)
+    still_closed(handle, bufnr)
+    local outcome = fixture.confirmed and "confirm" or "cancel"
+    expect(
+      expected_terminal(outcome, arguments(), fixture.confirmed),
+      events,
+      "Enter checks invoked wording"
+    )
+  end
+
+  local events = {}
+  local handle = confirm({ title = "Approve?", message = "First request" }, record(events, "done"))
+  local bufnr = api.nvim_get_current_buf()
+  watch_terminal(handle, "confirm", events)
+  keys("l")
+  from_fast_event(function()
+    handle:update({ message = "Second request" })
+    handle:update({ confirm_label = "Proceed" })
+  end)
+  assert(contents(bufnr)[1]:find("Second request", 1, true), "disjoint patches retain the message")
+  assert(contents(bufnr)[2]:find("[Cancel]", 1, true), "updated wording preselects Cancel")
+  keys("l<CR>")
+  expect(
+    expected_terminal("confirm", arguments(), true),
+    events,
+    "a new explicit choice can confirm"
+  )
+end
+
+function cases.modal_updates_follow_invocation_order()
+  for _, kind in ipairs({ "prompt", "confirm" }) do
+    local events, choices = {}, {}
+    local open = kind == "prompt" and prompt or confirm
+    local handle = open({ title = "Initial" }, record(events, "done"))
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    if kind == "confirm" then
+      handle:on("select", function(choice)
+        choices[#choices + 1] = choice
+      end)
+      keys("l")
+    end
+    from_fast_event(function()
+      vim.schedule(function()
+        local latest = { title = "Newer title" }
+        if kind == "confirm" then
+          latest.confirm_label = "Proceed"
+        end
+        handle:update(latest)
+      end)
+      local earlier = { title = "Older title" }
+      if kind == "prompt" then
+        earlier.prompt = "Fast prefix "
+      else
+        earlier.message = "Fast message"
+        earlier.cancel_label = "Go back"
+      end
+      handle:update(earlier)
+    end)
+    local title = vim.inspect(api.nvim_win_get_config(winid).title)
+    assert(title:find("Newer title", 1, true), kind .. " keeps the last invoked title")
+    if kind == "prompt" then
+      local marks = api.nvim_buf_get_extmarks(bufnr, -1, 0, -1, { details = true })
+      assert(vim.inspect(marks):find("Fast prefix", 1, true), "the earlier prompt prefix survives")
+    else
+      local body = table.concat(contents(bufnr), "\n")
+      for _, value in ipairs({ "Fast message", "[Go back]", "Proceed" }) do
+        assert(body:find(value, 1, true), "the confirmation displays " .. value)
+      end
+      expect({ "confirm", "cancel" }, choices, "wording changes reset the choice once")
+    end
+
+    from_fast_event(function()
+      vim.schedule(function()
+        if kind == "confirm" then
+          keys("<CR>")
+        else
+          handle:cancel()
+        end
+      end)
+      handle:update({ title = "Late update" })
+    end)
+    handle:update({ title = "After settlement" })
+    still_closed(handle, bufnr)
+    local result
+    if kind == "confirm" then
+      result = false
+    end
+    expect(expected_terminal("cancel", arguments(), result), events, "settlement ignores late work")
+  end
+end
+
+function cases.confirm_cancel_paths()
+  local origin = api.nvim_get_current_win()
+  for _, route in ipairs({
+    "escape",
+    "q",
+    "external",
+    "background",
+    "cancel",
+    "close",
+    "all",
+    "client",
+    "token",
+    "fast",
+  }) do
+    local events = {}
+    local token = guard.token()
+    local handle =
+      confirm({ title = "Approve?", cancel_on = token, client = "confirm" }, record(events, "done"))
+    local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    keys("l")
+    local expected_focus = origin
+    if route == "escape" or route == "q" then
+      keys(route == "escape" and "<Esc>" or "q")
+    elseif route == "external" or route == "background" then
+      if route == "background" then
+        expected_focus =
+          api.nvim_open_win(api.nvim_win_get_buf(origin), false, { win = origin, split = "right" })
+        api.nvim_set_current_win(expected_focus)
+      end
+      api.nvim_win_close(winid, true)
+    elseif route == "all" then
+      devon.close_all()
+    elseif route == "client" then
+      devon.close_all({ client = "unrelated" })
+      assert(handle:is_open(), "other clients cannot close the confirmation")
+      devon.close_all({ client = "confirm" })
+    elseif route == "fast" then
+      local timer = assert(vim.uv.new_timer())
+      timer:start(0, 0, function()
+        assert(vim.in_fast_event(), "using a real fast event")
+        timer:close()
+        token:cancel()
+      end)
+    elseif route == "token" then
+      token:cancel()
+    else
+      handle[route](handle)
+    end
+    wait_for(function()
+      return #events >= 3
+    end, "confirmation did not cancel via " .. route)
+    handle:cancel()
+    token:cancel()
+    drain()
+    expect(
+      expected_terminal("cancel", arguments(), false),
+      events,
+      "cancel exactly once via " .. route
+    )
+    still_closed(handle, bufnr)
+    expect(expected_focus, api.nvim_get_current_win(), "focus after " .. route)
+    if route == "background" then
+      api.nvim_win_close(expected_focus, true)
+    end
+  end
+end
+
+function cases.confirm_bind_membership()
+  local tree = require("devon.tree").new()
+  local function nodes(with_child)
+    return {
+      {
+        id = "root",
+        label = "Root",
+        children = with_child and { { id = "child", label = "Child" } } or nil,
+      },
+    }
+  end
+  tree:render(nodes(true))
+  tree:expand("root")
+  local calls = {}
+  local handle =
+    confirm({ title = "Approve?", bind = { widget = tree, id = "child" } }, record(calls, "done"))
+  tree:collapse("root")
+  assert(handle:is_open(), "collapsed child remains present")
+  tree:batch(function()
+    tree:render(nodes(false))
+    expect(
+      { { "done", arguments(false) } },
+      calls,
+      "removal cancels synchronously inside the batch"
+    )
+  end)
+
+  tree:render(nodes(true))
+  tree:expand("root")
+  calls = {}
+  handle = confirm(
+    { title = "Approve?", bind = { widget = tree, id = "child", cancel_on_hidden = true } },
+    record(calls, "done")
+  )
+  tree:collapse("root")
+  expect(false, handle:is_open(), "opt-in collapse cancels")
+  expect({ { "done", arguments(false) } }, calls, "collapse cancels once")
+  tree:destroy()
+
+  local tbl = require("devon.table").new({ columns = { { id = "name", title = "Name" } } })
+  local row = { id = "row", cells = { name = "Visible" } }
+  local token = guard.token()
+  tbl:render({ row })
+  calls = {}
+  handle = confirm({ title = "Approve?", cancel_on = token }, record(calls, "done"))
+  tbl:render({})
+  assert(handle:is_open(), "external filtering alone leaves a token-only dialog open")
+  token:cancel()
+  expect({ { "done", arguments(false) } }, calls, "backend token cancels the filtered dialog")
+  for _, token_first in ipairs({ true, false }) do
+    tbl:render({ row })
+    token, calls = guard.token(), {}
+    handle = confirm({
+      title = "Approve?",
+      cancel_on = token,
+      bind = { widget = tbl, id = "row" },
+    }, record(calls, "done"))
+    local drop = function()
+      tbl:render({})
+    end
+    local cancel = function()
+      token:cancel()
+    end
+    local first, second = drop, cancel
+    if token_first then
+      first, second = cancel, drop
+    end
+    first()
+    expect(false, handle:is_open(), "either cancellation source settles immediately")
+    second()
+    expect({ { "done", arguments(false) } }, calls, "second cancellation source cannot resettle")
+  end
+  tbl:render({ row })
+  calls = {}
+  handle =
+    confirm({ title = "Approve?", bind = { widget = tbl, id = "row" } }, record(calls, "done"))
+  local timer = assert(vim.uv.new_timer())
+  timer:start(0, 0, function()
+    assert(vim.in_fast_event(), "model change runs in a real fast event")
+    timer:close()
+    tbl:render({})
+    tbl:render({ row })
+  end)
+  wait_for(function()
+    return #calls == 1
+  end, "a fast-event removal must cancel even if the row reappears before delivery")
+  expect(false, handle:is_open(), "membership loss cancels the original dialog")
+  expect({ { "done", arguments(false) } }, calls, "fast-event model cancellation settles once")
+  tbl:destroy()
+end
+
+function cases.confirm_checks_membership_immediately_and_before_submit()
+  local present, visible, listeners = true, true, 0
+  local widget = {
+    _membership = function()
+      return present, visible
+    end,
+    _on_model_change = function()
+      listeners = listeners + 1
+      return function()
+        listeners = listeners - 1
+      end
+    end,
+  }
+  for _, initial in ipairs({ false, true }) do
+    present = initial
+    local events = {}
+    local handle = confirm({
+      title = "Approve?",
+      bind = { widget = widget, id = "row" },
+    }, record(events, "done"))
+    if initial then
+      present = false
+      keys("l<CR>")
+    end
+    expect(false, handle:is_open(), "missing item prevents confirmation")
+    expect(
+      { { "done", arguments(false) } },
+      events,
+      "membership checked before a success can be delivered"
+    )
+    expect(0, listeners, "model subscription removed")
+  end
+  local token = guard.token()
+  token:cancel()
+  local events = {}
+  local handle = confirm({ title = "Approve?", cancel_on = token }, record(events, "done"))
+  expect(false, handle:is_open(), "pre-cancelled token settles before open returns")
+  expect({ { "done", arguments(false) } }, events, "pre-cancelled token delivers once")
+end
+
+function cases.modal_event_errors_and_unsubscribe()
+  for _, open in ipairs({ prompt, confirm }) do
+    for _, scenario in ipairs({ "ok", "listener_errors", "done_error" }) do
+      local first_error, close_error, done_error = {}, {}, {}
+      local origin = api.nvim_get_current_win()
+      local events, handle, bufnr = {}
+      local result
+      if open == confirm then
+        result = false
+      end
+      handle = open({ title = "Cancel safely" }, function(...)
+        record(events, "done")(...)
+        if scenario == "done_error" or scenario == "listener_errors" then
+          error(done_error, 0)
+        end
+      end)
+      bufnr = api.nvim_get_current_buf()
+      local locked = false
+      api.nvim_create_autocmd("BufWipeout", {
+        buffer = bufnr,
+        once = true,
+        callback = function()
+          locked = not vim.bo[bufnr].modifiable
+        end,
+      })
+      fails(function()
+        handle:on("unknown", function() end)
+      end, "unknown")
+      local unsubscribe
+      handle:on("cancel", function(...)
+        still_closed(handle, bufnr)
+        assert(locked, "scratch buffer was locked before disposal")
+        expect(origin, api.nvim_get_current_win(), "outcome listener runs after focus restoration")
+        record(events, "cancel 1")(...)
+        unsubscribe()
+        unsubscribe()
+        handle:close()
+        if scenario == "listener_errors" then
+          error(first_error, 0)
+        end
+      end)
+      unsubscribe = handle:on("cancel", record(events, "unsubscribed"))
+      handle:on("cancel", record(events, "cancel 2"))
+      handle:on("close", function(...)
+        record(events, "close 1")(...)
+        if scenario == "listener_errors" then
+          error(close_error, 0)
+        end
+      end)
+      handle:on("close", record(events, "close 2"))
+      local ok, err = pcall(handle.cancel, handle)
+      expect(scenario == "ok", ok, "callback failures propagate only at the end")
+      if scenario ~= "ok" then
+        assert(
+          rawequal(scenario == "listener_errors" and first_error or done_error, err),
+          "original error preserved"
+        )
+      end
+      handle:cancel()
+      handle:close()
+      expect({
+        { "cancel 1", arguments() },
+        { "cancel 2", arguments() },
+        { "close 1", arguments(result) },
+        { "close 2", arguments(result) },
+        { "done", arguments(result) },
+      }, events, "terminal outcome, close and done dispatch in order")
+    end
+  end
+end
+
+function cases.modal_option_validation()
+  local wins, buffers = api.nvim_list_wins(), api.nvim_list_bufs()
+  expect(false, devon.has("confirm.preview"), "preview is deferred")
+  for _, reserved in ipairs({ "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }) do
+    for _, value in ipairs({ false, 0 }) do
+      fails(function()
+        confirm({ title = "Approve?", [reserved] = value }, function() end)
+      end, "v0.2.0")
+    end
+  end
+  fails(function()
+    confirm({}, function() end)
+  end, "title")
+  fails(function()
+    prompt({ debounce_ms = -1 }, function() end)
+  end, "debounce_ms")
+  fails(function()
+    prompt({}, false)
+  end, "done")
+  expect(wins, api.nvim_list_wins(), "invalid options open no windows")
+  expect(buffers, api.nvim_list_bufs(), "invalid options allocate no buffers")
+  local handle = confirm({ title = "Approve?" }, function() end)
+  expect(nil, handle.mark_stale, "level-one handle has no regeneration method")
+  for _, reserved in ipairs({ "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }) do
+    for _, value in ipairs({ false, 0 }) do
+      fails(function()
+        handle:update({ [reserved] = value })
+      end, "v0.2.0")
+    end
+  end
+  handle:close()
+end
+
+vim.o.columns, vim.o.lines = 120, 40
+local names = vim.tbl_keys(cases)
+table.sort(names)
+for _, name in ipairs(names) do
+  -- A test of an initial refusal must run without an insert request left by a prior case.
+  vim.cmd.stopinsert()
+  vim.v.errmsg = ""
+  local ok, err = xpcall(cases[name], debug.traceback)
+  if not ok then
+    error(name .. "\n" .. err, 0)
+  end
+end

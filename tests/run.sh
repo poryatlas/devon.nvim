@@ -14,7 +14,12 @@ if [ "$#" -eq 0 ]; then
     "$repo_root/tests/test_entrypoint_theme.lua" \
     "$repo_root/tests/test_render_buf_guard.lua" \
     "$repo_root/tests/test_win_chrome_actions_layout.lua" \
-    "$repo_root/tests/test_testing_grid_preview.lua"
+    "$repo_root/tests/test_testing_grid_preview.lua" \
+    "$repo_root/tests/test_table_tree.lua" \
+    "$repo_root/tests/test_log.lua" \
+    "$repo_root/tests/test_prompt_confirm.lua" \
+    "$repo_root/tests/test_status_health.lua" \
+    "$repo_root/tests/test_matrix_host.lua"
 fi
 
 suite_pid=
