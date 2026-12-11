@@ -4,7 +4,7 @@
 
 # Devon.nvim Roadmap
 
-Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**, with the `v0.0.x` (`api_level = 0`) pre-release substrate spike implemented and qualified ahead of `v0.1.0` (`api_level = 1`) Layer 2 widgets.
+Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. This branch implements `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` release tag is pending.
 
 This roadmap follows three governance rules:
 
@@ -18,9 +18,9 @@ This roadmap follows three governance rules:
 
 | Release | Outcome | Downstream milestone alignment |
 | --- | --- | --- |
-| [v0.0.x](#v00x) | Pre-release substrate spike (`api_level = 0`): Layer 0 `render` patcher, 3-way buffer ownership, `win`/2-pane `layout`/`DevonWidget` mount, `chrome`/`actions`, and experimental headless `testing.grid()` validation. | Exercised on an unpinned `azalea.nvim` branch before locking `lazy-lock.json`. |
-| [v0.1.0](#v010) | Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, 2-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + `progress_sink`, 6-point resolution matrix, and deterministic render-cost/PTY gates. | Unblocks `poryatlas/azalea.nvim` `v0.1` lock provisioning (`lazy-lock.json` peeled immutable tag SHA). |
-| [v0.2.0](#v020) | **Committed:** `preview.follow`, composed preview `confirm` + regeneration tokens, `tree:update_node` + right-aligned columns + indent narrowing + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, nested `DevonBox` vertical flipping, built-in `0.12+` `progress_sink` adapter. **Candidate Pool (pull-gated):** `tabs`, multi-select/`ctx.ids`, `ctx.col_id`, `sticky_header`, `section = true`, `match`, `select`. | Unblocks `poryatlas/Hoopa` (`hoopa-ring.nvim` in `Hoopa v0.3`) and `azalea.nvim` `v0.2+` frontends. |
+| [v0.0.x](#v00x) | Pre-release substrate spike (`api_level = 0`): Layer 0 `render` patcher, 3-way buffer ownership, `win`/2-pane `layout`/`DevonWidget` mount, `chrome`/`actions`, and experimental headless `testing.grid()` validation. | Targets an unpinned `azalea.nvim` branch before locking `lazy-lock.json`. |
+| [v0.1.0](#v010) | **Implemented on this branch.** Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, 2-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + host `progress_sink` hook, 6-point resolution matrix, and deterministic render-cost and local PTY gates. | After release, `poryatlas/azalea.nvim` `v0.1` can pin the peeled immutable tag SHA in `lazy-lock.json`. |
+| [v0.2.0](#v020) | **Planned commitments.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node` + right-aligned columns + indent narrowing + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, nested `DevonBox` vertical flipping, built-in `0.12+` `progress_sink` adapter. **Candidate Pool (pull-gated).** `tabs`, multi-select/`ctx.ids`, `ctx.col_id`, `sticky_header`, `section = true`, `match`, `select`. | Targets `poryatlas/Hoopa` (`hoopa-ring.nvim` in `Hoopa v0.3`) and `azalea.nvim` `v0.2+` frontends. |
 | [Candidate Profile](#candidate-profile) | Pull-driven **Review / Approval Profile**: float + pane-embeddable `composer` (`on_persist`, `VimLeavePre`), extmark `decor` anchors + `m'` nav, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split documented as recipe). | Activated only when a named review/approval consumer commits to integrating it. |
 | [v1.0.0](#v100) | Stable `v1` Lua/LuaCATS contracts, deprecation policy, `<= 20` public module cap verified, calibrated Linux latency baselines (+ reported macOS & PTY SSH byte metrics), real `azalea.nvim` pin, and `>= 2` independent external consumers. | Matches `azalea.nvim` `v1.0` Base UI contract freeze. |
 | [Future](#future) | Adopt newly stabilized upstream Neovim window, extmark, `ui2`, and accessibility APIs within our [stop lines](#stop-lines) and [co-evolution rules](#co-evolution). | Evaluated against isolation, module cap, and SSH budgets. |
@@ -53,35 +53,48 @@ This roadmap follows three governance rules:
 
 ### Deliverables
 
-- Ship `doc/devon.txt` (`:help devon`, including recipes for `vim.g.have_nerd_font` wiring, file-icon `DevonFragment` composition, `blend()`, and `:tabnew` + split tabpage workspaces), complete `lua/devon/types.lua`, and `experimental` `devon.testing` headless snapshot/grid/fast-event helpers.
+The Base UI implementation comprises **18 core modules**, type-only `types.lua`, and experimental `testing.lua`.
+
+- Ship [`:help devon`](../doc/devon.txt) (including recipes for `vim.g.have_nerd_font` wiring, file-icon `DevonFragment` composition, `blend()`, and `:tabnew` + split tabpage workspaces), complete `lua/devon/types.lua`, and `experimental` `devon.testing` headless snapshot/grid/fast-event helpers.
 - Freeze **Layer 0** (`theme`, `style`, `text`, `render`, `buf`, `guard`):
   - **21 lazy `default = true` `Devon*` tokens** (cap 24 until `v1.0.0`), all three `setup({ highlights })` forms (link string, attribute table with `cterm*` health warning, `DevonThemeCtx` function inside `pcall`), default-tracking late `setup()`, per-instance token-name remapping (`DevonStyle.highlights`), and single lazy `ColorScheme` augroup.
   - **14-slot icon catalog** (cap 20) with built-in `"ascii"` (default), `"unicode"`, and opt-in Nerd Font v3 `"nerd"` presets (never auto-detected), partial overrides, runtime `strdisplaywidth()` padding, `"unicode"` `ambiwidth=double` fallback to `"ascii"`, and `:checkhealth` width advisories.
   - **`DevonStyle` & clamped `DevonSize`:** unified `title` (`DevonTitle`), `title_pos`, horizontal `padding` (floats `1`, splits `0`, zero trailing spaces, zero vertical filler rows), read-only `vim.o.winborder` fallback chain (`instance > setup() > non-empty vim.o.winborder > "rounded"`), `role = "code"`, and `zindex < 100`.
   - Pure `text.compile` & `text.fit` with tab/control normalization; public `render.apply` incremental patcher + pure O(columns) responsive column allocator (`min_width`/`priority`/`flex`, `+N cols`) + `DevonSelectionSource`; 3-way buffer ownership + `yank()`; request/cancel tokens + per-tick coalescing.
 - Freeze **Layer 1** (`win`, `layout`, `chrome`, `actions` + `devon.popup`/`devon.split`/`devon.help` façades):
-  - Unified `win` engine preserving `winid`s across hides/resizes; 2-pane responsive `float`/`split` layouts with `orientation = "auto" | "horizontal" | "vertical" | "single"`, `breakpoints`, `hysteresis = 4`, `layout:on("orientation", fn)`, typed `DevonWidget` mount protocol, and reserved `root` key (cleanly errors if passed in `v0.1.0` without freezing nested box schema prematurely).
+  - Unified `win` engine preserving `winid`s across hides/resizes. The 2-pane responsive `float`/`split` layouts support `orientation = "auto" | "horizontal" | "vertical" | "single"`, `breakpoints`, `hysteresis = 4`, `layout:on("orientation", fn)`, and the typed `DevonWidget` mount protocol with `detach(ctx?)`. Passing the reserved `root` key raises an error in `v0.1.0`.
   - Single `VimResized` + `WinResized` watcher, expected-winid close separation, `E444` guard limited to Devon-initiated closure of the sole tab's last window, and nested modal focus stack.
   - Single `chrome` owner mapping bordered floats (`title`/`footer`) and borderless floats/splits (`winbar`) automatically, implementing the pure `chrome.fit` **L0–L5 degradation ladder**, **fit rescue** border drop on tiny screens, coalesced `WinEnter` focus cue (never touching `winhighlight` on `role = "code"`), and overflow-only `%l/%L`/`%P` or coalesced footer position indicator.
   - Decoupled `actions` (`nowait = false` default, active-window dispatch, ownership-checked restore, `DevonKey`/`DevonMuted`/`DevonDim` hints) + multi-column `g?` cheat sheet.
 - Ship **Layer 2 Core** (`table`, `tree`, `log`, `prompt`, `confirm`):
   - `table` and `tree` façades over the shared row/column engine (`:mount`, `:get`, `:on`, `:batch`, `:set_state`, per-window `winsaveview()`, responsive column allocation, `format_node` receiving `width` and `icons`).
-  - Strip-only bounded streaming `log` (`undolevels = -1` on owned logs, displayed `max_lines` + queued byte + unterminated partial-line caps, ANSI/`\r` stripping, per-window reader protection).
+  - Strip-only bounded streaming `log` (`undolevels = -1` on owned logs, displayed `max_lines` + queued byte + unterminated partial-line caps, ANSI stripping and `\r` overwrite handling, per-window reader protection).
   - Float + pane-embeddable `prompt` (`filetype = "devon_prompt"`, commit-request `<CR>` draining same-burst bracketed paste, textlock-safe `on_change`, `i_<C-c>`).
-  - Cancel-default `confirm` (`DevonConfirmHandle`, `cancel_on` token + optional `bind` sugar).
+  - Cancel-default `confirm` (`DevonConfirmHandle`, independent `cancel_on` token and optional `bind`). Both modal handles dispatch terminal events after cleanup and eligible focus restoration, before `done(...)`. `DevonConfirmHandle.mark_stale?` is deferred to `v0.2.0`. [Widget contracts](DESIGN.md#layer-2-widgets)
 - Ship **Layer 3** (`init`, `status`, `health`, experimental `testing`):
-  - `setup()` merge + render-time default resolution + `progress_sink` hook, `api_level = 1`, `features` (`stable` vs. `experimental`), `has()`, `require()`, client-scoped `close_all(opts?)`, pure `status()`/`status_items()` + 0.12-aligned `DevonStatusItem` fields + `User DevonStatus`, and `:checkhealth devon` (version, isolation, missing `cterm*`, unknown hl keys, `ambiwidth=double` fallbacks).
-- Publish an immutable `v0.1.0` tag with clean-room MIT code (never replaced or deleted after publication) so `poryatlas/azalea.nvim` can pin the peeled commit SHA in `lazy-lock.json`.
+  - `setup()` merge + render-time default resolution + `progress_sink` hook, `api_level = 1`, `features` (14 stable and 2 experimental), `has()`, `require()`, client-scoped `close_all(opts?)`, pure `status()`/`status_items()` + 0.12-aligned `DevonStatusItem` fields + `User DevonStatus`, and `:checkhealth devon` (version, isolation, missing `cterm*`, unknown hl keys, `ambiwidth=double` fallbacks).
+- Release step pending. Publish an immutable `v0.1.0` tag with clean-room MIT code (never replaced or deleted after publication) so `poryatlas/azalea.nvim` can pin the peeled commit SHA in `lazy-lock.json`.
 
 <a name="v010-exit-criteria"></a>
 
 ### Exit Criteria
 
-- Pass network-isolated CI on Neovim `0.11.0`, `0.12.0`, and `0.12.6`, plus a **`0.12` `ui2` (`vim._core.ui2`, attached UI) + `cmdheight = 0` check row**: zero-side-effect `require("devon")` / `has()` / pure `text.compile` & `text.fit`, no top-level `plugin/`, single lazy highlight/ColorScheme init, standalone-before-host `setup()` precedence across all 3 highlight forms, StyLua formatting, and full offline contract suite.
+Local qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `0.12.0`, and `0.12.6`.
+
+| Local check | Result |
+| --- | --- |
+| Offline headless | All 9 default `tests/run.sh` suites passed on each version, including the 6-point resolution and terminal capability matrix. The separate attached-UI `ui2` + `cmdheight = 0` check (`tests/test_ui2_driver.lua`) passed on `0.12.0` and `0.12.6`. |
+| Experimental grid snapshots | `tests/test_testing_grid_preview.lua` passed on all three versions. |
+| PTY / SSH | The real local Neovim TUI passed all 22 `tests/run_pty.py` cases per version. Real SSH sessions and SSH byte metrics remain unverified. |
+| Host / standalone client | The level-1 console fixture (`tests/test_matrix_host.lua`) passed on all three versions in standalone mode and with simulated host setup both before and after client load. Real host and external client integration remain unverified. |
+
+Hosted CI results are pending.
+
+- Pass network-isolated CI on Neovim `0.11.0`, `0.12.0`, and `0.12.6`, plus **`ui2` (`vim._core.ui2`, attached UI) + `cmdheight = 0` on both `0.12` versions**. Verify zero-side-effect loading, capability queries, `text.compile`, `text.fit`, and status getters, no top-level `plugin/`, single lazy highlight/ColorScheme init, standalone-before-host `setup()` precedence across all 3 highlight forms, StyLua formatting, and the full offline contract suite.
 - Pass the **6-point multi-resolution & terminal-capability matrix**: `40×12` (ordinary single-pane clamped positive interior with configured border retained, zero crash — paired with a constrained-rectangle fixture where bordered interior collapses to `0` to qualify fit rescue `border -> "none"` + L4/L5 chrome), `60×20` (single-pane + column drop `+N cols`), `80×24` (classic SSH baseline), `70×55` (portrait tmux split -> vertical orientation), `120×40` (standard horizontal 2-pane), and `220×65` / `320×80` (4K ultrawide -> clamped float `max = 180` centered), plus `notermguicolors` (16-color legibility) and `ambiwidth=double` with `"unicode"` (automatic ASCII fallback) and `"nerd"` (uniform runtime width-group alignment + `:checkhealth` advisory).
 - Pass **deterministic render-cost and preservation gates**: a no-op 500-row render performs **0** buffer text writes; a 1-row cell or highlight-only update leaves unrelated lines, extmarks, and named marks untouched; bounded `log` caps lines, queued bytes, and unterminated partial lines.
-- Pass **multi-window, focus, and PTY gates**: 2 windows displaying 1 buffer with independent views and out-of-order `detach()`; background closure without stealing focus; caller-rendered custom `DevonWidget` detail pane surviving hide/show/resize/orientation switch; real local PTY fixtures for same-burst bracketed-paste + `<CR>`, completion-menu `<CR>`, `i_<C-c>`/`<Esc>`, `mouse = ""`, and `yank()` without implicit clipboard queries.
-- Run an identical level-1 console fixture both standalone (no `setup()`) and with an `azalea.nvim` host bridge (both before and after `setup()`), preserving that fixture unchanged across future releases.
+- Pass **multi-window, focus, and PTY gates** for 2 windows displaying 1 buffer with independent views and out-of-order `detach(ctx)`, background closure without stealing focus, caller-rendered custom `DevonWidget` detail pane surviving hide/show/resize/orientation switch, and real local PTY fixtures for same-burst bracketed-paste + `<CR>`, completion-menu `<CR>`, `i_<C-c>`/`<Esc>`, `mouse = ""`, and `yank()` without implicit clipboard queries.
+- Run an identical level-1 console fixture both standalone (no `setup()`) and with a simulated `azalea.nvim` host bridge (client loading both before and after `setup()`), preserving that fixture unchanged across future releases.
 
 <a name="v020"></a>
 

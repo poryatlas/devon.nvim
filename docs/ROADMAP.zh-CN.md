@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**，当前已完成并验证 `v0.0.x`（`api_level = 0`）预发布底座，正准备推进 `v0.1.0`（`api_level = 1`）Layer 2 控件实现。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。本分支在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。`v0.1.0` 发布标签仍待创建。
 
 本路线图遵循三条治理规则：
 
@@ -18,9 +18,9 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 | 版本 | 成果 | 下游里程碑对齐 |
 | --- | --- | --- |
-| [v0.0.x](#v00x) | 预发布底座验证（`api_level = 0`）：Layer 0 `render` 补丁器、三元缓冲所有权、`win`/双窗格 `layout`/`DevonWidget` 挂载、`chrome`/`actions` 及实验性无头 `testing.grid()` 验证。 | 在 `azalea.nvim` 未锁定的集成分支上先行试跑，验证无误后再锁定 `lazy-lock.json`。 |
-| [v0.1.0](#v010) | 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴 `prompt`、`confirm`）、Layer 3 接口 + `progress_sink`、6 点分辨率矩阵及确定性渲染开销/PTY 门禁。 | 解除 `poryatlas/azalea.nvim` `v0.1` 锁文件安装阻塞（写入不可变标签解引用提交 SHA）。 |
-| [v0.2.0](#v020) | **承诺项：** `preview.follow`、组合预览 `confirm` + 刷新令牌、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）：** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 解除 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端阻塞。 |
+| [v0.0.x](#v00x) | 预发布底座验证（`api_level = 0`）：Layer 0 `render` 补丁器、三元缓冲所有权、`win`/双窗格 `layout`/`DevonWidget` 挂载、`chrome`/`actions` 及实验性无头 `testing.grid()` 验证。 | 面向写入 `lazy-lock.json` 前的 `azalea.nvim` 未锁定集成分支。 |
+| [v0.1.0](#v010) | **本分支已实现。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | 发布后，`poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
+| [v0.2.0](#v020) | **后续承诺项。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）。** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 面向 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端。 |
 | [候选 Profile](#candidate-profile) | 按需拉动的**评审 / 审批 Profile**：浮窗 + 嵌入式 `composer`（`on_persist`、`VimLeavePre`）、extmark `decor` 锚点 + `m'` 导航、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 以文档配方提供）。 | 仅在有具名评审/审批消费方承诺接入时启动。 |
 | [v1.0.0](#v100) | 稳定 `v1` Lua/LuaCATS 契约、废弃策略、验证 `<= 20` 公共模块上限、校准 Linux 耗时基线（附报告 macOS 与 PTY SSH 字节指标）、真实 `azalea.nvim` 锁定与 `>= 2` 独立外部消费方验证。 | 对齐 `azalea.nvim` `v1.0` Base UI 契约冻结。 |
 | [Future](#future) | 在[红线边界](#stop-lines)与[协同演进策略](#co-evolution)约束下，按需采纳上游 Neovim 新稳定窗口、extmark、`ui2` 与无障碍能力。 | 以隔离性、模块预算与 SSH 字节开销为准。 |
@@ -53,35 +53,48 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 ### 交付项
 
-- 交付 `doc/devon.txt`（`:help devon`，包含 `vim.g.have_nerd_font` 接线、文件图标 `DevonFragment` 组合、`blend()` 与 `:tabnew` + split 标签页工作区配方）、完整 `lua/devon/types.lua` 以及标注为 `experimental` 的 `devon.testing` 无头快照/网格/fast-event 辅助。
+Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与实验性 `testing.lua`。
+
+- 交付 [`:help devon`](../doc/devon.txt)（包含 `vim.g.have_nerd_font` 接线、文件图标 `DevonFragment` 组合、`blend()` 与 `:tabnew` + split 标签页工作区配方）、完整 `lua/devon/types.lua` 以及标注为 `experimental` 的 `devon.testing` 无头快照/网格/fast-event 辅助。
 - 冻结 **Layer 0**（`theme`、`style`、`text`、`render`、`buf`、`guard`）：
   - **21 个惰性 `default = true` `Devon*` 令牌**（`v1.0.0` 前硬上限 24），支持全部 3 种 `setup({ highlights })` 形态（链接字符串、带 `cterm*` 健康警告的属性表、`pcall` 包裹的 `DevonThemeCtx` 回调）、默认追踪迟到 `setup()`、按实例令牌重映射（`DevonStyle.highlights`）与单一惰性 `ColorScheme` augroup。
   - **14 槽位图标目录**（上限 20），内置 `"ascii"`（默认）、`"unicode"` 与显式开启的 Nerd Font v3 `"nerd"` 预设（绝不自动探测）、部分覆写、运行期 `strdisplaywidth()` 对齐、`"unicode"` 在 `ambiwidth=double` 自动回落 `"ascii"` 及 `:checkhealth` 宽度提示。
   - **`DevonStyle` 与夹紧 `DevonSize`：** 统一 `title`（`DevonTitle`）、`title_pos`、水平 `padding`（浮窗 `1`、分屏 `0`，无行尾空格、无竖向空行填充）、只读 `vim.o.winborder` 回落链（`实例 > setup() > 非空 vim.o.winborder > "rounded"`）、`role = "code"` 与 `zindex < 100`。
   - 带制表符/控制字节规范化的纯 `text.compile` 与 `text.fit`；公开的 `render.apply` 增量补丁器 + 纯 O(列数) 响应式列宽分配器（`min_width`/`priority`/`flex`、`+N cols`）+ `DevonSelectionSource`；三元缓冲所有权 + `yank()`；请求/取消令牌 + 按 tick 合并。
 - 冻结 **Layer 1**（`win`、`layout`、`chrome`、`actions` 及 `devon.popup`/`devon.split`/`devon.help` 门面）：
-  - 隐藏与缩放保 `winid` 的统一 `win` 引擎；支持 `orientation = "auto" | "horizontal" | "vertical" | "single"`、`breakpoints`、`hysteresis = 4`、`layout:on("orientation", fn)` 与类型化 `DevonWidget` 挂载协议的双窗格响应式 `float`/`split` 布局，并预留 `root` 键（`v0.1.0` 传入时清晰报错，避免过早冻结嵌套盒契约）。
+  - 统一 `win` 引擎在隐藏与缩放时保持 `winid`。双窗格响应式 `float`/`split` 布局支持 `orientation = "auto" | "horizontal" | "vertical" | "single"`、`breakpoints`、`hysteresis = 4`、`layout:on("orientation", fn)` 与带 `detach(ctx?)` 的 `DevonWidget` 挂载协议。`v0.1.0` 传入预留的 `root` 键时会报错。
   - 单一 `VimResized` + `WinResized` 监听器、预期窗口 ID 关闭分离、仅针对 Devon 主动关闭唯一标签页最后一窗的 `E444` 守卫与嵌套模态焦点栈。
   - 单一 `chrome` 归属层，自动映射带框浮窗（`title`/`footer`）与无框浮窗/分屏（`winbar`），落实纯 `chrome.fit` **L0–L5 降级阶梯**、极小屏 **fit rescue** 退框保护、合并 `WinEnter` 焦点提示（绝不触碰 `role = "code"` 的 `winhighlight`）以及仅溢出时显示的位置指示（`%l/%L`/`%P` 或合并底栏计数）。
   - 解耦 `actions`（默认 `nowait = false`、活跃窗口分发、按归属安全还原、`DevonKey`/`DevonMuted`/`DevonDim` 提示样式）+ 多列 `g?` 速查浮窗。
 - 交付 **Layer 2 核心控件**（`table`、`tree`、`log`、`prompt`、`confirm`）：
   - 基于共享行列引擎的 `table` 与 `tree` 门面（`:mount`、`:get`、`:on`、`:batch`、`:set_state`、每窗口 `winsaveview()`、响应式列分配、向 `format_node` 透传 `width` 与 `icons`）。
-  - 纯剥离多维有界流式 `log`（自有日志 `undolevels = -1`，限制显示 `max_lines` + 待刷字节 + 未换行半行长度，剥离 ANSI/`\r`，每窗口阅读位置保护）。
+  - 纯剥离多维有界流式 `log`（自有日志 `undolevels = -1`，限制显示 `max_lines` + 待刷字节 + 未换行半行长度，剥离 ANSI 并处理 `\r` 覆盖，按窗口保护阅读位置）。
   - 浮窗 + 可嵌入窗格 `prompt`（`filetype = "devon_prompt"`、等待同批括号粘贴应用的提交请求 `<CR>`、文本锁外 `on_change`、`i_<C-c>`）。
-  - 默认取消 `confirm`（`DevonConfirmHandle`、`cancel_on` 令牌 + 可选 `bind` 语法糖）。
+  - 默认取消的 `confirm`（`DevonConfirmHandle`、独立生效的 `cancel_on` 令牌与可选 `bind`）。两个模态句柄均在清理和恢复适用的焦点后派发终止事件，再调用 `done(...)`。`DevonConfirmHandle.mark_stale?` 延至 `v0.2.0`。[控件契约](DESIGN.zh-CN.md#layer-2-widgets)
 - 交付 **Layer 3**（`init`、`status`、`health`、实验性 `testing`）：
-  - 带合并语义的 `setup()` + 渲染期默认解析 + `progress_sink` 钩子、`api_level = 1`、`features`（区分 `stable` 与 `experimental`）、`has()`、`require()`、按客户端隔离的 `close_all(opts?)`、纯只读 `status()`/`status_items()` + 0.12 对齐字段 + `User DevonStatus` 及 `:checkhealth devon`（版本、隔离、缺失 `cterm*`、未知高亮键、`ambiwidth=double` 回落诊断）。
-- 以洁净室 MIT 实现发布不可变的 `v0.1.0` 标签（发布后永不替换或删除），供 `poryatlas/azalea.nvim` 将解引用提交 SHA 写入 `lazy-lock.json`。
+  - 带合并语义的 `setup()` + 渲染期默认解析 + `progress_sink` 钩子、`api_level = 1`、`features`（14 个稳定与 2 个实验性能力键）、`has()`、`require()`、按客户端隔离的 `close_all(opts?)`、纯只读 `status()`/`status_items()` + 0.12 对齐字段 + `User DevonStatus` 及 `:checkhealth devon`（版本、隔离、缺失 `cterm*`、未知高亮键、`ambiwidth=double` 回落诊断）。
+- 发布步骤待完成。以洁净室 MIT 实现发布不可变的 `v0.1.0` 标签（发布后永不替换或删除），供 `poryatlas/azalea.nvim` 将解引用提交 SHA 写入 `lazy-lock.json`。
 
 <a name="v010-exit-criteria"></a>
 
 ### 验收条件
 
-- 在网络隔离 CI 中通过 Neovim `0.11.0`、`0.12.0`、`0.12.6` 以及新增的 **`0.12` `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0` 检查行**：`require("devon")`/`has()`/纯 `text.compile` & `text.fit` 零副作用、无顶层 `plugin/`、单次惰性高亮与 ColorScheme 初始化、先独立客户端后宿主 `setup()` 覆盖 3 种高亮形态的优先级、StyLua 格式检查及全套离线契约测试。
+本地验收在网络隔离环境（`unshare -rn`）下使用 Neovim `0.11.0`、`0.12.0` 与 `0.12.6`。
+
+| 本地检查 | 结果 |
+| --- | --- |
+| 离线无头 | 三个版本均通过 `tests/run.sh` 默认 9 个套件，覆盖 6 点分辨率与终端能力矩阵。单独的附着 UI 检查（`tests/test_ui2_driver.lua`）在 `0.12.0` 和 `0.12.6` 上通过 `ui2` + `cmdheight = 0` 验证。 |
+| 实验性网格快照 | 三个版本均通过 `tests/test_testing_grid_preview.lua`。 |
+| PTY / SSH | 真实本地 Neovim TUI 在每个版本上均通过 `tests/run_pty.py` 的全部 22 个用例。真实 SSH 会话与 SSH 字节指标仍待验证。 |
+| 宿主 / 独立客户端 | 三个版本的 level-1 控制台夹具（`tests/test_matrix_host.lua`）均通过独立模式和模拟宿主分别在客户端加载前后调用 `setup()` 的两种模式。真实宿主与外部客户端集成仍待验证。 |
+
+托管 CI 结果仍待确认。
+
+- 在网络隔离 CI 中通过 Neovim `0.11.0`、`0.12.0`、`0.12.6`，并在**两个 `0.12` 版本上通过 `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0`**。验证模块加载、能力查询、`text.compile`、`text.fit` 与状态读取零副作用、无顶层 `plugin/`、单次惰性高亮与 ColorScheme 初始化、先独立客户端后宿主 `setup()` 覆盖 3 种高亮形态的优先级、StyLua 格式及全套离线契约。
 - 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（普通单窗格夹紧为正内径并保留已配置边框、零崩溃；配套受限矩形夹具使带边框内径归零以验收 fit rescue `border -> "none"` + L4/L5 chrome）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
 - 通过**确定性渲染开销与状态保护门禁**：500 行无变更渲染执行 **0** 次文本写入；单行单元格或仅高亮更新不触碰无关行、extmark 与命名标记；有界 `log` 同时约束行数、待刷字节与未换行半行。
-- 通过**多窗口、焦点与 PTY 门禁**：双窗口同缓冲独立视口与乱序 `detach()`；后台关闭不抢焦点；自定义 `DevonWidget` 详情窗格经历隐藏/显示/缩放/方向切换无损恢复；真实本地 PTY 验证同批括号粘贴 + `<CR>`、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、`mouse = ""` 以及无隐式剪贴板查询的 `yank()`。
-- 分别以独立无宿主模式（不调 `setup()`）与 `azalea.nvim` 宿主桥接模式（涵盖 `setup()` 前后加载顺序）运行同一 level-1 控制台夹具，并在后续版本中保持该夹具零改动通过。
+- 通过**多窗口、焦点与 PTY 门禁**，覆盖双窗口同缓冲独立视口与乱序 `detach(ctx)`、后台关闭不抢焦点、自定义 `DevonWidget` 详情窗格经历隐藏/显示/缩放/方向切换无损恢复，以及真实本地 PTY 的同批括号粘贴 + `<CR>`、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、`mouse = ""` 与无隐式剪贴板查询的 `yank()`。
+- 分别以独立无宿主模式（不调 `setup()`）与模拟 `azalea.nvim` 宿主桥接模式（客户端分别在 `setup()` 前后加载）运行同一 level-1 控制台夹具，并在后续版本中保持该夹具零改动通过。
 
 <a name="v020"></a>
 
