@@ -526,26 +526,27 @@ end
 
 function cases.preview_widget_buffer_round_trip()
   local devon, testing = require("devon"), require("devon.testing")
-  testing.with_size(120, 40, function()
-    local user_win = api.nvim_get_current_win()
-    local user_buf = api.nvim_create_buf(true, false)
-    api.nvim_win_set_buf(user_win, user_buf)
-    local opts = vim.bo[user_buf]
-    opts.filetype, opts.shiftwidth, opts.tabstop = "lua", 4, 4
-    local lines = {}
-    for row = 1, 60 do
-      lines[row] = ("-- caller source row %02d"):format(row)
-    end
-    opts.undolevels = -1
-    api.nvim_buf_set_lines(user_buf, 0, -1, true, lines)
-    opts.undolevels = 100
-    vim.cmd.normal({ args = { "ggA -- user edit" }, bang = true })
-    vim.wo[user_win].foldmethod = "manual"
-    vim.cmd("55,58fold")
-    vim.cmd.normal({ args = { "gg" }, bang = true })
-    -- Only the preview can display the caller's text in the layout tab.
-    vim.cmd.tabnew()
+  local user_win = api.nvim_get_current_win()
+  local user_buf = api.nvim_create_buf(true, false)
+  api.nvim_win_set_buf(user_win, user_buf)
+  local opts = vim.bo[user_buf]
+  opts.filetype, opts.shiftwidth, opts.tabstop = "lua", 4, 4
+  local lines = {}
+  for row = 1, 60 do
+    lines[row] = ("-- caller source row %02d"):format(row)
+  end
+  opts.undolevels = -1
+  api.nvim_buf_set_lines(user_buf, 0, -1, true, lines)
+  opts.undolevels = 100
+  vim.cmd.normal({ args = { "ggA -- user edit" }, bang = true })
+  vim.wo[user_win].foldmethod = "manual"
+  vim.cmd("55,58fold")
+  vim.cmd.normal({ args = { "gg" }, bang = true })
+  -- Only the preview can display the caller's text in the layout tab.
+  -- Create the tab before simulating a resize so its window fits the native headless grid.
+  vim.cmd.tabnew()
 
+  testing.with_size(120, 40, function()
     local ns = api.nvim_create_namespace("")
     api.nvim_buf_set_extmark(user_buf, ns, 0, 0, { end_col = 2, hl_group = "Comment" })
     local function caller_state()
