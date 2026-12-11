@@ -17,11 +17,13 @@ if not arg[1] then
         vim.o.runtimepath,
       }, { text = true, timeout = 15000 })
       :wait()
-    assert(result.code == 0 and result.signal == 0, mode .. "\n" .. result.stdout .. result.stderr)
+    local status = ("%s (exit %d, signal %d)\n"):format(mode, result.code, result.signal)
+    assert(result.code == 0 and result.signal == 0, status .. result.stdout .. result.stderr)
   end
   return
 end
 vim.o.runtimepath = assert(arg[2])
+local initial_columns, initial_lines = vim.o.columns, vim.o.lines
 vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
 local ui = require("devon")
 local progress, redraws = 0, 0
@@ -158,7 +160,9 @@ assert(colored, "rendered status text must carry the DevonOk highlight")
 local color = api.nvim_get_hl(0, { name = "DevonOk", link = false })
 assert(color.ctermfg or color.ctermbg, "DevonOk must resolve to a terminal color")
 
-resize(120, 40)
+-- Headless Neovim 0.11.0 keeps its startup grid when we simulate resizes.
+-- Restore its dimensions before :checkhealth opens a tab and redraws.
+resize(initial_columns, initial_lines)
 vim.cmd("redraw!")
 vim.o.ambiwidth = "double"
 local function health_report()
