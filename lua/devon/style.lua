@@ -32,6 +32,118 @@ local ui_win_opts = {
   winfixbuf = true,
 }
 
+function M._validate_fragments(name, value, optional)
+  vim.validate(name, value, { "string", "table" }, optional)
+  if type(value) ~= "table" then
+    return
+  end
+  assert(vim.islist(value), name .. " must be a list of fragments")
+  for _, fragment in ipairs(value) do
+    if type(fragment) ~= "string" then
+      assert(
+        type(fragment) == "table" and type(fragment[1]) == "string",
+        "invalid " .. name .. " fragment"
+      )
+      local hl = fragment[2]
+      if type(hl) == "table" then
+        assert(vim.islist(hl), "invalid " .. name .. " highlight list")
+        for _, group in ipairs(hl) do
+          vim.validate(name .. " highlight", group, "string")
+        end
+      else
+        vim.validate(name .. " highlight", hl, "string", true)
+      end
+    end
+  end
+end
+
+local function validate_size(name, size)
+  if size == nil or size == "auto" then
+    return
+  end
+  local function validate_number(value, whole)
+    assert(
+      type(value) == "number" and value >= 0 and value < math.huge and (not whole or value % 1 == 0),
+      "invalid " .. name
+    )
+  end
+  if type(size) == "table" then
+    for _, key in ipairs({ "cells", "min", "max", "ratio" }) do
+      if size[key] ~= nil then
+        validate_number(size[key], key ~= "ratio")
+      end
+    end
+  else
+    validate_number(size, false)
+  end
+end
+
+local function resolve_owner(value)
+  local winid = value
+  if type(value) == "table" then
+    assert(
+      type(value.layout) == "table" and type(value.layout.winid) == "function",
+      "invalid modal owner layout"
+    )
+    vim.validate("owner pane", value.pane, "string")
+    winid = value.layout:winid(value.pane)
+  end
+  if winid == 0 or value == nil then
+    winid = vim.api.nvim_get_current_win()
+  end
+  assert(
+    type(winid) == "number"
+      and winid % 1 == 0
+      and vim.api.nvim_win_is_valid(winid)
+      and not vim.api.nvim_win_get_config(winid).hide,
+    "modal owner must be an open, visible window"
+  )
+  return winid
+end
+
+function M._modal_window_opts(opts, role)
+  M._validate_fragments("title", opts.title, role ~= "confirm")
+  local pos = opts.title_pos
+  assert(pos == nil or pos == "left" or pos == "center" or pos == "right", "invalid title_pos")
+  validate_size("width", opts.width)
+  validate_size("height", opts.height)
+  for _, name in ipairs({ "padding", "zindex_base" }) do
+    local value = opts[name]
+    assert(
+      value == nil
+        or (type(value) == "number" and value % 1 == 0 and (name ~= "padding" or value >= 0)),
+      "invalid " .. name
+    )
+  end
+  vim.validate("border", opts.border, { "string", "table" }, true)
+  vim.validate("icons", opts.icons, { "string", "table" }, true)
+  vim.validate("highlights", opts.highlights, "table", true)
+  vim.validate("client", opts.client, "string", true)
+  vim.validate("setup_opts", opts.setup_opts, "table", true)
+  local owner = opts.anchor
+  if owner == nil then
+    owner = opts.owner
+  end
+  if owner == nil then
+    owner = opts.owner_win
+  end
+  return {
+    role = role,
+    title = opts.title,
+    title_pos = pos or "center",
+    border = opts.border,
+    width = opts.width,
+    height = opts.height,
+    padding = opts.padding,
+    icons = opts.icons,
+    highlights = opts.highlights,
+    zindex_base = opts.zindex_base,
+    setup_opts = opts.setup_opts,
+    owner_win = resolve_owner(owner),
+    help_key = false,
+  }
+end
+
 ---@param opts? table
 ---@param setup_opts? table
 ---@param is_structural? boolean
