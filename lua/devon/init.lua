@@ -1,8 +1,14 @@
+---@class Devon
+---@field table { new: fun(opts: DevonTableOpts): DevonTable }
+---@field tree { new: fun(opts?: DevonTreeOpts): DevonTree }
+---@field log { new: fun(opts?: DevonLogOpts): DevonLog }
+---@field prompt DevonPromptAPI
+---@field confirm DevonConfirmAPI
+---@field setup_opts DevonSetupOpts
 local M = {
-  api_level = 0,
+  api_level = 1,
   features = {
-    stable = {},
-    experimental = {
+    stable = {
       render = true,
       buf = true,
       guard = true,
@@ -10,6 +16,15 @@ local M = {
       layout = true,
       chrome = true,
       actions = true,
+      table = true,
+      tree = true,
+      log = true,
+      prompt = true,
+      confirm = true,
+      status = true,
+      health = true,
+    },
+    experimental = {
       testing = true,
       ["testing.grid"] = true,
     },
@@ -26,6 +41,7 @@ local modules = {
   guard = true,
   chrome = true,
   testing = true,
+  health = true,
 }
 
 local setup_keys = {
@@ -88,10 +104,14 @@ function M.require(spec)
   return true, nil
 end
 
----@param opts? table
+---@param opts? DevonSetupOpts
 function M.setup(opts)
   assert(opts == nil or type(opts) == "table", "Devon setup options must be a table")
   opts = opts or {}
+  for _, key in ipairs({ "notify_sink", "progress_sink", "on_status_change" }) do
+    local callback = rawget(opts, key)
+    assert(callback == nil or type(callback) == "function", key .. " must be a function")
+  end
 
   local setup_opts = M.setup_opts
   for _, key in ipairs(setup_keys) do
@@ -106,6 +126,25 @@ function M.setup(opts)
     setup_opts[key] = value
   end
   require("devon.theme").apply_setup(theme_opts)
+  M._setup_called = true
+end
+
+---@param text string
+---@param level? integer
+---@param opts? DevonNotifyOpts
+function M.notify(text, level, opts)
+  return require("devon.status").notify(text, level, opts, M.setup_opts)
+end
+
+---@param opts? DevonStatusOpts
+---@return string
+function M.status(opts)
+  return require("devon.status").status(opts)
+end
+
+---@return DevonStatusItem[]
+function M.status_items()
+  return require("devon.status").status_items()
 end
 
 ---@param opts? { client?: string }
@@ -185,6 +224,27 @@ local facades = {
     return callable({ attach = actions.attach }, actions.open_help)
   end,
 }
+
+for _, name in ipairs({ "table", "tree", "log" }) do
+  facades[name] = function()
+    local widget = require("devon." .. name)
+    return {
+      new = function(opts)
+        return widget.new(with_setup_opts(opts))
+      end,
+    }
+  end
+end
+
+for _, name in ipairs({ "prompt", "confirm" }) do
+  facades[name] = function()
+    local modal = require("devon." .. name)
+    local function open(opts, done)
+      return modal.open(with_setup_opts(opts), done)
+    end
+    return callable({ open = open }, open)
+  end
+end
 
 return setmetatable(M, {
   __index = function(self, key)
