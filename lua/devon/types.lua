@@ -13,6 +13,17 @@
 ---@alias DevonAttachmentMode "owned_display" | "owned_editable" | "lent_display" | "borrowed_readonly"
 ---@alias DevonPaneRef { layout: DevonLayout, pane: string }
 ---@alias DevonAnchor integer | DevonPaneRef
+---@alias DevonProgressSink fun(item: DevonStatusItem)
+
+---@class DevonSetupOpts
+---@field border? string | table
+---@field help_key? string | false
+---@field zindex_base? integer
+---@field icons? DevonIconsSpec
+---@field highlights? DevonHighlights
+---@field notify_sink? fun(text: string, level?: integer, opts?: table)
+---@field progress_sink? DevonProgressSink
+---@field on_status_change? fun()
 
 ---@class DevonThemeCtx
 ---@field get fun(name: string): vim.api.keyset.get_hl_info -- nvim_get_hl(0, { name = name, link = false })
@@ -59,11 +70,14 @@
 ---@field bufnr integer
 ---@field winid? integer          -- nil while pane is hidden
 ---@field generation integer
+---@field attachment? DevonAttachmentMode
+---@field role? string
+---@field _set_right_chrome? fun(fragments: DevonFragment[] | nil)
 ---@field on_dispose fun(fn: fun()): fun()
 
 ---@class DevonWidget -- Stable protocol for built-in and custom caller-mounted pane widgets
 ---@field attach fun(self: DevonWidget, ctx: DevonAttachmentContext)
----@field detach fun(self: DevonWidget)
+---@field detach fun(self: DevonWidget, ctx?: DevonAttachmentContext)
 ---@field on_resize? fun(self: DevonWidget, ctx: DevonAttachmentContext)
 ---@field selection_source? fun(self: DevonWidget): DevonSelectionSource | nil
 ---@field destroy fun(self: DevonWidget)
@@ -82,11 +96,102 @@
 ---@field cancel fun(self: DevonHandle)
 ---@field close fun(self: DevonHandle)
 ---@field is_open fun(self: DevonHandle): boolean
----@field on fun(self: DevonHandle, event: string, fn: fun(...)): fun() -- returns unsubscribe
----@field update fun(self: DevonHandle, patch: table)
+---@field on DevonPromptOn
+---@field update fun(self: DevonHandle, patch: DevonPromptUpdatePatch)
+
+-- Unknown events raise. Unsubscribe is idempotent, including during delivery.
+-- After teardown, the outcome event precedes close and the caller's done callback.
+---@alias DevonPromptOn
+---| fun(self: DevonHandle, event: "change" | "submit", fn: fun(value: string)): fun()
+---| fun(self: DevonHandle, event: "cancel", fn: fun()): fun()
+---| fun(self: DevonHandle, event: "close", fn: fun(value: string | nil)): fun()
+
+---@alias DevonConfirmOn
+---| fun(self: DevonConfirmHandle, event: "select", fn: fun(choice: "cancel" | "confirm")): fun()
+---| fun(self: DevonConfirmHandle, event: "confirm" | "cancel", fn: fun()): fun()
+---| fun(self: DevonConfirmHandle, event: "close", fn: fun(confirmed: boolean)): fun()
 
 ---@class DevonConfirmHandle: DevonHandle
----@field mark_stale fun(self: DevonConfirmHandle, reason?: string)
+---@field on DevonConfirmOn
+---@field update fun(self: DevonConfirmHandle, patch: DevonConfirmUpdatePatch)
+---@field mark_stale? fun(self: DevonConfirmHandle, reason?: string) -- v0.2.0
+
+---@class DevonPromptAPI
+---@overload fun(opts: DevonPromptOpts, done: fun(value: string | nil)): DevonHandle
+---@field open fun(opts: DevonPromptOpts, done: fun(value: string | nil)): DevonHandle
+
+---@class DevonConfirmAPI
+---@overload fun(opts: DevonConfirmOpts, done: fun(confirmed: boolean)): DevonConfirmHandle
+---@field open fun(opts: DevonConfirmOpts, done: fun(confirmed: boolean)): DevonConfirmHandle
+
+---@class DevonPromptUpdatePatch
+---@field title? DevonTitle
+---@field prompt? string
+
+---@class DevonConfirmUpdatePatch
+---@field title? DevonTitle
+---@field message? string | DevonFragment[]
+---@field confirm_label? string
+---@field cancel_label? string
+
+---@class DevonCursorCtx
+---@field winid integer
+---@field bufnr integer
+---@field item? any
+
+---@class DevonDisplayOpts
+---@field bufnr? integer
+---@field attachment? "owned_display" | "lent_display"
+---@field client? string
+---@field icons? DevonIconsSpec
+---@field highlights? table<string, string>
+---@field padding? integer
+
+---@class DevonTableOpts: DevonDisplayOpts
+---@field columns DevonColumnSpec[]
+---@field show_header? boolean
+---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
+
+---@class DevonTreeOpts: DevonDisplayOpts
+---@field indent? integer
+---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
+---@field format_node? fun(node: DevonTreeNode, ctx: {depth: integer, expanded: boolean, marked: boolean, width: integer, icons: table<string, string>}): string | DevonFragment[]
+
+---@class DevonLogOpts: DevonDisplayOpts
+---@field max_lines? integer
+---@field max_queue_bytes? integer
+---@field max_partial_bytes? integer
+---@field flush_ms? integer
+---@field follow? boolean
+
+---@class DevonDisplayWidget: DevonWidget
+---@field mount fun(self: DevonDisplayWidget, target: DevonPane | integer)
+---@field set_state fun(self: DevonDisplayWidget, kind: DevonStateKind, msg?: string | DevonFragment[])
+
+---@class DevonRowWidget: DevonDisplayWidget
+---@field current_id fun(self: DevonRowWidget, winid?: integer): string | nil
+---@field select_by_id fun(self: DevonRowWidget, id: string, winid?: integer): boolean
+---@field selection_source fun(self: DevonRowWidget): DevonSelectionSource
+---@field on fun(self: DevonRowWidget, event: "cursor", fn: fun(id: string | nil, ctx: DevonCursorCtx)): fun()
+---@field batch fun(self: DevonRowWidget, work: fun())
+
+---@class DevonTable: DevonRowWidget
+---@field render fun(self: DevonTable, rows: DevonRowSpec[])
+---@field get fun(self: DevonTable, id: string): DevonRowSpec | nil
+---@field update_cell fun(self: DevonTable, id: string, col_id: string, cell: DevonCellSpec)
+
+---@class DevonTree: DevonRowWidget
+---@field render fun(self: DevonTree, nodes: DevonTreeNode[])
+---@field get fun(self: DevonTree, id: string): DevonTreeNode | nil
+---@field toggle fun(self: DevonTree, id?: string)
+---@field expand fun(self: DevonTree, id?: string)
+---@field collapse fun(self: DevonTree, id?: string)
+
+---@class DevonLog: DevonDisplayWidget
+---@field append fun(self: DevonLog, chunks: string | string[])
+---@field clear fun(self: DevonLog)
+---@field set_follow fun(self: DevonLog, enabled: boolean)
+---@field bufnr fun(self: DevonLog): integer
 
 ---@class DevonColumnSpec
 ---@field id string
@@ -252,10 +357,23 @@
 ---@field owner_win? integer      -- Alias for anchor
 ---@field cancel_on? DevonCancelToken
 ---@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Optional sugar over widget events
----@field preview? DevonPreviewSpec
----@field arm_delay_ms? integer   -- Optional confirmation arm delay
----@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer)
+---@field preview? DevonPreviewSpec    -- Reserved for v0.2.0
+---@field arm_delay_ms? integer   -- Reserved for v0.2.0
+---@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer) -- Reserved for v0.2.0
 ---@field client? string
+
+---@class DevonNotifyOpts
+---@field key? string
+---@field done? boolean
+---@field status? "running" | "success" | "failed" | "cancel"
+---@field percent? integer
+---@field title? string
+---@field source? string
+---@field clear_after_ms? integer
+
+---@class DevonStatusOpts
+---@field max_width? integer
+---@field escape_statusline? boolean
 
 ---@class DevonStatusItem
 ---@field key string

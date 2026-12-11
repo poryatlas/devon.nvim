@@ -1,7 +1,9 @@
 local buf = require("devon.buf")
+local guard = require("devon.guard")
+local text = require("devon.text")
 local theme = require("devon.theme")
 
-local api = vim.api
+local api, fn = vim.api, vim.fn
 local M = {}
 -- nvim_buf_set_extmark's native highlight priority when none is supplied.
 local default_priority = 4096
@@ -726,14 +728,20 @@ end
 ---@param ns integer
 ---@param doc DevonDoc
 ---@param opts? { padding?: integer, highlights?: table<string, string> }
+---@param writer_token? table Expected exact grant for an engine-owned paint.
 ---@return { writes: integer, selection: DevonSelectionSource }
-function M.apply(bufnr, ns, doc, opts)
+---@return boolean committed
+local function apply_internal(bufnr, ns, doc, opts, writer_token)
   bufnr = resolve_bufnr(bufnr)
   assert(bufnr and api.nvim_buf_is_valid(bufnr), "invalid render buffer")
   check_namespace(ns)
   local prepared = prepare(doc, opts)
   -- buf.record() snapshots the mode and writer token before any callback can run.
   local rec = authorize(bufnr, ns)
+  assert(
+    writer_token == nil or (rec and rawequal(rec.writer_token, writer_token)),
+    "render buffer writer grant changed"
+  )
 
   local function check_access(needs_modifiable)
     assert(api.nvim_buf_is_loaded(bufnr), "render buffer is no longer loaded")
@@ -830,7 +838,20 @@ function M.apply(bufnr, ns, doc, opts)
         return row_meta[row]
       end,
     },
-  }
+  },
+    committed
+end
+
+M._apply_internal = apply_internal
+
+---@param bufnr integer
+---@param ns integer
+---@param doc DevonDoc
+---@param opts? { padding?: integer, highlights?: table<string, string> }
+---@return { writes: integer, selection: DevonSelectionSource }
+function M.apply(bufnr, ns, doc, opts)
+  local result = apply_internal(bufnr, ns, doc, opts)
+  return result
 end
 
 local function select_rank(values, rank)
@@ -1109,6 +1130,1181 @@ function M.clear(bufnr, ns)
   if api.nvim_buf_is_valid(bufnr) then
     api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
   end
+end
+
+---@alias RowInput DevonRowSpec | DevonTreeNode
+
+---@class AcceptedDataset
+---@field ordered_inputs RowInput[]
+---@field items_by_id table<string, RowInput>
+---@field parent_by_id table<string, string>
+---@field expanded_by_id table<string, boolean>
+---@field visible_ids table<string, boolean>
+---@field state_kind DevonStateKind
+---@field state_msg? string | DevonFragment[]
+
+---@class RowEngineAdapter
+---@field kind "table" | "tree"
+---@field opts? DevonDisplayOpts | DevonTableOpts | DevonTreeOpts
+---@field validate_item? fun(item: RowInput) Raise for invalid widget-specific fields.
+---@field build_doc fun(dataset: AcceptedDataset, ctx: { width: integer, icons: table<string, string> }): DevonDoc, integer? Return ready lines and the number of hidden columns, if any.
+---@field raw_chrome? fun(winid: integer, bufnr: integer, owner: table): fun(fragments: DevonFragment[] | nil) Return a binding-scoped setter. Nil fragments withdraw its contribution.
+
+local RowEngine = {}
+RowEngine.__index = RowEngine
+
+local overlays = {
+  loading = { "Loading", "DevonInfo" },
+  empty = { "No items", "DevonDim" },
+  error = { "Error", "DevonError" },
+}
+
+local function empty_dataset()
+  return {
+    ordered_inputs = {},
+    items_by_id = {},
+    parent_by_id = {},
+    expanded_by_id = {},
+    visible_ids = {},
+    state_kind = "ready",
+  }
+end
+
+local function subscribe(listeners, callback)
+  vim.validate("listener", callback, "function")
+  local listener = { callback = callback }
+  listeners[#listeners + 1] = listener
+  return function()
+    if listener.callback then
+      listener.callback = nil
+      for i, entry in ipairs(listeners) do
+        if entry == listener then
+          table.remove(listeners, i)
+          break
+        end
+      end
+    end
+  end
+end
+
+-- Keep settling other listeners and resources even if one callback raises.
+local function attempt(errors, callback, ...)
+  local ok, err = pcall(callback, ...)
+  if not ok and not errors.failed then
+    errors.failed, errors.first = true, err
+  end
+end
+
+local function raise_first(errors)
+  if errors.failed then
+    error(errors.first, 0)
+  end
+end
+
+local function emit(listeners, ...)
+  local errors = {}
+  for _, listener in ipairs(vim.list_extend({}, listeners)) do
+    if listener.callback then
+      attempt(errors, listener.callback, ...)
+    end
+  end
+  raise_first(errors)
+end
+
+local function snapshot_item(engine, item)
+  assert(type(item) == "table" and type(item.id) == "string", "row or node id must be a string")
+  if engine.adapter.validate_item then
+    engine.adapter.validate_item(item)
+  end
+  local copy = {}
+  for key, value in pairs(item) do
+    if key ~= "children" or engine.adapter.kind == "table" then
+      -- Backend payloads are opaque and retain their identity in both snapshots.
+      copy[key] = key ~= "data" and type(value) == "table" and vim.deepcopy(value) or value
+    end
+  end
+  return copy
+end
+
+local function same_item(item, old, tree)
+  if not old or not rawequal(item.data, old.data) then
+    return false
+  end
+  for key, value in pairs(item) do
+    if
+      key ~= "data"
+      and (key ~= "children" or not tree)
+      and not vim.deep_equal(value, old[key])
+    then
+      return false
+    end
+  end
+  for key in pairs(old) do
+    if (key ~= "children" or not tree) and item[key] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+local function index_items(engine, dataset, inputs, previous, parent)
+  assert(vim.islist(inputs), "rows or tree nodes must be a list")
+  local tree = engine.adapter.kind == "tree"
+  local items, unchanged = {}, #inputs == #previous
+  for i, input in ipairs(inputs) do
+    local item = snapshot_item(engine, input)
+    local id, old = item.id, previous[i]
+    assert(dataset.items_by_id[id] == nil, "duplicate row or node id: " .. id)
+    dataset.items_by_id[id], items[i] = item, item
+    unchanged = unchanged and same_item(item, old, tree)
+    if tree then
+      assert(
+        item.expanded == nil or type(item.expanded) == "boolean",
+        "node expanded must be boolean"
+      )
+      dataset.parent_by_id[id] = parent
+      if dataset.expanded_by_id[id] == nil then
+        dataset.expanded_by_id[id] = item.expanded == true
+      end
+      if input.children ~= nil then
+        local same_children
+        item.children, same_children =
+          index_items(engine, dataset, input.children, old and old.children or {}, id)
+        unchanged = unchanged and old.children ~= nil and same_children
+      else
+        unchanged = unchanged and old.children == nil
+      end
+    end
+  end
+  return items, unchanged
+end
+
+local function index_visible(items, expanded, visible)
+  for _, item in ipairs(items) do
+    visible[item.id] = true
+    if expanded[item.id] and item.children then
+      index_visible(item.children, expanded, visible)
+    end
+  end
+end
+
+function RowEngine:_request_paint()
+  self.paint_pending = true
+  self.coalescer.trigger()
+end
+
+function RowEngine:_accept(dataset)
+  self.dataset = dataset
+  self.input_version = self.input_version + 1
+  self:_request_paint()
+  emit(self.model_listeners)
+end
+
+function RowEngine:render(inputs)
+  assert(not self.destroyed, "cannot render a destroyed row widget")
+  local previous = self.dataset
+  local dataset = empty_dataset()
+  dataset.expanded_by_id = vim.tbl_extend("force", {}, previous.expanded_by_id)
+  local unchanged
+  dataset.ordered_inputs, unchanged = index_items(self, dataset, inputs, previous.ordered_inputs)
+  if unchanged and previous.state_kind == "ready" then
+    -- An explicit render also lets a live width or icon change take effect.
+    self:_request_paint()
+    return
+  end
+  index_visible(dataset.ordered_inputs, dataset.expanded_by_id, dataset.visible_ids)
+  self:_accept(dataset)
+end
+
+function RowEngine:get(id)
+  return self.dataset.items_by_id[id]
+end
+
+function RowEngine:_membership(id)
+  return self:get(id) ~= nil, self.dataset.visible_ids[id] == true
+end
+
+function RowEngine:_on_model_change(callback)
+  return subscribe(self.model_listeners, callback)
+end
+
+-- Table adapter: replace the existing row with this ID, preserving the state overlay.
+function RowEngine:_replace_row(row)
+  assert(not self.destroyed and self.adapter.kind == "table", "table row widget required")
+  local item = snapshot_item(self, row)
+  local current = assert(self:get(item.id), "unknown row id: " .. item.id)
+  if same_item(item, current, false) then
+    return
+  end
+  local dataset = vim.tbl_extend("force", {}, self.dataset)
+  dataset.ordered_inputs = vim.list_extend({}, dataset.ordered_inputs)
+  dataset.items_by_id = vim.tbl_extend("force", {}, dataset.items_by_id, { [item.id] = item })
+  for i, previous in ipairs(dataset.ordered_inputs) do
+    if previous == current then
+      dataset.ordered_inputs[i] = item
+      break
+    end
+  end
+  self:_accept(dataset)
+end
+
+-- Tree adapter: pass nil for the active row ID or for a toggle, respectively.
+function RowEngine:_set_expanded(id, expanded)
+  assert(not self.destroyed and self.adapter.kind == "tree", "tree row widget required")
+  assert(id == nil or type(id) == "string", "tree node id must be a string")
+  assert(expanded == nil or type(expanded) == "boolean", "node expanded must be boolean")
+  id = id or self:current_id()
+  local item = self:get(id)
+  if not item or not item.children or #item.children == 0 then
+    return
+  end
+  local dataset = self.dataset
+  if expanded == nil then
+    expanded = not dataset.expanded_by_id[id]
+  end
+  if expanded == dataset.expanded_by_id[id] then
+    return
+  end
+  dataset = vim.tbl_extend("force", {}, dataset, {
+    expanded_by_id = vim.tbl_extend("force", {}, dataset.expanded_by_id, { [id] = expanded }),
+    visible_ids = {},
+  })
+  index_visible(dataset.ordered_inputs, dataset.expanded_by_id, dataset.visible_ids)
+  self:_accept(dataset)
+end
+
+function RowEngine:set_state(kind, message)
+  assert(not self.destroyed, "cannot set state on a destroyed row widget")
+  assert(kind == "ready" or overlays[kind] ~= nil, "invalid row widget state")
+  if kind == "ready" then
+    message = nil
+  elseif message ~= nil and type(message) ~= "string" then
+    assert(vim.islist(message), "state message must be a string or a fragment list")
+    text.compile(message)
+    message = vim.deepcopy(message)
+  end
+  if self.dataset.state_kind ~= kind or not vim.deep_equal(self.dataset.state_msg, message) then
+    local dataset = vim.tbl_extend("force", {}, self.dataset)
+    dataset.state_kind, dataset.state_msg = kind, message
+    self:_accept(dataset)
+  end
+end
+
+function RowEngine:batch(work)
+  self.coalescer.batch(work)
+end
+
+---@class CommittedProjection
+---@field row_to_id table<integer, string>
+---@field id_to_row table<string, integer>
+---@field row_meta table<integer, any>
+---@field hidden_cols integer
+---@field live_selection DevonSelectionSource
+---@field state_kind? DevonStateKind
+---@field changedtick? integer
+
+local function empty_projection(selection)
+  return {
+    row_to_id = {},
+    id_to_row = {},
+    row_meta = {},
+    hidden_cols = 0,
+    live_selection = selection,
+  }
+end
+
+local function displays(participant)
+  local winid = participant.winid
+  return winid and api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.bufnr
+end
+
+local function is_visible(participant, tabpage)
+  return not participant.disposed
+    and not participant.mounting
+    and displays(participant)
+    and (not tabpage or api.nvim_win_get_tabpage(participant.winid) == tabpage)
+    and not api.nvim_win_get_config(participant.winid).hide
+end
+
+function RowEngine:_refresh_geometry(tabpage)
+  tabpage = tabpage or api.nvim_get_current_tabpage()
+  self.geometry_tabpage = tabpage
+  local visible, min_width, changed = {}, nil, false
+  local chrome_resized = false
+  local padding = self.opts.padding or 1
+  for _, participant in pairs(self.participants) do
+    local participating = is_visible(participant, tabpage) == true
+    if participating ~= participant.visible then
+      changed = true
+      participant.visible = participating
+    end
+    if participating then
+      local winid = participant.winid
+      local info = fn.getwininfo(winid)[1]
+      local win_width = api.nvim_win_get_width(winid)
+      local width = math.max(1, win_width - (info and info.textoff or 0))
+      min_width = math.min(min_width or width, width)
+      visible[#visible + 1] = participant
+      if self.opts.padding == nil and api.nvim_win_get_config(winid).relative == "" then
+        padding = 0
+      end
+      if participant.kind == "raw" and participant.set_right_chrome then
+        local win_height = api.nvim_win_get_height(winid)
+        if participant.chrome_width ~= win_width or participant.chrome_height ~= win_height then
+          participant.chrome_width, participant.chrome_height = win_width, win_height
+          chrome_resized = true
+        end
+      end
+    end
+  end
+  if changed then
+    self.attachment_generation = self.attachment_generation + 1
+  end
+  -- Text and leading padding are shared, including when one participant is tiny.
+  if not min_width or min_width - 2 * padding < 1 then
+    padding = 0
+  end
+  local width = min_width and min_width - 2 * padding
+  if self.effective_width ~= width or self.effective_padding ~= padding or chrome_resized then
+    self.effective_width, self.effective_padding = width, padding
+    self.input_version = self.input_version + 1
+    changed = true
+  end
+  return visible, changed
+end
+
+local function save_view(participant, projection)
+  local view = api.nvim_win_call(participant.winid, fn.winsaveview)
+  return {
+    view = view,
+    anchor_id = projection.row_to_id[view.lnum],
+    rel_offset = view.lnum - view.topline,
+  }
+end
+
+local function clamp_column(bufnr, row, col)
+  local line = api.nvim_buf_get_lines(bufnr, row - 1, row, true)[1]
+  col = math.min(col, #line)
+  while not is_boundary(line, col) do
+    col = col - 1
+  end
+  return col
+end
+
+local function restore_row(participant, saved, projection, dataset)
+  local row, id = nil, saved.anchor_id
+  while id do
+    row = projection.id_to_row[id]
+    if row then
+      break
+    end
+    id = dataset.parent_by_id[id]
+  end
+  if not row then
+    row = math.min(saved.view.lnum, api.nvim_buf_line_count(participant.bufnr))
+    -- A removed item's ordinal should land on the nearest selectable row.
+    if saved.anchor_id and not projection.row_to_id[row] then
+      local distance = math.huge
+      for candidate in pairs(projection.row_to_id) do
+        local delta = math.abs(candidate - saved.view.lnum)
+        if delta < distance or (delta == distance and candidate < row) then
+          row, distance = candidate, delta
+        end
+      end
+    end
+  end
+  local col = clamp_column(participant.bufnr, row, saved.view.col)
+  local view = vim.tbl_extend("force", {}, saved.view, {
+    lnum = row,
+    topline = math.max(1, row - saved.rel_offset),
+    col = col,
+    coladd = col == saved.view.col and saved.view.coladd or 0,
+  })
+  api.nvim_win_call(participant.winid, function()
+    fn.winrestview(view)
+  end)
+end
+
+local function overlay_doc(dataset, context)
+  local kind = dataset.state_kind
+  local label, hl = unpack(overlays[kind])
+  local message = dataset.state_msg or label
+  local fragments = type(message) == "string" and { { message, hl } } or message
+  if kind == "loading" and context.icons.loading ~= "" then
+    fragments = vim.list_extend({ { context.icons.loading .. " ", hl } }, fragments)
+  end
+  local fitted = text.fit(fragments, context.width, { icons = context.icons })
+  return { lines = { text.compile(fitted) } }, 0
+end
+
+local function project(selection, dataset, doc, hidden_cols)
+  local projection = empty_projection(selection)
+  projection.state_kind = dataset.state_kind
+  assert(
+    hidden_cols == nil or (is_integer(hidden_cols) and hidden_cols >= 0),
+    "invalid hidden column count"
+  )
+  projection.hidden_cols = hidden_cols or 0
+  for row, line in ipairs(doc.lines) do
+    local id = line.id
+    if id ~= nil then
+      assert(dataset.visible_ids[id], "painted row id is not visible in the accepted dataset")
+      local item = dataset.items_by_id[id]
+      local payload = item.data
+      if payload == nil then
+        payload = item
+      end
+      projection.row_to_id[row], projection.id_to_row[id], projection.row_meta[row] =
+        id, row, payload
+    end
+  end
+  return projection
+end
+
+local function live_writer(bufnr, ns, attachment, token)
+  local rec = bufnr and token and buf.record(bufnr)
+  return rec
+    and rec.mode == attachment
+    and rec.text_writer == ns
+    and rawequal(rec.writer_token, token)
+end
+
+function RowEngine:_owns_writer(attempted)
+  return self.bound_bufnr == attempted.bufnr
+    and rawequal(self.writer_token, attempted.token)
+    and live_writer(attempted.bufnr, self.ns, self.attachment, attempted.token)
+end
+
+function RowEngine:_same_inputs(attempted)
+  return attempted
+    and attempted.input_version == self.input_version
+    and attempted.attachment_generation == self.attachment_generation
+end
+
+function RowEngine:_paint(visible, context, tabpage, retry)
+  local attempted = {
+    input_version = self.input_version,
+    attachment_generation = self.attachment_generation,
+    token = self.writer_token,
+    bufnr = self.bound_bufnr,
+  }
+  if not self:_owns_writer(attempted) then
+    self.projection = empty_projection(self.live_selection)
+    return false
+  end
+  local dataset, views = self.dataset, {}
+  local ready = dataset.state_kind == "ready"
+  local ok, projected = pcall(function()
+    for _, participant in pairs(self.participants) do
+      if not participant.mounting and displays(participant) then
+        views[participant] = participant.saved_ready_view
+          or (retry and retry.views[participant])
+          or save_view(participant, self.projection)
+      end
+    end
+    local build_doc = ready and self.adapter.build_doc or overlay_doc
+    local doc, hidden_cols = build_doc(dataset, context)
+    if not self:_same_inputs(attempted) or not self:_owns_writer(attempted) then
+      -- Formatting may call user Lua, which can supersede this pending paint.
+      return nil
+    end
+    -- A formatter can hide or resize a native window before resize or visibility events run.
+    local current_tabpage = api.nvim_get_current_tabpage()
+    local current, geometry_changed = self:_refresh_geometry(current_tabpage)
+    if #current == 0 then
+      return nil
+    end
+    if geometry_changed or current_tabpage ~= tabpage then
+      self:_request_paint()
+      return nil
+    end
+    local next_projection = project(self.live_selection, dataset, doc, hidden_cols)
+    -- A shared-buffer write can move even an off-tab cursor. Keep its view
+    -- across paints and overlays until that window has a visible ready commit.
+    if ready or self.projection.state_kind == "ready" then
+      for participant, saved in pairs(views) do
+        participant.saved_ready_view = saved
+      end
+    end
+    local _, committed = M._apply_internal(attempted.bufnr, self.ns, doc, {
+      padding = self.effective_padding,
+      highlights = self.opts.highlights,
+    }, attempted.token)
+    if not committed or not self:_owns_writer(attempted) then
+      return false
+    end
+    next_projection.changedtick = api.nvim_buf_get_changedtick(attempted.bufnr)
+    return next_projection
+  end)
+
+  if not ok or projected == false then
+    if self.bound_bufnr == attempted.bufnr then
+      self.projection = empty_projection(self.live_selection)
+    end
+    if
+      self:_same_inputs(attempted)
+      and not self:_same_inputs(self.recovery_for)
+      and self:_owns_writer(attempted)
+    then
+      self.recovery_for = attempted
+      self.pending_recovery = { paint = attempted, views = views }
+      self.coalescer.trigger()
+    end
+    if not ok then
+      error(projected, 0)
+    end
+    return false
+  end
+  if not projected then
+    return false
+  end
+
+  self.projection = projected
+  for _, participant in ipairs(visible) do
+    if ready and is_visible(participant, api.nvim_get_current_tabpage()) then
+      restore_row(participant, views[participant], projected, dataset)
+      participant.saved_ready_view = nil
+    end
+  end
+  local errors = {}
+  for _, participant in ipairs(visible) do
+    if participant.set_right_chrome and is_visible(participant, api.nvim_get_current_tabpage()) then
+      local count = projected.hidden_cols
+      local fragments = count > 0 and { { ("+%d cols"):format(count), "DevonDim" } } or nil
+      attempt(errors, participant.set_right_chrome, fragments)
+    end
+  end
+  raise_first(errors)
+  return true
+end
+
+function RowEngine:_entry_at(winid)
+  for _, participant in pairs(self.participants) do
+    if participant.winid == winid and is_visible(participant) then
+      return participant
+    end
+  end
+end
+
+function RowEngine:current_id(winid)
+  winid = (winid == nil or winid == 0) and api.nvim_get_current_win() or winid
+  if self:_entry_at(winid) then
+    return self.projection.row_to_id[api.nvim_win_get_cursor(winid)[1]]
+  end
+end
+
+function RowEngine:select_by_id(id, winid)
+  winid = (winid == nil or winid == 0) and api.nvim_get_current_win() or winid
+  local participant, row = self:_entry_at(winid), self.projection.id_to_row[id]
+  if not (participant and row) then
+    return false
+  end
+  local col = clamp_column(participant.bufnr, row, api.nvim_win_get_cursor(winid)[2])
+  api.nvim_win_set_cursor(winid, { row, col })
+  participant.saved_ready_view = nil
+  self:_request_cursor()
+  return true
+end
+
+function RowEngine:selection_source()
+  return self.live_selection
+end
+
+function RowEngine:on(event, callback)
+  assert(event == "cursor", "unknown row widget event: " .. tostring(event))
+  return subscribe(self.cursor_listeners, callback)
+end
+
+function RowEngine:_request_cursor()
+  if #self.cursor_listeners > 0 then
+    self.cursor_pending = true
+    self.coalescer.trigger()
+  end
+end
+
+function RowEngine:_deliver_cursor()
+  local winid = api.nvim_get_current_win()
+  local participant = self:_entry_at(winid)
+  if not participant or #self.cursor_listeners == 0 then
+    return
+  end
+  local row = api.nvim_win_get_cursor(winid)[1]
+  local id = self.projection.row_to_id[row]
+  if self.last_cursor_winid ~= winid or self.last_cursor_id ~= id then
+    self.last_cursor_winid, self.last_cursor_id = winid, id
+    emit(
+      self.cursor_listeners,
+      id,
+      { winid = winid, bufnr = participant.bufnr, item = self.projection.row_meta[row] }
+    )
+  end
+end
+
+function RowEngine:_drain()
+  local requested, retry = self.paint_pending, self.pending_recovery
+  self.paint_pending, self.pending_recovery = false, nil
+  local committed = false
+  if requested or retry then
+    local tabpage = api.nvim_get_current_tabpage()
+    local visible = self:_refresh_geometry(tabpage)
+    if
+      #visible > 0
+      and (requested or (self:_same_inputs(retry.paint) and self:_owns_writer(retry.paint)))
+    then
+      local inputs = {
+        icons = theme.resolve_icons(self.opts.icons),
+        ambiwidth = vim.o.ambiwidth,
+        cellwidths = fn.getcellwidths(),
+      }
+      if self.format_inputs and not vim.deep_equal(self.format_inputs, inputs) then
+        self.input_version = self.input_version + 1
+      end
+      self.format_inputs = inputs
+      local context = { width = self.effective_width, icons = inputs.icons }
+      if retry and self:_same_inputs(retry.paint) and self:_owns_writer(retry.paint) then
+        committed = self:_paint(visible, context, tabpage, retry)
+      elseif
+        requested and (not self:_same_inputs(self.recovery_for) or self.projection.state_kind)
+      then
+        committed = self:_paint(visible, context, tabpage)
+      end
+    end
+  end
+  if committed or self.cursor_pending then
+    self.cursor_pending = false
+    self:_deliver_cursor()
+  end
+end
+
+---@class ParticipantEntry
+---@field key table
+---@field kind "pane" | "raw"
+---@field bufnr integer
+---@field winid? integer
+---@field set_right_chrome? fun(fragments: DevonFragment[] | nil)
+---@field saved_ready_view? table
+---@field prev_raw_buf? integer
+---@field prev_raw_view? table
+---@field cursor_autocmd? integer
+---@field resize_autocmd? integer
+---@field close_autocmd? integer
+---@field visibility_autocmd? integer
+---@field unwatch_raw? fun()
+---@field disposed? boolean
+
+local function display_mode(mode)
+  return mode == "owned_display" or mode == "lent_display"
+end
+
+function RowEngine:_attachment_for(info, releasing_writer)
+  local bufnr = info.bufnr
+  if
+    self.destroyed
+    or info.role == "code"
+    or not (is_integer(bufnr) and bufnr > 0 and api.nvim_buf_is_valid(bufnr))
+  then
+    return
+  end
+  local rec = buf.record(bufnr)
+  local mode = info.attachment or self.opts.attachment or (rec and rec.mode) or "lent_display"
+  if
+    not display_mode(mode)
+    or (self.preferred_bufnr and self.preferred_bufnr ~= bufnr)
+    or (self.opts.attachment and self.opts.attachment ~= mode)
+    or (next(self.participants) and (self.bound_bufnr ~= bufnr or self.attachment ~= mode))
+    or (rec and (rec.role == "code" or (rec.mode and rec.mode ~= mode)))
+    or (mode == "owned_display" and not (rec and rec.owned))
+    or (not rec and buf._pending_borrow(bufnr))
+  then
+    return
+  end
+  local token = rec and rec.writer_token
+  if token and not (self.bound_bufnr == bufnr and rawequal(self.writer_token, token)) then
+    if rawequal(token, releasing_writer) then
+      return mode
+    end
+    return
+  end
+  return mode, token
+end
+
+function RowEngine:_writer_released_on_detach(ctx)
+  local participant = self.participants[ctx]
+  if
+    participant
+    and next(self.participants) == ctx
+    and not next(self.participants, ctx)
+    and live_writer(participant.bufnr, self.ns, self.attachment, self.writer_token)
+  then
+    return self.writer_token
+  end
+end
+
+function RowEngine:_claim(participant, info)
+  local bufnr = participant.bufnr
+  local mode, token = self:_attachment_for(info)
+  assert(mode, "incompatible row widget display buffer or writer grant")
+  self.ns = self.ns or api.nvim_create_namespace("")
+  token = token
+    or buf.attach(bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
+  if self.bound_bufnr ~= bufnr or self.attachment ~= mode then
+    self.ready_views = {}
+    self.projection = empty_projection(self.live_selection)
+  elseif self.projection.changedtick ~= api.nvim_buf_get_changedtick(bufnr) then
+    self.projection = empty_projection(self.live_selection)
+  end
+  self.bound_bufnr, self.attachment, self.writer_token = bufnr, mode, token
+  self.participants[participant.key] = participant
+  self.attachment_generation = self.attachment_generation + 1
+end
+
+function RowEngine:_release_writer()
+  local bufnr, token = self.bound_bufnr, self.writer_token
+  self.writer_token = nil
+  if token then
+    local ok, err = pcall(function()
+      if live_writer(bufnr, self.ns, self.attachment, token) then
+        M.clear(bufnr, self.ns)
+      end
+    end)
+    buf.detach(bufnr, token)
+    if not ok then
+      error(err, 0)
+    end
+  end
+end
+
+local function stop_watching(participant)
+  local fields = { "cursor_autocmd", "resize_autocmd", "close_autocmd", "visibility_autocmd" }
+  for _, field in ipairs(fields) do
+    local id = participant[field]
+    if id then
+      pcall(api.nvim_del_autocmd, id)
+      participant[field] = nil
+    end
+  end
+  if participant.unwatch_raw then
+    pcall(participant.unwatch_raw)
+    participant.unwatch_raw = nil
+  end
+end
+
+function RowEngine:_watch(participant)
+  local winid = participant.winid
+  if not winid then
+    return
+  end
+  participant.cursor_autocmd = api.nvim_create_autocmd(
+    { "WinEnter", "CursorMoved", "BufWinEnter" },
+    {
+      buffer = participant.bufnr,
+      callback = function(event)
+        if participant.disposed or api.nvim_get_current_win() ~= winid then
+          return
+        end
+        if
+          event.event == "BufWinEnter"
+          or (event.event == "WinEnter" and participant.kind == "raw" and not participant.visible)
+        then
+          self:on_resize(participant.kind == "pane" and participant.key or nil)
+        end
+        self:_request_cursor()
+      end,
+    }
+  )
+  participant.resize_autocmd = api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    callback = function(event)
+      local windows = vim.v.event.windows
+      if event.event == "VimResized" or not windows or vim.tbl_contains(windows, winid) then
+        self:on_resize(participant.kind == "pane" and participant.key or nil)
+      end
+    end,
+  })
+  participant.close_autocmd = api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(winid),
+    callback = function()
+      self:_dispose(participant, false)
+    end,
+  })
+  local function refresh_visibility(visible)
+    local in_tab = visible and api.nvim_win_get_tabpage(winid) == api.nvim_get_current_tabpage()
+    if participant.visible ~= in_tab then
+      self:on_resize(participant.kind == "pane" and participant.key or nil)
+    end
+  end
+  if participant.kind == "raw" then
+    participant.unwatch_raw = buf._watch_raw_window(winid, participant.bufnr, function()
+      self:_dispose(participant, false)
+    end, refresh_visibility)
+  elseif api.nvim_win_is_valid(winid) and api.nvim_win_get_config(winid).relative ~= "" then
+    participant.visibility_autocmd = api.nvim_create_autocmd("SafeState", {
+      callback = function()
+        -- Native hide/reveal can leave the layout binding and dimensions intact.
+        refresh_visibility(is_visible(participant) == true)
+      end,
+    })
+  end
+end
+
+function RowEngine:_register()
+  local owned = self.scratch_bufnr ~= nil
+  if self.registry_id and self.registry_owned == owned then
+    return
+  end
+  guard.unregister_instance(self.registry_id)
+  self.registry_owned = owned
+  self.registry_id = guard.register_instance({
+    client = self.opts.client,
+    owned_scratch = owned,
+    destroy = function()
+      self:destroy()
+    end,
+  })
+end
+
+function RowEngine:_finish_attach(participant)
+  if participant.disposed then
+    return
+  end
+  participant.mounting = nil
+  self:_watch(participant)
+  self.tab_autocmd = self.tab_autocmd
+    or api.nvim_create_autocmd({ "TabEnter", "SafeState" }, {
+      callback = function()
+        -- Recheck on the coalesced drain, after any host tab or window callbacks.
+        if self.geometry_tabpage ~= api.nvim_get_current_tabpage() then
+          self:_request_paint()
+        end
+      end,
+    })
+  self:_register()
+  theme._set_active_icons(self, self.opts.icons)
+  local visible, changed = self:_refresh_geometry()
+  if participant.visible or changed or (#visible > 0 and not self.projection.state_kind) then
+    self:_request_paint()
+  end
+end
+
+---@param ctx DevonAttachmentContext
+function RowEngine:attach(ctx)
+  if self.participants[ctx] then
+    self:on_resize(ctx)
+    return
+  end
+  local participant = {
+    key = ctx,
+    kind = "pane",
+    bufnr = ctx.bufnr,
+    winid = ctx.winid,
+    visible = false,
+    set_right_chrome = ctx._set_right_chrome,
+  }
+  self:_claim(participant, ctx)
+  if ctx.winid then
+    participant.saved_ready_view = self.ready_views[ctx.winid]
+    self.ready_views[ctx.winid] = nil
+  end
+  local ok, err = pcall(function()
+    if ctx.on_dispose then
+      local unsubscribe = ctx.on_dispose(function()
+        self:_dispose(participant, false)
+      end)
+      if participant.disposed then
+        if unsubscribe then
+          unsubscribe()
+        end
+      else
+        participant.unsubscribe = unsubscribe
+      end
+    end
+    self:_finish_attach(participant)
+  end)
+  if not ok then
+    pcall(self._dispose, self, participant, false)
+    error(err, 0)
+  end
+end
+
+function RowEngine:on_resize(ctx)
+  local participant = ctx and self.participants[ctx]
+  if self.destroyed or (ctx and not participant) then
+    return
+  end
+  local rebound = participant and participant.winid ~= ctx.winid
+  if rebound then
+    stop_watching(participant)
+    participant.winid = ctx.winid
+    self.attachment_generation = self.attachment_generation + 1
+    self:_watch(participant)
+  end
+  local visible, changed = self:_refresh_geometry()
+  if (changed or rebound) and #visible > 0 then
+    self:_request_paint()
+  end
+end
+
+function RowEngine:_restore_raw(participant, token)
+  local winid, previous = participant.winid, participant.prev_raw_buf
+  if not (previous and api.nvim_buf_is_valid(previous) and displays(participant)) then
+    return
+  end
+  for _, other in pairs(self.participants) do
+    if other.winid == winid then
+      return
+    end
+  end
+  local rec = buf.record(participant.bufnr)
+  if rec and rec.writer_token and not rawequal(rec.writer_token, token) then
+    return
+  end
+  if previous ~= participant.bufnr then
+    buf._swap_display_buffer(winid, participant.bufnr, previous)
+  end
+  if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == previous then
+    api.nvim_win_call(winid, function()
+      fn.winrestview(participant.prev_raw_view)
+    end)
+  end
+end
+
+function RowEngine:_dispose(participant, restore_raw)
+  if participant.disposed or self.participants[participant.key] ~= participant then
+    return
+  end
+  participant.disposed = true
+  self.participants[participant.key] = nil
+  self.attachment_generation = self.attachment_generation + 1
+  if participant.kind == "pane" and participant.saved_ready_view and displays(participant) then
+    self.ready_views[participant.winid] = participant.saved_ready_view
+  end
+  stop_watching(participant)
+
+  local errors, token = {}, self.writer_token
+  if not next(self.participants) then
+    self.drain_delivery.cancel()
+    if self.tab_autocmd then
+      pcall(api.nvim_del_autocmd, self.tab_autocmd)
+      self.tab_autocmd = nil
+    end
+    theme._set_active_icons(self, nil)
+    attempt(errors, self._release_writer, self)
+  end
+  if participant.unsubscribe then
+    attempt(errors, participant.unsubscribe)
+  end
+  if participant.set_right_chrome then
+    attempt(errors, participant.set_right_chrome, nil)
+  end
+  if restore_raw and participant.kind == "raw" then
+    attempt(errors, self._restore_raw, self, participant, token)
+  end
+  local visible, changed = self:_refresh_geometry()
+  if not self.destroyed and #visible > 0 and (changed or not self.projection.state_kind) then
+    self:_request_paint()
+  end
+  self:_request_cursor()
+  raise_first(errors)
+end
+
+---@param ctx? DevonAttachmentContext
+function RowEngine:detach(ctx)
+  if ctx then
+    local participant = self.participants[ctx]
+    if participant then
+      self:_dispose(participant, true)
+    end
+    return
+  end
+  local errors = {}
+  for _, participant in pairs(vim.tbl_extend("force", {}, self.participants)) do
+    attempt(errors, self._dispose, self, participant, true)
+  end
+  raise_first(errors)
+end
+
+function RowEngine:mount(target)
+  assert(not self.destroyed, "cannot mount a destroyed row widget")
+  if type(target) == "table" then
+    return target:mount(self)
+  end
+  local winid = target == 0 and api.nvim_get_current_win() or target
+  assert(is_integer(winid) and api.nvim_win_is_valid(winid), "invalid raw mount window")
+  for _, participant in pairs(self.participants) do
+    if participant.kind == "raw" and participant.winid == winid then
+      if participant.mounting then
+        return
+      end
+      if displays(participant) then
+        self:on_resize()
+        return
+      end
+      self:_dispose(participant, false)
+    end
+  end
+
+  local bufnr = self.preferred_bufnr
+    or (next(self.participants) and self.bound_bufnr)
+    or self.scratch_bufnr
+  local participant = {
+    key = {},
+    kind = "raw",
+    winid = winid,
+    mounting = true,
+    visible = false,
+    prev_raw_buf = api.nvim_win_get_buf(winid),
+    prev_raw_view = api.nvim_win_call(winid, fn.winsaveview),
+  }
+  local created
+  local ok, err = pcall(function()
+    if not bufnr or (bufnr == self.scratch_bufnr and not api.nvim_buf_is_valid(bufnr)) then
+      assert(self.opts.attachment ~= "lent_display", "lent raw mount requires a display buffer")
+      created = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
+      assert(not self.destroyed, "row widget was destroyed during raw mount")
+      self.scratch_bufnr, bufnr = created, created
+    end
+    assert(
+      api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.prev_raw_buf,
+      "raw mount window changed during setup"
+    )
+    participant.bufnr = bufnr
+    self:_claim(participant, { bufnr = bufnr })
+    local token = self.writer_token
+    if not displays(participant) then
+      buf._swap_display_buffer(winid, participant.prev_raw_buf, bufnr)
+    end
+    if self.adapter.raw_chrome and displays(participant) and not participant.disposed then
+      local setter = self.adapter.raw_chrome(winid, bufnr, participant.key)
+      if setter and participant.disposed then
+        setter(nil)
+      else
+        participant.set_right_chrome = setter
+      end
+    end
+    assert(
+      not participant.disposed
+        and displays(participant)
+        and rawequal(self.writer_token, token)
+        and live_writer(bufnr, self.ns, self.attachment, token),
+      "raw mount lost its window, buffer, or writer grant"
+    )
+    self:_finish_attach(participant)
+  end)
+  if not ok then
+    pcall(self._dispose, self, participant, true)
+    if created and not next(self.participants) then
+      local rec = buf.record(created)
+      if not rec or not rec.writer_token then
+        pcall(buf.destroy, created)
+      end
+      if self.scratch_bufnr == created and not api.nvim_buf_is_valid(created) then
+        self.scratch_bufnr = nil
+      end
+    end
+    error(err, 0)
+  end
+end
+
+function RowEngine:destroy()
+  local first = not self.destroyed
+  if self.destroying or not (first or self.scratch_bufnr) then
+    return
+  end
+  self.destroying, self.destroyed = true, true
+  self.adapter = nil
+  self.dataset = empty_dataset()
+  self.projection = empty_projection(self.live_selection)
+  self.cursor_listeners, self.ready_views = {}, {}
+  self.paint_pending, self.cursor_pending = false, false
+  self.pending_recovery, self.recovery_for = nil, nil
+  self.coalescer.cancel()
+  self.drain_delivery.cancel()
+  local errors = {}
+  attempt(errors, self.detach, self)
+  if self.scratch_bufnr then
+    attempt(errors, buf.destroy, self.scratch_bufnr)
+    if not api.nvim_buf_is_valid(self.scratch_bufnr) then
+      self.scratch_bufnr = nil
+    end
+  end
+  if not self.scratch_bufnr then
+    guard.unregister_instance(self.registry_id)
+    self.registry_id = nil
+  end
+  if first then
+    local listeners = self.model_listeners
+    self.model_listeners = {}
+    attempt(errors, emit, listeners)
+  end
+  self.destroying = nil
+  raise_first(errors)
+end
+
+---Layer 2 uses this engine as the widget and adds its own cell or expansion methods.
+---Treat the accepted model and get(id) items as read-only. build_doc compiles ready
+---rows only, with each selectable DevonLine.id drawn from dataset.visible_ids.
+---Tree adapters can traverse ordered_inputs/children using expanded_by_id. The
+---engine handles overlays, window participation, cursor events and publication.
+---Call _can_attach(info) without self for layout preflight. A normal pane
+---replacement can pass the exact writer grant the departing context will release.
+---The confirm membership hooks and widget methods use self. A raw_chrome setter
+---must scope its changes to the supplied owner so a successor keeps its chrome.
+---@param adapter RowEngineAdapter
+function M._new_row_engine(adapter)
+  assert(adapter.kind == "table" or adapter.kind == "tree", "invalid row adapter kind")
+  vim.validate("adapter.build_doc", adapter.build_doc, "function")
+  local opts = vim.tbl_extend("force", {}, adapter.opts or {})
+  assert(opts.attachment == nil or display_mode(opts.attachment), "invalid row widget attachment")
+  assert(
+    opts.padding == nil or (is_integer(opts.padding) and opts.padding >= 0),
+    "invalid row widget padding"
+  )
+  local preferred_bufnr
+  if opts.bufnr ~= nil then
+    preferred_bufnr = resolve_bufnr(opts.bufnr)
+    assert(preferred_bufnr and api.nvim_buf_is_valid(preferred_bufnr), "invalid row widget buffer")
+  end
+  local engine = setmetatable({
+    adapter = adapter,
+    opts = opts,
+    preferred_bufnr = preferred_bufnr,
+    dataset = empty_dataset(),
+    participants = {},
+    ready_views = {},
+    model_listeners = {},
+    cursor_listeners = {},
+    effective_padding = 0,
+    input_version = 0,
+    attachment_generation = 0,
+  }, RowEngine)
+  engine._can_attach = function(info, releasing_writer)
+    local mode, token = engine:_attachment_for(info, releasing_writer)
+    return mode ~= nil, token
+  end
+  engine.live_selection = {
+    id_at = function(row)
+      return engine.projection.row_to_id[row]
+    end,
+    item_at = function(row)
+      return engine.projection.row_meta[row]
+    end,
+  }
+  engine.projection = empty_projection(engine.live_selection)
+  -- A host can drain scheduled work under textlock. Keep the committed rows
+  -- and the retry budget intact until a paint can actually run.
+  engine.drain_delivery = guard._outside_textlock(function()
+    engine:_drain()
+  end)
+  engine.coalescer = guard.coalesce(function()
+    if next(engine.participants) then
+      engine.drain_delivery.run()
+    else
+      engine:_drain()
+    end
+  end)
+  if opts.on_cursor then
+    engine:on("cursor", opts.on_cursor)
+  end
+  return engine
 end
 
 return M

@@ -23,6 +23,7 @@ local state = {
   diagnostics = {},
 }
 local theme_change_listeners = {}
+local icon_sources = setmetatable({}, { __mode = "k" })
 
 local canonical = {
   { "DevonNormal", "NormalFloat" },
@@ -282,9 +283,7 @@ local function icon_preset_and_overrides(spec)
   return spec, {}
 end
 
----@param instance_spec? DevonIconsSpec
----@return table<string, string>
-function M.resolve_icons(instance_spec)
+local function measure_icons(instance_spec)
   local host_spec = type(instance_spec) ~= "string" and state.host_icons or nil
   local host_preset, host_overrides = icon_preset_and_overrides(host_spec)
   local instance_preset, instance_overrides = icon_preset_and_overrides(instance_spec)
@@ -341,6 +340,48 @@ function M.resolve_icons(instance_spec)
       message = "Use vim.fn.setcellwidths() to declare Nerd Font glyph widths for ambiwidth=double",
     }
   end
+  return icons, diagnostics
+end
+
+---@param instance_spec? DevonIconsSpec
+---@return table[]
+function M.inspect_icons(instance_spec)
+  local _, diagnostics = measure_icons(instance_spec)
+  return diagnostics
+end
+
+---Track explicit icon choices for live widgets and surfaces.
+---@param source table
+---@param spec? DevonIconsSpec
+---@param visible? fun(source: table): boolean
+function M._set_active_icons(source, spec, visible)
+  icon_sources[source] = spec ~= nil and { spec = spec, visible = visible } or nil
+end
+
+function M._inspect_active_icons()
+  local by_message = {}
+  local function inspect(spec)
+    for _, diagnostic in ipairs(M.inspect_icons(spec)) do
+      by_message[diagnostic.message] = diagnostic
+    end
+  end
+  inspect(nil)
+  for source, entry in pairs(icon_sources) do
+    if not entry.visible or entry.visible(source) then
+      inspect(entry.spec)
+    end
+  end
+  local diagnostics = vim.tbl_values(by_message)
+  table.sort(diagnostics, function(a, b)
+    return a.message < b.message
+  end)
+  return diagnostics
+end
+
+---@param instance_spec? DevonIconsSpec
+---@return table<string, string>
+function M.resolve_icons(instance_spec)
+  local icons, diagnostics = measure_icons(instance_spec)
   local source = instance_spec == nil and "icons" or "instance_icons"
   replace_diagnostics(source, diagnostics)
   return icons

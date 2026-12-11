@@ -21,6 +21,7 @@ local api = vim.api
 
 ---@type table<integer, { record?: BufferOwnership, wipeout: integer }>
 local tracked = {}
+local attaching
 local scratch_id = 0
 local borrow_guard_ns
 
@@ -252,6 +253,39 @@ function M.create_scratch(opts)
   return bufnr
 end
 
+-- Protected calls and explicit context switches can invoke widget helpers.
+-- Other native frames can be delivering an independent editor callback.
+local attach_bridges = {
+  [pcall] = true,
+  [xpcall] = true,
+  [api.nvim_buf_call] = true,
+  [api.nvim_win_call] = true,
+}
+
+local function in_widget_attach()
+  local level = 2
+  while true do
+    local frame = debug.getinfo(level, "Sf")
+    if not frame or (frame.what == "C" and not attach_bridges[frame.func]) then
+      return false
+    end
+    if rawequal(frame.func, M._attach_widget) then
+      return true
+    end
+    level = level + 1
+  end
+end
+
+-- Capture a fresh grant at issuance, before a later callback can replace it.
+function M._attach_widget(widget, ctx, capture_writer)
+  local outer = attaching
+  local scope = capture_writer and { widget = widget, bufnr = ctx.bufnr }
+  attaching = scope
+  local ok, err = pcall(widget.attach, widget, ctx)
+  attaching = outer
+  return ok, err, scope and scope.writer_token
+end
+
 ---@param bufnr integer
 ---@param mode DevonAttachmentMode
 ---@param opts? { ns?: integer, role?: string, client?: string }
@@ -285,6 +319,14 @@ function M.attach(bufnr, mode, opts)
   else
     rec.text_writer = ns
     rec.writer_token = token
+    if
+      attaching
+      and attaching.bufnr == bufnr
+      and not attaching.writer_token
+      and (rawequal(opts._widget, attaching.widget) or (opts._widget == nil and in_widget_attach()))
+    then
+      attaching.writer_token = token
+    end
   end
   if mode == "lent_display" or role ~= nil then
     rec.role = role
@@ -330,6 +372,41 @@ end
 ---@param is_expected_buffer? fun(bufnr: integer): boolean
 function M._track_window(winid, is_expected_buffer)
   window_bindings[winid] = is_expected_buffer
+end
+
+function M._watch_raw_window(winid, bufnr, on_lost, on_visibility)
+  local active, pending = true, false
+  local function lost()
+    return not api.nvim_win_is_valid(winid) or api.nvim_win_get_buf(winid) ~= bufnr
+  end
+
+  local id = api.nvim_create_autocmd({ "BufEnter", "BufWinEnter", "User", "SafeState" }, {
+    callback = function(event)
+      -- A non-nested host callback can close or redirect the window without
+      -- emitting its usual events. A User handler can run later in this event.
+      if event.event ~= "User" and not lost() then
+        -- Changing a background float's hide flag may only reach SafeState.
+        if event.event == "SafeState" and on_visibility then
+          on_visibility(not api.nvim_win_get_config(winid).hide)
+        end
+        return
+      end
+      if pending then
+        return
+      end
+      pending = true
+      vim.schedule(function()
+        pending = false
+        if active and lost() then
+          on_lost()
+        end
+      end)
+    end,
+  })
+  return function()
+    active = false
+    api.nvim_del_autocmd(id)
+  end
 end
 
 -- Non-nested autocmds can switch buffers without firing a second enter event.
@@ -520,6 +597,32 @@ function M.yank(text, opts)
 
   -- setreg() bypasses 'clipboard' redirection for unnamed writes.
   assert(vim.fn.setreg(register, contents, regtype) == 0, "failed to write yank register")
+end
+
+-- Keep displaced buffers loaded across native window operations, including
+-- when a default local policy inherits 'nohidden'. Return pcall's status.
+function M._retain_buffer(bufnr, action, ...)
+  local hidden = vim.bo[bufnr].bufhidden
+  local retain = hidden ~= "hide" and (hidden ~= "" or not vim.o.hidden)
+  if retain then
+    vim.bo[bufnr].bufhidden = "hide"
+  end
+  local ok, result = pcall(action, ...)
+  if retain and api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].bufhidden == "hide" then
+    vim.bo[bufnr].bufhidden = hidden
+  end
+  return ok, result
+end
+
+function M._swap_display_buffer(winid, previous, target)
+  local ok, err = M._retain_buffer(previous, function()
+    if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == previous then
+      api.nvim_win_set_buf(winid, target)
+    end
+  end)
+  if not ok then
+    error(err, 0)
+  end
 end
 
 return M
