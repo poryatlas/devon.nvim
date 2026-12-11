@@ -81,7 +81,6 @@ function cases.experimental_gate_and_load_purity()
   local devon = require("devon")
   expect(true, devon.has("testing"), "testing capability")
   expect(true, devon.has("testing.grid"), "testing.grid capability")
-  expect(nil, next(devon.features.stable), "stable capabilities are empty")
   expect({
     render = true,
     buf = true,
@@ -90,6 +89,15 @@ function cases.experimental_gate_and_load_purity()
     layout = true,
     chrome = true,
     actions = true,
+    table = true,
+    tree = true,
+    log = true,
+    prompt = true,
+    confirm = true,
+    status = true,
+    health = true,
+  }, devon.features.stable, "stable capabilities")
+  expect({
     testing = true,
     ["testing.grid"] = true,
   }, devon.features.experimental, "experimental capabilities")
@@ -685,6 +693,59 @@ function cases.preview_widget_buffer_round_trip()
     expect(nil, devon.buf.record(user_buf), "destroy leaves no caller attachment")
     expect(before, caller_state(), "destroy preserves the caller's buffer and view")
   end)
+end
+
+function cases.level_one_widget_screens()
+  local ui = require("devon")
+  for _, size in ipairs({
+    { 40, 12 },
+    { 60, 20 },
+    { 80, 24 },
+    { 70, 55 },
+    { 120, 40 },
+    { 220, 65 },
+    {
+      320,
+      80,
+    },
+  }) do
+    ui.testing.with_size(size[1], size[2], function()
+      local layout = ui.layout.new({ mode = "float", panes = { { name = "data" } } })
+      assert(layout:open())
+      local pane = layout:pane("data")
+      local rows = ui.table.new({ columns = { { id = "name", title = "Name" } } })
+      pane:mount(rows)
+      rows:render({ { id = "job", cells = { name = "Build 42" } } })
+      contains(screen_text(ui.testing.grid()), "Build 42", "table cells")
+      local tree = ui.tree.new()
+      pane:mount(tree)
+      tree:render({
+        {
+          id = "root",
+          label = "Build targets",
+          expanded = true,
+          children = {
+            { id = "unix", label = "Unix" },
+          },
+        },
+      })
+      local grid = screen_text(ui.testing.grid())
+      contains(grid, "Build targets", "tree branch")
+      contains(grid, "Unix", "tree child")
+      local dialog = ui.confirm(
+        { title = "Publish build?", message = "Send build 42" },
+        function(confirmed)
+          expect(false, confirmed, "closed confirm outcome")
+        end
+      )
+      local modal = screen_text(ui.testing.grid())
+      contains(modal, "Send build 42", "confirm message")
+      contains(modal, "Cancel", "confirm choice")
+      dialog:close()
+      layout:destroy()
+      rows:destroy()
+    end)
+  end
 end
 
 if arg[1] then

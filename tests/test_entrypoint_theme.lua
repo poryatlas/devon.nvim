@@ -108,7 +108,8 @@ function cases.pure_entrypoint()
   local devon = require("devon")
   expect(before, editor_state(), "require must be pure")
   assert_loaded_modules("require")
-  expect(0, devon.api_level, "entrypoint API level")
+  expect(1, devon.api_level, "entrypoint API level")
+  expect(true, devon.require({ api = 1, features = { "prompt", "status" } }), "base UI API")
   expect("function", type(devon.has), "has export")
   expect("function", type(devon.yank), "yank export")
   expect(false, devon.has("__unknown__"), "unknown capability")
@@ -128,7 +129,7 @@ function cases.pure_entrypoint()
   })
   for _, sample in ipairs({
     { false, "table" },
-    { { api = 1 }, "API level" },
+    { { api = 2 }, "API level" },
     { { api = false }, "integer" },
     { { api = 0.5 }, "integer" },
     { { features = { "__missing__" } }, "unavailable" },
