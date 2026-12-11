@@ -1,0 +1,448 @@
+local buf = require("devon.buf")
+local guard = require("devon.guard")
+local render = require("devon.render")
+local style = require("devon.style")
+local text = require("devon.text")
+local win = require("devon.win")
+
+local api, fn = vim.api, vim.fn
+local M = {}
+local Confirm = {}
+Confirm.__index = Confirm
+
+local reserved = { "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }
+
+local function validate_presentation(opts, optional_title)
+  for _, key in ipairs(reserved) do
+    assert(rawget(opts, key) == nil, "confirm." .. key .. " requires v0.2.0")
+  end
+  style._validate_fragments("title", opts.title, optional_title)
+  style._validate_fragments("message", opts.message, true)
+  vim.validate("cancel_label", opts.cancel_label, "string", true)
+  vim.validate("confirm_label", opts.confirm_label, "string", true)
+end
+
+local function validate(opts, done)
+  vim.validate("confirm options", opts, "table")
+  vim.validate("done", done, "function")
+  validate_presentation(opts, false)
+  local token = opts.cancel_on
+  if token ~= nil then
+    vim.validate("cancel_on", token, "table")
+    vim.validate("cancel_on.is_cancelled", token.is_cancelled, "function")
+    vim.validate("cancel_on.on_cancel", token.on_cancel, "function")
+  end
+  local binding = opts.bind
+  if binding ~= nil then
+    vim.validate("bind", binding, "table")
+    vim.validate("bind.widget", binding.widget, "table")
+    vim.validate("bind.widget._membership", binding.widget._membership, "function")
+    vim.validate("bind.widget._on_model_change", binding.widget._on_model_change, "function")
+    vim.validate("bind.id", binding.id, "string")
+    vim.validate("bind.cancel_on_hidden", binding.cancel_on_hidden, "boolean", true)
+  end
+  return style._modal_window_opts(opts, "confirm")
+end
+
+local function message_lines(message)
+  local lines, fragments = {}, {}
+  if type(message) == "string" then
+    message = message == "" and {} or { message }
+  end
+  for _, fragment in ipairs(message or {}) do
+    local plain = type(fragment) == "string"
+    local value = plain and fragment or fragment[1]
+    local parts = vim.split(value:gsub("\r\n", "\n"), "\n", { plain = true })
+    for index, part in ipairs(parts) do
+      if index > 1 then
+        lines[#lines + 1] = text.compile(fragments)
+        fragments = {}
+      end
+      fragments[#fragments + 1] = plain and part or { part, fragment[2] }
+    end
+  end
+  if #fragments > 0 then
+    lines[#lines + 1] = text.compile(fragments)
+  end
+  return lines
+end
+
+local function option(label, selected, left)
+  if selected then
+    return { "[" .. label .. "]", "DevonAccent" }
+  end
+  return { left and (" " .. label .. " ") or ("  " .. label), "DevonMuted" }
+end
+
+local function document(presentation, choice)
+  local lines = message_lines(presentation.message)
+  local left = option(presentation.cancel_label, choice == "cancel", true)
+  local right = option(presentation.confirm_label, choice == "confirm")
+  lines[#lines + 1] = text.compile({ left, "  ", right })
+  local column = choice == "cancel" and 0 or #left[1] + 2
+  return { lines = lines }, column
+end
+
+local function geometry(opts, presentation, doc)
+  local width = opts.width
+  if width == nil or width == "auto" then
+    local title = presentation.title
+    local natural_width =
+      text.display_width(text.compile(type(title) == "string" and { title } or title).text)
+    for _, line in ipairs(doc.lines) do
+      natural_width = math.max(natural_width, text.display_width(line.text))
+    end
+    width = { cells = natural_width + 2 * (opts.padding or 1), min = 40, max = 80 }
+  end
+  local config = vim.tbl_extend("force", opts, { title = presentation.title, width = width })
+  local area = style.popup_opts(config, opts.setup_opts)
+  local padding = math.min(area.padding, math.max(0, math.floor((area.inner_width - 1) / 2)))
+  if opts.height == nil or opts.height == "auto" then
+    local usable_width = math.max(1, area.inner_width - padding)
+    local height = 0
+    for _, line in ipairs(doc.lines) do
+      height = height + math.max(1, math.ceil(text.display_width(line.text) / usable_width))
+    end
+    local edges = style.border_edges(area.border)
+    if edges.top == 0 and edges.bottom == 0 then
+      height = height + 1
+    end
+    config.height = height
+  end
+  return config, padding
+end
+
+function Confirm:_owns_buffer()
+  return self.winid ~= nil
+    and self.float:is_open()
+    and api.nvim_win_get_buf(self.winid) == self.bufnr
+end
+
+function Confirm:is_open()
+  return self.phase == "open"
+    and not self.cancel_requested
+    and (vim.in_fast_event() or self:_owns_buffer())
+end
+
+function Confirm:_authorized()
+  if self.cancel_requested or (self.token and self.token:is_cancelled()) then
+    return false
+  end
+  if not self.binding then
+    return true
+  end
+  local binding = self.binding
+  local present, visible = binding.widget:_membership(binding.id)
+  return present and (visible or not binding.cancel_on_hidden)
+end
+
+function Confirm:_dispose()
+  self.finish_delivery.cancel()
+  self.updates.cancel()
+  guard.unregister_instance(self.registry)
+  self.registry = nil
+  if self.augroup then
+    pcall(api.nvim_del_augroup_by_id, self.augroup)
+    self.augroup = nil
+  end
+  local failure
+  for _, unsubscribe in ipairs(self.unsubs) do
+    local ok, err = pcall(unsubscribe)
+    if not ok and not failure then
+      failure = { err = err }
+    end
+  end
+  self.unsubs = {}
+  if self.float then
+    self.float:destroy()
+  end
+  if self.bufnr then
+    buf.destroy(self.bufnr)
+  end
+  self.binding, self.token, self.float = nil, nil, nil
+  return failure
+end
+
+function Confirm:_finish(accepted, external)
+  if self.phase ~= "open" then
+    return
+  end
+  if external then
+    self.native_closed = true
+    self.cancel_requested = true
+  end
+  self.finish_delivery.run(accepted)
+end
+
+function Confirm:_settle(accepted)
+  local external = self.native_closed
+  if self.float and not self.float:is_open() and not external then
+    self.float:_reconcile_modal_close()
+    return
+  end
+  self.phase = "finishing"
+  local owns_buffer = self:_owns_buffer()
+  local confirmed = accepted ~= nil
+    and accepted == self.requested_presentation
+    and accepted == self.presentation
+    and self.choice == "confirm"
+    and not self.cancel_requested
+    and owns_buffer
+  local focused = owns_buffer and api.nvim_get_current_win() == self.winid
+  local failure = self:_dispose()
+  -- Owner closure can suppress WinClosed or occur during modal teardown.
+  confirmed = confirmed and api.nvim_win_is_valid(self.opts.owner_win)
+  local origin = self.origin
+  if
+    origin.insert
+    and api.nvim_get_current_win() == origin.winid
+    and (focused or (external and self.native_focus))
+  then
+    vim.cmd.startinsert()
+  end
+  self.phase = "closed"
+  self.events.finish(confirmed and "confirm" or "cancel", confirmed)
+  if failure then
+    error(failure.err, 0)
+  end
+end
+
+function Confirm:cancel()
+  if self.phase ~= "open" and self.phase ~= "opening" then
+    return
+  end
+  self.cancel_requested = true
+  self:_finish()
+end
+
+Confirm.close = Confirm.cancel
+
+function Confirm:_focus_choice(row, column)
+  if self:_owns_buffer() then
+    api.nvim_win_set_cursor(self.winid, { row, column })
+  end
+end
+
+function Confirm:_render(doc, padding)
+  render.apply(self.bufnr, self.ns, doc, { padding = padding, highlights = self.opts.highlights })
+end
+
+function Confirm:_select(choice)
+  local presentation = self.presentation
+  if self.choice == choice or presentation ~= self.requested_presentation or not self:is_open() then
+    return
+  end
+  local doc, column = document(presentation, choice)
+  self:_render(doc, self.padding)
+  if
+    self:is_open()
+    and self.presentation == presentation
+    and self.requested_presentation == presentation
+  then
+    self.choice = choice
+    self:_focus_choice(#doc.lines, column + self.padding)
+    self.events.emit("select", function()
+      return self:is_open() and self.choice == choice
+    end, choice)
+  end
+end
+
+function Confirm:_apply_update(presentation)
+  if not self:is_open() or self.presentation == presentation then
+    return
+  end
+  local doc, column = document(presentation, "cancel")
+  local config, padding = geometry(self.opts, presentation, doc)
+  self:_render(doc, padding)
+  if not self:is_open() then
+    return
+  end
+  local changed = self.choice ~= "cancel"
+  self.presentation, self.choice, self.padding = presentation, "cancel", padding
+  self.float:update({ title = config.title, width = config.width, height = config.height })
+  if self:is_open() then
+    self:_focus_choice(#doc.lines, column + padding)
+    if changed then
+      self.events.emit("select", function()
+        return self:is_open() and self.choice == "cancel"
+      end, "cancel")
+    end
+  end
+end
+
+function Confirm:update(patch)
+  vim.validate("confirm update", patch, "table")
+  validate_presentation(patch, true)
+  if self.phase ~= "open" or self.cancel_requested then
+    return
+  end
+  local presentation = vim.tbl_extend("force", self.requested_presentation, {
+    title = vim.deepcopy(patch.title),
+    message = vim.deepcopy(patch.message),
+    cancel_label = patch.cancel_label and text.normalize(patch.cancel_label),
+    confirm_label = patch.confirm_label and text.normalize(patch.confirm_label),
+  })
+  -- Publish the requested wording before its draw can be overtaken by Enter.
+  if not vim.deep_equal(self.requested_presentation, presentation) then
+    self.requested_presentation = presentation
+  end
+  self.updates.push(self.requested_presentation)
+end
+
+function Confirm:_bind_keys()
+  local function map(keys, desc, action)
+    for _, key in ipairs(keys) do
+      vim.keymap.set("n", key, function()
+        if api.nvim_get_current_win() == self.winid and self:is_open() then
+          action()
+        end
+      end, { buffer = self.bufnr, silent = true, desc = desc })
+    end
+  end
+  map({ "h", "<Left>" }, "Select Cancel", function()
+    self:_select("cancel")
+  end)
+  map({ "l", "<Right>" }, "Select Confirm", function()
+    self:_select("confirm")
+  end)
+  map({ "<Tab>", "<S-Tab>" }, "Switch confirmation choice", function()
+    self:_select(self.choice == "cancel" and "confirm" or "cancel")
+  end)
+  map({ "<CR>" }, "Accept confirmation choice", function()
+    local accepted = self.choice == "confirm" and self.presentation or nil
+    if accepted ~= self.requested_presentation or not self:_authorized() then
+      accepted = nil
+    end
+    if self:is_open() then
+      self:_finish(accepted)
+    end
+  end)
+  map({ "<Esc>", "q" }, "Cancel confirmation", function()
+    self:cancel()
+  end)
+end
+
+function Confirm:_watch()
+  self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.bufnr, { clear = true })
+  api.nvim_create_autocmd("BufWinLeave", {
+    group = self.augroup,
+    buffer = self.bufnr,
+    callback = function()
+      vim.schedule(function()
+        if self.phase == "open" and not self:_owns_buffer() then
+          self:cancel()
+        end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("WinClosed", {
+    group = self.augroup,
+    pattern = tostring(self.opts.owner_win),
+    once = true,
+    callback = function()
+      self.cancel_requested = true
+      vim.schedule(function()
+        self:_finish()
+      end)
+    end,
+  })
+end
+
+---@param opts DevonConfirmOpts
+---@param done fun(confirmed: boolean)
+---@return DevonConfirmHandle
+function M.open(opts, done)
+  assert(not vim.in_fast_event(), "confirm.open requires the main loop")
+  local win_opts = validate(opts, done)
+  win_opts.win_opts = { wrap = true, scrolloff = 0 }
+  local events = guard._modal_events({ "select", "confirm", "cancel", "close" }, done)
+  local self = setmetatable({
+    phase = "opening",
+    origin = { winid = api.nvim_get_current_win(), insert = fn.mode() == "i" },
+    token = opts.cancel_on,
+    binding = opts.bind and vim.tbl_extend("force", {}, opts.bind),
+    choice = "cancel",
+    presentation = {
+      title = vim.deepcopy(opts.title),
+      message = vim.deepcopy(opts.message),
+      cancel_label = text.normalize(opts.cancel_label or "Cancel"),
+      confirm_label = text.normalize(opts.confirm_label or "Confirm"),
+    },
+    opts = win_opts,
+    events = events,
+    on = events.on,
+    unsubs = {},
+  }, Confirm)
+  self.requested_presentation = self.presentation
+  self.updates = guard._ordered_updates(function(presentation)
+    self:_apply_update(presentation)
+  end)
+  self.finish_delivery = guard._outside_textlock(function(accepted)
+    self:_settle(accepted)
+  end)
+  if not self:_authorized() then
+    self.phase = "open"
+    self:_finish()
+    return self
+  end
+  local doc, column = document(self.presentation, self.choice)
+  local config, padding = geometry(win_opts, self.presentation, doc)
+  self.padding = padding
+
+  local ok, err = pcall(function()
+    self.registry = guard.register_instance({
+      client = opts.client,
+      owned_scratch = true,
+      destroy = function()
+        self:cancel()
+      end,
+    })
+    self.bufnr =
+      buf.create_scratch({ role = "confirm", attachment = "owned_display", client = opts.client })
+    self.ns = api.nvim_create_namespace("devon.confirm")
+    buf.attach(self.bufnr, "owned_display", { ns = self.ns })
+    self:_render(doc, padding)
+    config.bufnr = self.bufnr
+    config.attachment = "owned_display"
+    config.on_close = function(focused)
+      self.native_focus = focused
+      self:_finish(nil, true)
+    end
+    self.float = win.popup(config)
+    self.winid = assert(self.float:open(), "the confirmation does not fit")
+    assert(self:_owns_buffer(), "confirmation buffer was replaced while opening")
+    self.float:_watch_modal_close(self.bufnr, function()
+      self:cancel()
+    end)
+    if api.nvim_get_current_win() == self.winid then
+      vim.cmd.stopinsert()
+    end
+    self:_focus_choice(#doc.lines, column + padding)
+    self:_watch()
+    self:_bind_keys()
+    if self.token then
+      self.unsubs[#self.unsubs + 1] = self.token:on_cancel(function()
+        self:cancel()
+      end)
+    end
+    if self.binding then
+      self.unsubs[#self.unsubs + 1] = self.binding.widget:_on_model_change(function()
+        if (self.phase == "opening" or self.phase == "open") and not self:_authorized() then
+          self:cancel()
+        end
+      end)
+    end
+  end)
+  if not ok then
+    self.phase = "closed"
+    pcall(self._dispose, self)
+    error(err, 0)
+  end
+  self.phase = "open"
+  if not self:_authorized() then
+    self:_finish()
+  end
+  return self
+end
+
+return M
