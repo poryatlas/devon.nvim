@@ -2,6 +2,7 @@ local buf = require("devon.buf")
 local chrome = require("devon.chrome")
 local guard = require("devon.guard")
 local style = require("devon.style")
+local theme = require("devon.theme")
 local win = require("devon.win")
 
 local api, fn = vim.api, vim.fn
@@ -14,6 +15,9 @@ Layout.__index = Layout
 ---@class DevonPaneHandle: DevonPane
 local Pane = {}
 Pane.__index = Pane
+
+local Lease = {}
+Lease.__index = Lease
 
 local orientations = { horizontal = 1, vertical = 2, single = 3 }
 local positions = { left = "width", right = "width", above = "height", below = "height" }
@@ -107,6 +111,7 @@ local function validate_widget(widget)
     end
     optional(widget.on_resize, "function", "widget.on_resize")
     optional(widget.selection_source, "function", "widget.selection_source")
+    optional(widget._can_attach, "function", "widget._can_attach")
   end
 end
 
@@ -184,7 +189,9 @@ local function validate_spec(spec)
 end
 
 local function pane_role(pane)
-  return pane.attachment == "borrowed_readonly" and "code" or pane.opts.role
+  return pane.attachment == "borrowed_readonly" and "code"
+    or (pane.win and pane.win.role)
+    or pane.opts.role
 end
 
 local function editor_rect(tab)
@@ -476,22 +483,66 @@ local function attempt(errors, work, ...)
   end
 end
 
-local function detach(pane, errors)
-  local binding = pane.binding
-  pane.binding = nil
-  if not binding then
+local function right_chrome(pane)
+  local base = pane.slots.right
+  local extra = pane.binding and pane.binding.right
+  if not extra or #extra == 0 then
+    return base
+  end
+  if type(base) == "string" then
+    base = base == "" and {} or { base }
+  end
+  if not base or #base == 0 then
+    return extra
+  end
+  local fragments = vim.list_extend({}, base)
+  fragments[#fragments + 1] = { theme.resolve_icons(pane.opts.icons).hint_sep, "DevonDim" }
+  return vim.list_extend(fragments, extra)
+end
+
+local function context_is_live(pane, ctx)
+  local id = live_window(pane)
+  return id ~= nil
+    and id == ctx.winid
+    and api.nvim_win_get_buf(id) == ctx.bufnr
+    and pane.win.attachment == ctx.attachment
+    and pane.win.role == ctx.role
+end
+
+local function update_right(pane, binding)
+  if context_is_live(pane, binding.ctx) then
+    binding.right_applied = binding.right ~= nil and #binding.right > 0
+    pane.right_dirty = nil
+    pane.win:set_chrome("right", right_chrome(pane))
+  end
+end
+
+local function detach(pane, errors, binding)
+  binding = binding or pane.binding
+  if not binding or not rawequal(pane.binding, binding) then
     return
+  end
+  pane.binding = nil
+  if binding.right_applied and pane.win then
+    if context_is_live(pane, binding.ctx) then
+      attempt(errors, pane.win.set_chrome, pane.win, "right", pane.slots.right)
+    else
+      -- The next managed binding starts with base chrome. Leave the native
+      -- successor's current chrome alone.
+      pane.win.chrome_slots.right = pane.slots.right
+      pane.right_dirty = true
+    end
   end
   if binding.actions then
     attempt(errors, binding.actions.detach, binding.actions)
   end
   attempt(errors, binding.dispose.cancel, binding.dispose)
   if binding.widget then
-    attempt(errors, binding.widget.detach, binding.widget)
+    attempt(errors, binding.widget.detach, binding.widget, binding.ctx)
   end
 end
 
-local function sync_live_buffer(pane)
+local function sync_live_buffer(pane, check_attachment)
   if not pane.winid then
     return true
   end
@@ -501,35 +552,191 @@ local function sync_live_buffer(pane)
   end
 
   local handle = pane.win
-  handle:_sync_buffer()
-  if live_window(pane) ~= id or api.nvim_win_get_buf(id) ~= handle:bufnr() then
+  handle:_sync_buffer(check_attachment)
+  if pane.win ~= handle or live_window(pane) ~= id or api.nvim_win_get_buf(id) ~= handle._bufnr then
     return false
   end
-  pane.bufnr, pane.attachment = handle:bufnr(), handle.attachment
+  pane.bufnr, pane.attachment = handle._bufnr, handle.attachment
   return true
+end
+
+local function attachment_info(pane)
+  local id = live_window(pane)
+  if id then
+    local actual = api.nvim_win_get_buf(id)
+    local record = buf.record(actual)
+    if actual ~= pane.win._bufnr or (record and record.mode == "borrowed_readonly") then
+      return { bufnr = actual, attachment = "borrowed_readonly", role = "code" }
+    end
+    return { bufnr = actual, attachment = pane.win.attachment, role = pane.win.role }
+  end
+  return { bufnr = pane.bufnr, attachment = pane.attachment, role = pane_role(pane) }
+end
+
+local function can_attach(widget, info, releasing_writer)
+  if widget and widget._can_attach then
+    if releasing_writer then
+      return widget._can_attach(info, releasing_writer)
+    end
+    return widget._can_attach(info)
+  end
+  return true
+end
+
+local function is_display(attachment)
+  return attachment == "owned_display" or attachment == "lent_display"
+end
+
+local function takeover_window(layout, pane, allow_hidden)
+  local id = live_window(pane)
+  if
+    layout.state == "open"
+    and not layout.plan_closed
+    and not layout.destroy_requested
+    and id
+    and (allow_hidden or not api.nvim_win_get_config(id).hide)
+  then
+    return id
+  end
+end
+
+local function lease_is_live(lease)
+  local layout, pane = lease.layout, lease.pane
+  return rawequal(pane.lease, lease)
+    and pane.win == lease.window
+    and takeover_window(layout, pane, lease.hidden_at_release) == lease.winid
+end
+
+local function lease_has_binding(lease, bufnr, attachment)
+  local pane = lease.pane
+  return lease_is_live(lease)
+    and sync_live_buffer(pane, true)
+    and lease_is_live(lease)
+    and pane.bufnr == bufnr
+    and pane.attachment == attachment
+    and pane_role(pane) ~= "code"
+end
+
+local function can_restore_widget(lease, binding)
+  local widget = lease.orig_widget
+  if not widget then
+    return true
+  end
+  local compatible, token = can_attach(widget, attachment_info(lease.pane))
+  if compatible == false then
+    return false
+  end
+  local record = buf.record(lease.orig_bufnr)
+  if lease.orig_attachment == "owned_display" then
+    if not record or not record.owned or record.mode ~= "owned_display" then
+      return false
+    end
+  elseif record and (record.owned or (record.mode and record.mode ~= "lent_display")) then
+    return false
+  end
+  if binding then
+    token = binding.writer_token
+  end
+  local writer = record and record.writer_token
+  return (not record or next(record.borrow_tokens) == nil)
+    and ((not binding and not writer) or rawequal(writer, token)),
+    writer
+end
+
+local function dispose_lease(lease, errors)
+  if lease.disposed then
+    return
+  end
+  lease.disposed = true
+  if api.nvim_buf_is_valid(lease.temp_bufnr) then
+    attempt(errors, buf.destroy, lease.temp_bufnr)
+  end
+  if not lease.release_result and lease.on_lost then
+    attempt(errors, lease.on_lost)
+  end
+end
+
+local function settle_lease(lease, restored, errors, pending, keep_widget)
+  if lease.released then
+    return
+  end
+  lease.released, lease.release_result = true, restored
+  local pane = lease.pane
+  if rawequal(pane.lease, lease) then
+    local binding = pane.binding
+    pane.lease = nil
+    pane.views[lease.temp_bufnr] = nil
+    if restored or keep_widget then
+      pane.views[lease.orig_bufnr] = lease.orig_view
+      if pane.suspended_widget == lease.orig_widget then
+        pane.suspended_widget = nil
+      end
+      pane.binding_suspended = lease.was_suspended
+      if binding and rawequal(binding.lease, lease) then
+        binding.lease, binding.writer_token = nil, nil
+      end
+    else
+      pane.binding_suspended = true
+      if lease.orig_widget then
+        lease.layout.suspended_widgets[lease.orig_widget] = true
+      end
+      if lease.phase == "restoring" and pane.widget == lease.orig_widget then
+        pane.widget = nil
+      end
+      if binding and rawequal(binding.lease, lease) then
+        detach(pane, errors, binding)
+      end
+    end
+  end
+
+  if pending then
+    pending[#pending + 1] = lease
+  else
+    dispose_lease(lease, errors)
+  end
+end
+
+local function finish_losses(pending, errors)
+  for _, lease in ipairs(pending) do
+    dispose_lease(lease, errors)
+  end
 end
 
 local function binding_matches(pane, binding)
   return binding
     and binding.ctx.bufnr == pane.bufnr
     and binding.ctx.winid == pane.winid
-    and binding.attachment == pane.attachment
+    and binding.ctx.attachment == pane.attachment
+    and binding.ctx.role == pane_role(pane)
     and binding.widget == pane.widget
 end
 
-local function attach(self, pane)
+local function attach(self, pane, lease, retained_writer)
   pane.attachment_gen = pane.attachment_gen + 1
   local dispose = guard.token()
+  local widget = pane.widget
+  local binding = { dispose = dispose, lease = lease }
+
   local ctx = {
     pane = pane.name,
     bufnr = pane.bufnr,
     winid = pane.winid,
+    attachment = pane.attachment,
+    role = pane_role(pane),
     generation = pane.attachment_gen,
     on_dispose = function(callback)
       return dispose:on_cancel(callback)
     end,
+    _set_right_chrome = function(fragments)
+      if rawequal(pane.binding, binding) then
+        binding.right = fragments
+        if not binding.attaching and not binding.lease then
+          update_right(pane, binding)
+        end
+      end
+    end,
   }
-  local binding = { ctx = ctx, dispose = dispose, attachment = pane.attachment }
+  binding.ctx = ctx
   pane.binding = binding
 
   if pane.attachment == "borrowed_readonly" then
@@ -541,49 +748,70 @@ local function attach(self, pane)
     end
   end
 
-  local widget = pane.widget
   if widget then
     binding.widget = widget
     binding.attaching = true
-    local ok, err = pcall(widget.attach, widget, ctx)
+    local ok, err, writer = buf._attach_widget(widget, ctx, lease and not retained_writer)
     binding.attaching = nil
     if not ok then
       error(err, 0)
     end
+    if lease then
+      binding.writer_token = retained_writer or writer
+    end
   end
-  if
-    pane.binding ~= binding
-    or self.plan_closed
-    or self.destroy_requested
-    or not sync_live_buffer(pane)
-  then
-    return true
+
+  local function can_finish()
+    if not rawequal(pane.binding, binding) or self.plan_closed or self.destroy_requested then
+      return false
+    end
+    if lease then
+      return lease_has_binding(lease, ctx.bufnr, ctx.attachment) and rawequal(pane.binding, binding)
+    end
+    return sync_live_buffer(pane) and rawequal(pane.binding, binding)
   end
-  if not binding_matches(pane, binding) then
+
+  local function binding_is_eligible()
+    return binding_matches(pane, binding) and (not lease or can_restore_widget(lease, binding))
+  end
+
+  if not can_finish() then
+    return lease == nil
+  end
+  if not binding_is_eligible() then
     return false
   end
 
-  if ctx.winid and (#self.close_specs > 0 or #pane.actions > 0) then
-    local specs = vim.list_extend(vim.list_extend({}, self.close_specs), pane.actions)
-    local source = widget and widget.selection_source and widget:selection_source()
-    if
-      pane.binding ~= binding
-      or self.plan_closed
-      or self.destroy_requested
-      or not sync_live_buffer(pane)
-    then
-      return true
+  local has_actions = ctx.winid and (#self.close_specs > 0 or #pane.actions > 0)
+  local source
+  if has_actions and widget and widget.selection_source then
+    source = widget:selection_source()
+    if not can_finish() then
+      return lease == nil
     end
-    if not binding_matches(pane, binding) then
+    if not binding_is_eligible() then
       return false
     end
+  end
+
+  -- Keep actions suspended until the restoration callback returns and the
+  -- original widget's writer eligibility has been verified again.
+  if lease and self.on_pane_rebind then
+    self.on_pane_rebind(pane.name, ctx.winid)
+    if not can_finish() or not binding_is_eligible() then
+      return false
+    end
+  end
+
+  if has_actions then
+    local specs = vim.list_extend(vim.list_extend({}, self.close_specs), pane.actions)
     binding.actions = require("devon.actions").attach(ctx.bufnr, specs, {
       winid = ctx.winid,
       pane = pane.name,
       widget = widget,
       layout = self,
       source = source,
-      role = pane_role(pane),
+      role = ctx.role,
       help_key = pane.opts.help_key,
       setup_opts = self.setup_opts,
       client = self.client,
@@ -591,13 +819,37 @@ local function attach(self, pane)
       highlights = pane.opts.highlights,
     })
   end
-  if self.on_pane_rebind then
+  if not lease and self.on_pane_rebind then
     self.on_pane_rebind(pane.name, ctx.winid)
+  end
+  if
+    not lease
+    and (binding.right or (pane.right_dirty and ctx.role ~= "code"))
+    and rawequal(pane.binding, binding)
+  then
+    update_right(pane, binding)
   end
   return true
 end
 
 local function rebind(self, pane, resized)
+  local lease = pane.lease
+  if lease then
+    if lease.phase == "active" then
+      local ok, current = pcall(lease_has_binding, lease, lease.temp_bufnr, "owned_editable")
+      if not ok or not current then
+        local errors = ok and {} or { current }
+        settle_lease(lease, false, errors)
+        if errors[1] then
+          error(errors[1], 0)
+        end
+      end
+    end
+    return
+  end
+  if pane.binding_suspended then
+    return
+  end
   local binding = pane.binding
   if (binding and binding.attaching) or not sync_live_buffer(pane) then
     return
@@ -630,6 +882,8 @@ local function rebind(self, pane, resized)
       self.relayout_gen ~= generation
       or self.plan_closed
       or self.destroy_requested
+      or pane.lease
+      or pane.binding_suspended
       or pane.binding
       or not sync_live_buffer(pane)
     then
@@ -643,7 +897,12 @@ local function rebind(self, pane, resized)
     assert(not bindings[key], "widget repeatedly changes its pane binding")
     bindings[key], attempted[widget] = true, bindings
     if attach(self, pane) then
-      if self.relayout_gen == generation then
+      if
+        self.relayout_gen == generation
+        and not pane.lease
+        and not pane.binding_suspended
+        and binding_matches(pane, pane.binding)
+      then
         restore_view(pane)
       end
       return
@@ -681,7 +940,11 @@ local function make_window(self, pane)
             rebind(self, pane, false)
           end
         end
-        if self.plan_closed ~= nil or not pane.binding or pane.binding.attaching then
+        if
+          self.plan_closed ~= nil
+          or (not pane.binding and not pane.lease)
+          or (pane.binding and pane.binding.attaching)
+        then
           -- The current layout transition finishes disposing or attaching the widget.
           vim.schedule(refresh)
         else
@@ -710,8 +973,46 @@ local function left_chrome(self, pane, orientation)
   return left
 end
 
-local function close_native(self, pane, errors)
+local function take_close_snapshot(pane)
+  local lease = pane.lease
+  if not lease then
+    return
+  end
+  local id = live_window(pane)
+  if lease.phase ~= "active" or pane.winid ~= lease.winid or pane.win ~= lease.window then
+    return lease, false
+  end
+  if not id then
+    -- A non-nested host close can suppress WinClosed. The native window is
+    -- already gone, but the same pane still records its last managed binding.
+    return lease,
+      not valid_win(lease.winid)
+        and pane.bufnr == lease.temp_bufnr
+        and pane.attachment == "owned_editable"
+  end
+  local current = attachment_info(pane)
+  pane.bufnr, pane.attachment = current.bufnr, current.attachment
+  return lease, current.bufnr == lease.temp_bufnr and current.attachment == "owned_editable"
+end
+
+local function close_lease(lease, keep, errors, pending)
+  if not lease or not rawequal(lease.pane.lease, lease) then
+    return
+  end
+  local pane = lease.pane
+  if pane.bufnr == lease.temp_bufnr then
+    pane.bufnr, pane.attachment = lease.orig_bufnr, lease.orig_attachment
+  end
+  if keep and not pane.widget then
+    pane.widget = lease.orig_widget
+  end
+  settle_lease(lease, false, errors, pending, keep)
+end
+
+local function close_native(self, pane, errors, pending)
   local handle = pane.win
+  local generation = self.relayout_gen
+  local lease, keep = take_close_snapshot(pane)
   if handle then
     local id = handle:winid()
     if id then
@@ -722,10 +1023,18 @@ local function close_native(self, pane, errors)
       self.expected_winids[id] = nil
     end
   end
+  if pane.win ~= handle or self.relayout_gen ~= generation then
+    return
+  end
   pane.winid, pane.is_visible, pane.geometry = nil, false, nil
+  if lease and handle and not handle:winid() then
+    pane.win = nil
+    attempt(errors, handle.destroy, handle)
+  end
+  close_lease(lease, keep, errors, pending)
 end
 
-local function apply_plan(self, plan, orientation, rebuild)
+local function apply_plan(self, plan, orientation, rebuild, losses)
   local errors = {}
   local generation = self.relayout_gen
   local wanted = {}
@@ -737,7 +1046,7 @@ local function apply_plan(self, plan, orientation, rebuild)
     save_view(pane)
     if pane.winid and rebuild and pane.winid ~= plan[1].opts.win then
       detach(pane, errors)
-      close_native(self, pane, errors)
+      close_native(self, pane, errors, losses)
     end
     if self.relayout_gen ~= generation or self.plan_closed or self.destroy_requested then
       return false
@@ -811,7 +1120,7 @@ local function apply_plan(self, plan, orientation, rebuild)
     local pane = self.panes[name]
     if pane.winid and not wanted[name] then
       detach(pane, errors)
-      close_native(self, pane, errors)
+      close_native(self, pane, errors, losses)
     end
     if self.relayout_gen ~= generation or self.plan_closed or self.destroy_requested then
       return false
@@ -882,8 +1191,9 @@ local function relayout(self, active, resized)
     and orientation ~= self.orientation_actual
     and not member(self, rect.anchor)
   self.plan_closed = false
+  local losses, errors = {}, {}
   local ok, applied = pcall(function()
-    if not apply_plan(self, plan, orientation, rebuild) or not plan_is_live(self, plan) then
+    if not apply_plan(self, plan, orientation, rebuild, losses) or not plan_is_live(self, plan) then
       return false
     end
     self.orientation_actual = orientation
@@ -898,15 +1208,22 @@ local function relayout(self, active, resized)
     end
     return self.state == "open" and not self.destroy_requested and plan_is_live(self, plan)
   end)
-  if self.state ~= "open" or self.relayout_gen ~= generation then
+  local committed = self.state == "open" and self.relayout_gen == generation and ok and applied
+  if self.state == "open" and self.relayout_gen == generation then
+    if committed then
+      self.plan_closed = nil
+    else
+      self.orientation_actual = previous
+      attempt(errors, self.close, self)
+    end
+  end
+  finish_losses(losses, errors)
+  if errors[1] then
+    error(errors[1], 0)
+  end
+  if not committed or self.state ~= "open" or self.relayout_gen ~= generation then
     return false
   end
-  if not ok or not applied then
-    self.orientation_actual = previous
-    self:close()
-    return false
-  end
-  self.plan_closed = nil
   emit_orientation(self, previous)
   return self.state == "open" and self.relayout_gen == generation
 end
@@ -1025,9 +1342,10 @@ local function external_close(self, closed)
   self.in_win_closed = true
   self.relayout_gen = self.relayout_gen + 1
   local closing_gen = self.relayout_gen
-  local errors, retiring, handles = {}, {}, {}
+  local errors, retiring, handles, losses = {}, {}, {}, {}
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
+    local lease, keep = take_close_snapshot(pane)
     local id, handle = pane.winid, pane.win
     if id and id ~= closed and valid_win(id) then
       local entry = hand_back_entry(self, pane, id)
@@ -1039,6 +1357,7 @@ local function external_close(self, closed)
     elseif handle then
       handles[#handles + 1] = handle
     end
+    close_lease(lease, keep, errors, losses)
   end
   close_bindings(self, errors)
   for _, name in ipairs(self.pane_order) do
@@ -1052,6 +1371,7 @@ local function external_close(self, closed)
   end
   self.in_win_closed = nil
   vim.schedule(function()
+    local loss_errors = {}
     for _, entry in ipairs(retiring) do
       retire(self, entry)
     end
@@ -1059,8 +1379,12 @@ local function external_close(self, closed)
     for _, handle in ipairs(handles) do
       pcall(handle.destroy, handle)
     end
+    finish_losses(losses, loss_errors)
     if self.destroy_requested then
-      self:destroy()
+      attempt(loss_errors, self.destroy, self)
+    end
+    if loss_errors[1] then
+      error(loss_errors[1], 0)
     end
   end)
   if errors[1] then
@@ -1142,7 +1466,7 @@ local function watch_layout(self)
 end
 
 local function close_layout(self, notify)
-  local errors = {}
+  local errors, losses = {}, {}
   local external = self.plan_closed == true
   self.state = "closing"
   self.plan_closed = nil
@@ -1166,16 +1490,19 @@ local function close_layout(self, notify)
       and ordinary(id)
       and #ordinary_windows(api.nvim_win_get_tabpage(id)) == 1
     then
+      local lease, keep = take_close_snapshot(pane)
       attempt(errors, hand_back, hand_back_entry(self, pane, id))
       pcall(handle.destroy, handle)
       pane.win = nil
       pane.winid, pane.is_visible, pane.geometry = nil, false, nil
+      close_lease(lease, keep, errors, losses)
     else
-      close_native(self, pane, errors)
+      close_native(self, pane, errors, losses)
     end
   end
   self.expected_winids = {}
   self.state = "closed"
+  finish_losses(losses, errors)
   if notify and self.on_close then
     attempt(errors, self.on_close)
   end
@@ -1279,6 +1606,12 @@ function Layout:destroy()
   for _, entry in pairs(self.retiring_windows) do
     retire(self, entry)
   end
+  local function destroy_widget(widget)
+    if widget and not self.widget_destroyed[widget] then
+      self.widget_destroyed[widget] = true
+      attempt(errors, widget.destroy, widget)
+    end
+  end
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
     detach(pane, errors)
@@ -1286,12 +1619,14 @@ function Layout:destroy()
       attempt(errors, pane.win.destroy, pane.win)
       pane.win = nil
     end
-    if pane.widget and not self.widget_destroyed[pane.widget] then
-      self.widget_destroyed[pane.widget] = true
-      attempt(errors, pane.widget.destroy, pane.widget)
-    end
-    pane.widget, pane.winid, pane.is_visible = nil, nil, false
+    destroy_widget(pane.widget)
+    destroy_widget(pane.suspended_widget)
+    pane.widget, pane.suspended_widget, pane.winid, pane.is_visible = nil, nil, nil, false
   end
+  for widget in pairs(self.suspended_widgets) do
+    destroy_widget(widget)
+  end
+  self.suspended_widgets = {}
   local deletion_error, remaining
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
@@ -1410,6 +1745,206 @@ function Pane:is_visible()
   return self:winid() ~= nil
 end
 
+local function restore_original(lease)
+  local layout, pane = lease.layout, lease.pane
+  local function original_is_live()
+    return lease_has_binding(lease, lease.orig_bufnr, lease.orig_attachment)
+  end
+  if not original_is_live() then
+    return false
+  end
+  local eligible, retained_writer = can_restore_widget(lease)
+  if not eligible then
+    return false
+  end
+  if pane.binding or pane.widget or not original_is_live() then
+    return false
+  end
+
+  local binding
+  if not lease.was_suspended then
+    pane.widget = lease.orig_widget
+    if not attach(layout, pane, lease, retained_writer) then
+      return false
+    end
+    binding = pane.binding
+    if
+      not binding
+      or not rawequal(binding.lease, lease)
+      or not original_is_live()
+      or not rawequal(pane.binding, binding)
+      or not binding_matches(pane, binding)
+    then
+      return false
+    end
+    if binding.right then
+      update_right(pane, binding)
+    end
+  end
+  if
+    not original_is_live()
+    or not rawequal(pane.binding, binding)
+    or (binding and not binding_matches(pane, binding))
+    or not can_restore_widget(lease, binding)
+  then
+    return false
+  end
+  api.nvim_win_call(lease.winid, function()
+    fn.winrestview(lease.orig_view)
+  end)
+  return true
+end
+
+local function finish_takeover(lease, try_restore, errors)
+  if not lease.released then
+    local restored = false
+    if try_restore then
+      lease.phase = "restoring"
+      local ok, result = pcall(restore_original, lease)
+      restored = ok and result
+    end
+    settle_lease(lease, restored and not lease.hidden_at_release, errors, nil, restored)
+  elseif not lease.disposed and not lease.layout.in_win_closed then
+    -- A WinClosed nested in the swap may have queued retirement of this pane
+    -- if its sibling closed. Finish that teardown before delivering the loss.
+    local entry = lease.layout.retiring_windows[lease.winid]
+    if entry and entry.handle == lease.window then
+      attempt(errors, retire, lease.layout, entry)
+    end
+    if not valid_win(lease.winid) or api.nvim_win_get_buf(lease.winid) ~= lease.temp_bufnr then
+      dispose_lease(lease, errors)
+    end
+  end
+  return lease.release_result
+end
+
+function Lease:release()
+  if self.released then
+    return self.release_result
+  end
+  if self.phase ~= "active" then
+    return false
+  end
+  local errors = {}
+  local owned = false
+  if valid_win(self.winid) then
+    self.phase = "releasing"
+    -- Restore a hidden pane in place but report the prompt's loss of visibility.
+    self.hidden_at_release = api.nvim_win_get_config(self.winid).hide
+    local ok, current = pcall(lease_has_binding, self, self.temp_bufnr, "owned_editable")
+    owned = ok and current
+    if owned then
+      -- Even a refusal or error can leave the verified original displayed.
+      pcall(
+        self.window.set_buf,
+        self.window,
+        self.orig_bufnr,
+        { attachment = self.orig_attachment }
+      )
+    end
+  elseif rawequal(self.pane.lease, self) then
+    attempt(errors, external_close, self.layout, self.winid)
+  end
+  local restored = finish_takeover(self, owned, errors)
+  if errors[1] then
+    error(errors[1], 0)
+  end
+  return restored
+end
+
+-- Safe for the prompt to query while validating pending input.
+function Lease:is_current()
+  return self.phase == "active"
+    and lease_is_live(self)
+    and self.window.attachment == "owned_editable"
+    and self.window.role ~= "code"
+    and api.nvim_win_get_buf(self.winid) == self.temp_bufnr
+end
+
+-- make_binding() returns a fresh owned_editable scratch bufnr. Once returned
+-- to the layout, the lease owns its disposal. on_lost() takes no arguments.
+function Pane:_takeover(make_binding, on_lost)
+  vim.validate("make_binding", make_binding, "function")
+  optional(on_lost, "function", "on_lost")
+  local layout, pane = self._layout, self._pane
+  local id = assert(takeover_window(layout, pane), "pane takeover requires an open, visible pane")
+  assert(not pane.lease, "pane already has a takeover lease")
+  local info = attachment_info(pane)
+  assert(
+    is_display(info.attachment) and info.role ~= "code",
+    "pane takeover requires a display pane"
+  )
+
+  local binding = pane.binding
+  local lease = setmetatable({
+    lease_id = {},
+    layout = layout,
+    pane = pane,
+    window = pane.win,
+    winid = id,
+    orig_bufnr = info.bufnr,
+    orig_attachment = info.attachment,
+    orig_widget = pane.widget,
+    orig_view = api.nvim_win_call(id, fn.winsaveview),
+    orig_focus = { tabpage = api.nvim_get_current_tabpage(), winid = api.nvim_get_current_win() },
+    on_lost = on_lost,
+    was_suspended = pane.binding_suspended,
+    released = false,
+    phase = "starting",
+  }, Lease)
+  lease.temp_bufnr = make_binding()
+  local temp = lease.temp_bufnr
+  local record = type(temp) == "number" and temp > 0 and temp % 1 == 0 and buf.record(temp)
+  assert(
+    record and record.owned and record.mode == "owned_editable" and #fn.win_findbuf(temp) == 0,
+    "takeover requires an owned_editable scratch buffer"
+  )
+
+  local errors = {}
+  local current = attachment_info(pane)
+  if
+    pane.lease
+    or pane.win ~= lease.window
+    or takeover_window(layout, pane) ~= id
+    or not rawequal(pane.binding, binding)
+    or pane.widget ~= lease.orig_widget
+    or current.bufnr ~= info.bufnr
+    or current.attachment ~= info.attachment
+    or current.role ~= info.role
+  then
+    settle_lease(lease, false, errors)
+    error(errors[1] or "pane binding changed while creating the takeover buffer", 0)
+  end
+
+  pane.lease = lease
+  if lease.orig_widget then
+    pane.suspended_widget = lease.orig_widget
+  end
+  pane.widget = nil
+  detach(pane, errors, binding)
+  local ok, entered = pcall(function()
+    if
+      errors[1]
+      or pane.binding
+      or pane.widget
+      or not lease_has_binding(lease, lease.orig_bufnr, lease.orig_attachment)
+    then
+      return false
+    end
+    return lease.window:set_buf(temp, { attachment = "owned_editable" })
+      and lease_has_binding(lease, temp, "owned_editable")
+  end)
+  if ok and entered then
+    lease.phase = "active"
+    return lease
+  end
+  if not ok then
+    errors[1] = errors[1] or entered
+  end
+  finish_takeover(lease, true, errors)
+  error(errors[1] or "could not take over the pane buffer", 0)
+end
+
 function Pane:set_buf(bufnr, opts)
   local layout, pane = self._layout, self._pane
   if
@@ -1427,17 +1962,39 @@ function Pane:set_buf(bufnr, opts)
   )
   save_view(pane)
   local handle = make_window(layout, pane)
-  local swapped = handle:set_buf(bufnr, opts)
-  if pane.win ~= handle or layout.state == "destroyed" then
+  local old_bufnr, old_attachment, old_role = pane.bufnr, pane.attachment, pane_role(pane)
+  local lease = pane.lease
+  local ok, swapped = pcall(handle.set_buf, handle, bufnr, opts)
+  if not ok then
+    if lease and pane.win == handle and rawequal(pane.lease, lease) then
+      pcall(rebind, layout, pane, false)
+    end
+    error(swapped, 0)
+  end
+  if pane.win ~= handle or not rawequal(pane.lease, lease) then
     return false
   end
-  local old_bufnr, old_attachment = pane.bufnr, pane.attachment
-  pane.bufnr, pane.attachment = handle:bufnr(), handle.attachment
+  if pane.winid then
+    if not sync_live_buffer(pane, lease ~= nil) or not rawequal(pane.lease, lease) then
+      return false
+    end
+  else
+    pane.bufnr, pane.attachment = handle._bufnr, handle.attachment
+  end
+  if swapped and not lease then
+    pane.binding_suspended = nil
+  end
   if layout.state == "open" or (layout.state == "opening" and pane.binding) then
-    if swapped or old_bufnr ~= pane.bufnr or old_attachment ~= pane.attachment then
+    if
+      lease
+      or swapped
+      or old_bufnr ~= pane.bufnr
+      or old_attachment ~= pane.attachment
+      or old_role ~= pane_role(pane)
+    then
       rebind(layout, pane, false)
     end
-    if swapped and pane.win == handle and pane.is_visible then
+    if swapped and not lease and not pane.lease and pane.win == handle and pane.is_visible then
       handle:set_chrome("left", left_chrome(layout, pane, layout.orientation_actual))
     end
   end
@@ -1451,8 +2008,21 @@ function Pane:mount(widget)
     "cannot mount on destroyed DevonLayout"
   )
   validate_widget(widget)
-  if widget == pane.widget then
+  if widget == pane.widget and not pane.binding_suspended then
     return
+  end
+  local info = attachment_info(pane)
+  local binding = pane.binding
+  local outgoing = binding and binding.widget
+  -- Pass an exact grant only when disposing this binding will release it.
+  local releasing_writer = widget
+    and widget._can_attach
+    and outgoing
+    and outgoing._writer_released_on_detach
+    and outgoing:_writer_released_on_detach(binding.ctx)
+  assert(can_attach(widget, info, releasing_writer) ~= false, "widget cannot attach to this pane")
+  if not pane.lease then
+    pane.binding_suspended = nil
   end
   pane.widget = widget
   if layout.state == "open" or (layout.state == "opening" and pane.binding) then
@@ -1476,9 +2046,12 @@ function Pane:set_chrome(slot, fragments)
   local pane = self._pane
   pane.slots[slot] = fragments
   if pane.win then
-    local content = slot == "left"
-      and left_chrome(self._layout, pane, self._layout.orientation_actual)
-    pane.win:set_chrome(slot, slot == "left" and content or fragments)
+    if slot == "left" then
+      fragments = left_chrome(self._layout, pane, self._layout.orientation_actual)
+    elseif slot == "right" and not pane.lease then
+      fragments = right_chrome(pane)
+    end
+    pane.win:set_chrome(slot, fragments)
   end
 end
 
@@ -1505,6 +2078,7 @@ function M.new(spec)
     close_specs = {},
     listeners = {},
     widget_destroyed = {},
+    suspended_widgets = {},
     on_pane_rebind = spec.on_pane_rebind,
     on_close = spec.on_close,
     owned_scratch = false,

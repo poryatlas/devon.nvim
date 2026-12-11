@@ -50,6 +50,7 @@ local buffer_watches = {}
 ---@field title_pos? DevonPos
 ---@field footer_pos? DevonPos
 ---@field owner_token? any
+---@field _right_only? boolean
 
 local function fragments(slot)
   return type(slot) == "string" and { slot } or slot or {}
@@ -249,12 +250,56 @@ local function stop_content_watch(state)
   state.bufnr, state.coalescer, state.refresh = nil, nil, nil
 end
 
+local function footer_surface(config)
+  return { chunks = config.footer, pos = config.footer_pos }
+end
+
+local function restore_footer(state)
+  local saved = state.right_footer
+  state.right_footer = nil
+  if saved and api.nvim_win_is_valid(state.winid) then
+    local live = footer_surface(api.nvim_win_get_config(state.winid))
+    if vim.deep_equal(saved.written, live) then
+      api.nvim_win_set_config(state.winid, {
+        footer = saved.prior.chunks or "",
+        footer_pos = saved.prior.pos,
+      })
+    end
+  end
+end
+
 local function release_chrome(window)
   local state = window.chrome
   window.chrome = nil
+  theme._set_active_icons(state, nil)
   stop_content_watch(state)
   -- Neovim remembers local window options when a buffer is displayed again.
-  restore_option(state, "winbar")
+  if
+    not state.raw_bufnr
+    or (api.nvim_win_is_valid(state.winid) and api.nvim_win_get_buf(state.winid) == state.raw_bufnr)
+  then
+    restore_option(state, "winbar")
+  end
+  restore_footer(state)
+  -- A repurposed modal float survives its old buffer. Only remove surfaces
+  -- whose content and position still match the last Devon write.
+  local modal = state.modal
+  if
+    modal
+    and api.nvim_win_is_valid(state.winid)
+    and api.nvim_win_get_buf(state.winid) ~= modal.bufnr
+  then
+    local live, clear = api.nvim_win_get_config(state.winid), {}
+    for _, field in ipairs({ "title", "footer" }) do
+      local pos = field .. "_pos"
+      if modal[field] and live[pos] == modal[pos] and vim.deep_equal(live[field], modal[field]) then
+        clear[field] = ""
+      end
+    end
+    if next(clear) then
+      api.nvim_win_set_config(state.winid, clear)
+    end
+  end
 end
 
 local function release_focus(window)
@@ -316,6 +361,20 @@ local function displays_buffer(state)
     and window.chrome == state
     and api.nvim_win_is_valid(winid)
     and api.nvim_win_get_buf(winid) == state.bufnr
+end
+
+local function visible_chrome(state)
+  if not displays_buffer(state) then
+    return false
+  end
+  local config = api.nvim_win_get_config(state.winid)
+  local bar = state.winbar
+  return not config.hide
+    and (
+      (config.title and #config.title > 0)
+      or (config.footer and #config.footer > 0)
+      or (bar ~= nil and bar.written ~= "" and get_local(state.winid, "winbar") == bar.written)
+    )
 end
 
 local function attach_buffer(bufnr)
@@ -438,6 +497,26 @@ local function footer_chunks(winid, total, slots, opts, width)
   return native_chunks(right, opts.highlights)
 end
 
+local function apply_right_footer(state, cfg, slots, opts, width)
+  local live = footer_surface(cfg)
+  local saved = state.right_footer
+  local still_owned = saved and vim.deep_equal(saved.written, live)
+  local prior = still_owned and saved.prior or live
+  local right = join_regions(opts.icons.hint_sep, fragments(prior.chunks), fragments(slots.right))
+  local chunks = footer_chunks(state.winid, state.line_count, { right = right }, opts, width)
+  local update = {}
+  set_surface(update, cfg, "footer", chunks, prior.pos or opts.footer_pos)
+  if next(update) then
+    configure(state.winid, update)
+    state.right_footer = {
+      prior = prior,
+      written = footer_surface(api.nvim_win_get_config(state.winid)),
+    }
+  elseif not still_owned then
+    state.right_footer = nil
+  end
+end
+
 local modal_roles = {
   modal = true,
   prompt = true,
@@ -463,6 +542,11 @@ local function apply_bordered(state, cfg, edges, slots, opts, width, title_width
     or {}
   set_surface(update, cfg, "footer", footer, opts.footer_pos)
   configure(state.winid, update)
+  if state.modal then
+    for key, value in pairs(update) do
+      state.modal[key] = value
+    end
+  end
   restore_option(state, "winbar")
 end
 
@@ -534,11 +618,20 @@ local function paint(state, handle, bufnr, slots, opts, include_title)
   opts.borderless_float = is_float and not bordered
 
   if bordered then
-    local title_width = include_title
-      and math.min(opts.border_title_width or handle.border_title_width or width, live_width)
-    apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+    if opts._right_only then
+      if state.has_footer then
+        apply_right_footer(state, cfg, slots, opts, width)
+      end
+      restore_option(state, "winbar")
+    else
+      local title_width = include_title
+        and math.min(opts.border_title_width or handle.border_title_width or width, live_width)
+      apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+    end
   else
-    if is_float and (cfg.title or cfg.footer) then
+    if opts._right_only then
+      restore_footer(state)
+    elseif is_float and (cfg.title or cfg.footer) then
       local update = {}
       set_surface(update, cfg, "title", {}, opts.title_pos)
       set_surface(update, cfg, "footer", {}, opts.footer_pos)
@@ -562,7 +655,8 @@ function M.apply(handle, slots, opts)
   local win_style = handle.style or {}
   local role = handle.role or win_style.role
   local overrides = opts or {}
-  local icons = theme.resolve_icons(overrides.icons or handle.icons or win_style.icons)
+  local icon_spec = overrides.icons or handle.icons or win_style.icons
+  local icons = theme.resolve_icons(icon_spec)
   opts = vim.tbl_extend("force", {
     highlights = handle.highlights or win_style.highlights,
     help_key = role ~= "code" and "g?",
@@ -580,10 +674,39 @@ function M.apply(handle, slots, opts)
   local state = window.chrome or { winid = winid, augroup = window.augroup, owner = owner }
   window.chrome = state
   state.highlight_override = overrides.highlights
+  if role == "prompt" or role == "confirm" then
+    state.modal = state.modal or { bufnr = bufnr }
+  end
+  state.raw_bufnr = opts._right_only and bufnr or nil
+  theme._set_active_icons(state, icon_spec, visible_chrome)
   watch_content(state, bufnr, function()
     paint(state, handle, bufnr, slots, opts, false)
   end)
   paint(state, handle, bufnr, slots, opts, true)
+end
+
+-- Bind right chrome on a raw window without replacing managed window chrome.
+function M._bind_right(winid, bufnr, owner, opts)
+  return function(right)
+    if not right then
+      M.restore(winid, owner)
+      return
+    end
+    if not api.nvim_win_is_valid(winid) or api.nvim_win_get_buf(winid) ~= bufnr then
+      return
+    end
+    local window = windows[winid]
+    if window and window.chrome and window.chrome.owner ~= owner then
+      return
+    end
+    local setup = opts.setup_opts or {}
+    M.apply({ winid = winid, chrome_owner = owner }, { right = right }, {
+      _right_only = true,
+      help_key = setup.help_key,
+      icons = opts.icons,
+      highlights = opts.highlights,
+    })
+  end
 end
 
 ---@param handle DevonWin | DevonChromeWindow

@@ -16,6 +16,7 @@ local M = {}
 ---@field state "closed" | "open" | "hidden" | "destroyed"
 ---@field _winid? integer
 ---@field _bufnr integer
+---@field _binding? table
 ---@field _borrowed_bufnr? integer
 ---@field _borrow_token? table
 ---@field _editable_bufnr? integer
@@ -33,6 +34,7 @@ Win.__index = Win
 
 ---@type table<integer, table<DevonWindowHandle, boolean>>
 local active_editable_wins = {}
+local finish_external_close
 
 local function valid_win(winid)
   return type(winid) == "number" and winid > 0 and api.nvim_win_is_valid(winid)
@@ -203,11 +205,20 @@ local function restore_focus(origin, excluded)
     and valid_win(origin.winid)
     and api.nvim_win_get_tabpage(origin.winid) == origin.tabpage
   then
-    -- Setting the window also enters its tabpage.
-    return pcall(api.nvim_set_current_win, origin.winid)
+    local target = origin.winid
+    if api.nvim_win_get_config(target).hide then
+      -- 0.11 can select the hidden alternate itself during a native close.
+      -- Keep any visible native fallback or host redirect in place.
+      target = api.nvim_get_current_win() == target and ordinary_window(origin.tabpage, excluded)
+    end
+    if target then
+      return pcall(api.nvim_set_current_win, target)
+    end
   end
   return false
 end
+
+M._restore_focus = restore_focus
 
 local function local_option(winid, name)
   return api.nvim_get_option_value(name, { win = winid, scope = "local" })
@@ -351,6 +362,7 @@ local function set_editable_binding(self, bufnr)
 end
 
 local function publish_binding(self, binding)
+  self._binding = binding
   self._bufnr, self.attachment, self.role = binding.bufnr, binding.attachment, binding.role
 end
 
@@ -428,6 +440,11 @@ local function finish_close(self)
   if self._winid then
     buf._track_window(self._winid, nil)
   end
+  if self.modal_close then
+    self.modal_close.window = nil
+    self.modal_close.on_lost = nil
+    self.modal_close = nil
+  end
   self._winid, self.parked_split, self.origin = nil, nil, nil
   self.state = "closed"
   set_borrow(self)
@@ -453,18 +470,28 @@ function Win:_release_window()
   end
 end
 
-function Win:_sync_buffer()
+function Win:_sync_buffer(check_attachment)
   local winid = self:winid()
   if not winid or self.swapping or self.opening or self.closing or self.retiring then
     return false
   end
-  if api.nvim_win_get_buf(winid) == self._bufnr then
-    return false
+  local actual = api.nvim_win_get_buf(winid)
+  if actual == self._bufnr then
+    local record = check_attachment
+      and self.attachment ~= "borrowed_readonly"
+      and buf.record(actual)
+    if not record or record.mode ~= "borrowed_readonly" then
+      return false
+    end
   end
   self.leaving_options = nil
+  local binding = self._binding
   chrome.restore(winid, self.chrome_owner)
+  if self:winid() ~= winid or not rawequal(self._binding, binding) then
+    return false
+  end
   release_options(self, winid)
-  if self:winid() ~= winid then
+  if self:winid() ~= winid or not rawequal(self._binding, binding) then
     return false
   end
   adopt_redirect(self, api.nvim_win_get_buf(winid))
@@ -584,30 +611,12 @@ local function watch_window(self, winid)
       if tonumber(ev.match) ~= winid or self._winid ~= winid then
         return
       end
-      local ok, err = release_window(self, winid)
-      finish_close(self)
-      if self.style.on_close then
-        self.style.on_close()
-      end
-      if not ok then
-        error(err, 0)
-      end
+      finish_external_close(self, winid)
     end,
   })
-end
-
--- Keep caller buffers alive when Devon removes their last window.
-local function retain_buffer(bufnr, action, ...)
-  local hidden = vim.bo[bufnr].bufhidden
-  local retain = hidden ~= "" and hidden ~= "hide"
-  if retain then
-    vim.bo[bufnr].bufhidden = "hide"
+  if self.modal_close then
+    self.modal_close.watch_events(self.augroup)
   end
-  local ok, err = pcall(action, ...)
-  if retain and api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].bufhidden == "hide" then
-    vim.bo[bufnr].bufhidden = hidden
-  end
-  return ok, err
 end
 
 local function read_pin(winid)
@@ -642,11 +651,14 @@ local function swap_buffer(self, winid, binding)
   self.leaving_options = nil
   chrome.restore(winid, self.chrome_owner)
   release_options(self, winid, true)
+  if self._winid ~= winid or not valid_win(winid) or api.nvim_win_get_buf(winid) ~= previous then
+    return false
+  end
   if self.mode == "float" then
     clear_surfaces(winid)
   end
 
-  local ok = retain_buffer(previous, api.nvim_win_set_buf, winid, binding.bufnr)
+  local ok = buf._retain_buffer(previous, api.nvim_win_set_buf, winid, binding.bufnr)
   if self._winid ~= winid or not valid_win(winid) then
     return false
   end
@@ -691,6 +703,9 @@ local function bind_window(self, winid, binding)
   discard_borrow(binding)
   if not ok then
     error(result, 0)
+  end
+  if not result then
+    self:_sync_buffer(true)
   end
   return result
 end
@@ -770,18 +785,175 @@ local function split_close_fallback(winid, tabpage)
   return fallback
 end
 
+local function float_close_fallback(winid)
+  local alternate = vim.fn.win_getid(vim.fn.winnr("#"))
+  return alternate ~= winid and valid_win(alternate) and alternate
+    or ordinary_window(api.nvim_win_get_tabpage(winid), winid)
+end
+
+function M._close_focus_snapshot(winid, observe_enter)
+  local snapshot = { focused = api.nvim_get_current_win() == winid, observe_enter = observe_enter }
+  if snapshot.focused then
+    if is_ordinary(winid) then
+      snapshot.fallback = split_close_fallback(winid, api.nvim_win_get_tabpage(winid))
+    else
+      snapshot.fallback = float_close_fallback(winid)
+    end
+  end
+  return snapshot
+end
+
+function M._observe_close_enter(snapshot, winid, event)
+  local current = api.nvim_get_current_win()
+  snapshot.redirected = snapshot.redirected
+    or snapshot.entered ~= nil
+    or valid_win(winid)
+    or event.buf ~= api.nvim_get_current_buf()
+    or (snapshot.fallback and current ~= snapshot.fallback)
+  snapshot.entered = current
+end
+
+function M._can_restore_after_close(snapshot)
+  if not snapshot or not snapshot.focused then
+    return false
+  end
+  local current = api.nvim_get_current_win()
+  if snapshot.observe_enter then
+    return not snapshot.redirected and snapshot.entered == current
+  end
+  return snapshot.fallback == current
+end
+
+finish_external_close = function(self, winid, focus_snapshot)
+  local origin = self.origin
+  local on_close = self.style.on_close
+  local modal = self.modal_close ~= nil
+  local focus = focus_snapshot or M._close_focus_snapshot(winid, true)
+  local observer
+  if origin and focus.focused and not focus_snapshot then
+    observer = api.nvim_create_autocmd("WinEnter", {
+      callback = function(ev)
+        M._observe_close_enter(focus, winid, ev)
+      end,
+    })
+  end
+
+  local ok, err = release_window(self, winid)
+  finish_close(self)
+  local function complete()
+    if observer then
+      pcall(api.nvim_del_autocmd, observer)
+    end
+    if M._can_restore_after_close(focus) then
+      restore_focus(origin, winid)
+    end
+    if on_close then
+      if modal then
+        on_close(focus.focused)
+      else
+        on_close()
+      end
+    end
+  end
+  if focus_snapshot then
+    complete()
+  elseif observer or on_close then
+    -- WinClosed runs before the native focus transition finishes.
+    vim.schedule(complete)
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+function Win:_reconcile_modal_close()
+  local watch = self.modal_close
+  if watch and not valid_win(self._winid) then
+    watch.check()
+    return true
+  end
+  return false
+end
+
+-- An owned modal buffer is wiped when its last window closes, even when the
+-- host suppresses nested autocmds. The native Lua detach notification still runs.
+function Win:_watch_modal_close(bufnr, on_lost)
+  local winid = assert(self:winid())
+  local record = buf.record(bufnr)
+  assert(self.mode == "float" and self._bufnr == bufnr and record and record.owned)
+  local owner = self.style.owner_win
+  local watch = { window = self, bufnr = bufnr, on_lost = on_lost }
+  self.modal_close = watch
+  local function lost_binding()
+    return api.nvim_win_get_buf(winid) ~= bufnr or not valid_win(owner)
+  end
+  local function snapshot_focus()
+    watch.focus = M._close_focus_snapshot(winid)
+  end
+  local pending
+  function watch.check()
+    if pending then
+      return
+    end
+    pending = true
+    vim.schedule(function()
+      pending = nil
+      if not watch.window then
+        return
+      end
+      if not valid_win(winid) then
+        finish_external_close(watch.window, winid, watch.focus)
+      elseif lost_binding() then
+        watch.on_lost()
+      end
+    end)
+  end
+  function watch.watch_events(group)
+    api.nvim_create_autocmd("WinEnter", { group = group, callback = snapshot_focus })
+    api.nvim_create_autocmd({ "User", "SafeState" }, {
+      group = group,
+      callback = function(event)
+        -- A later User handler can close the owner or rebind this float
+        -- without nested events. Shared scratches also defer native detach.
+        if event.event == "User" then
+          if valid_win(winid) and #vim.fn.win_findbuf(bufnr) >= 2 then
+            snapshot_focus()
+          end
+        elseif valid_win(winid) and not lost_binding() then
+          return
+        end
+        watch.check()
+      end,
+    })
+  end
+  snapshot_focus()
+  watch.watch_events(self.augroup)
+  assert(
+    api.nvim_buf_attach(bufnr, false, {
+      on_detach = function()
+        local window = watch.window
+        if not window or window.closing then
+          return
+        end
+        snapshot_focus()
+        watch.check()
+      end,
+    }),
+    "could not watch the modal buffer"
+  )
+  vim.bo[bufnr].bufhidden = "wipe"
+end
+
 local function close_native(winid, bufnr, origin)
   if winid ~= api.nvim_get_current_win() or not origin or not valid_win(origin.winid) then
-    return retain_buffer(bufnr, api.nvim_win_close, winid, true)
+    return buf._retain_buffer(bufnr, api.nvim_win_close, winid, true)
   end
 
   local split = is_ordinary(winid)
   local fallback
   if not split then
     -- Float closure returns to the alternate window, or the first ordinary window.
-    local alternate = vim.fn.win_getid(vim.fn.winnr("#"))
-    fallback = alternate ~= winid and valid_win(alternate) and alternate
-      or ordinary_window(api.nvim_win_get_tabpage(winid), winid)
+    fallback = float_close_fallback(winid)
   end
   local entered, redirected
   local observer = api.nvim_create_autocmd("WinEnter", {
@@ -791,7 +963,7 @@ local function close_native(winid, bufnr, origin)
     end,
   })
   local closing_observer, closing_current
-  local ran, ok, err = pcall(retain_buffer, bufnr, function()
+  local ran, ok, err = pcall(buf._retain_buffer, bufnr, function()
     closing_current = winid == api.nvim_get_current_win()
     if split and closing_current then
       closing_observer = api.nvim_create_autocmd("WinClosed", {
@@ -833,7 +1005,7 @@ local function hand_back_window(winid, bufnr, blank)
       return false, err
     end
   end
-  local ok, err = retain_buffer(bufnr, api.nvim_win_set_buf, winid, blank)
+  local ok, err = buf._retain_buffer(bufnr, api.nvim_win_set_buf, winid, blank)
   if pinned and valid_win(winid) then
     write_pin(winid, true)
   end
@@ -877,7 +1049,12 @@ local function close_window(self)
   if not released then
     error(release_error, 0)
   end
-  if valid_win(winid) then
+  -- A host may have reused the float for another buffer before cancellation.
+  -- Release our observers and options, leaving the new binding in place.
+  if
+    valid_win(winid)
+    and (not self.modal_close or api.nvim_win_get_buf(winid) == self.modal_close.bufnr)
+  then
     local bufnr, tabpage = api.nvim_win_get_buf(winid), api.nvim_win_get_tabpage(winid)
     local ok, err
     if
@@ -1074,7 +1251,7 @@ function Win:open(cfg)
     return nil
   end
   if self.state == "destroyed" then
-    pcall(retain_buffer, api.nvim_win_get_buf(winid), api.nvim_win_close, winid, true)
+    pcall(buf._retain_buffer, api.nvim_win_get_buf(winid), api.nvim_win_close, winid, true)
     discard_borrow(binding)
     return nil
   end
@@ -1224,6 +1401,9 @@ end
 
 function Win:close()
   if self.closing or self.state == "closed" or self.state == "destroyed" then
+    return
+  end
+  if self:_reconcile_modal_close() then
     return
   end
   self.closing = true
