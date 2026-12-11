@@ -3051,6 +3051,870 @@ function cases.actions_help_window_and_focus()
   devon.buf.detach(code, token)
 end
 
+local function takeover_widget()
+  local widget = {}
+  local ns = api.nvim_create_namespace("")
+  local calls = { contexts = {}, detached = {}, disposed = {}, destroyed = 0, acted = 0 }
+  local live, writer = {}, nil
+
+  function widget._can_attach(info)
+    local display = info.attachment == "lent_display" or info.attachment == "owned_display"
+    return display and info.role ~= "code", writer
+  end
+
+  function widget:attach(ctx)
+    calls.contexts[#calls.contexts + 1] = ctx
+    if not self.skip_writer then
+      writer = writer or devon.buf.attach(ctx.bufnr, ctx.attachment, { ns = ns })
+    end
+    live[ctx] = true
+    if self.before_dispose_registration then
+      self.before_dispose_registration(ctx)
+    end
+    ctx.on_dispose(function()
+      live[ctx] = nil
+      calls.disposed[ctx] = true
+      if not next(live) then
+        devon.buf.detach(ctx.bufnr, writer)
+        writer = nil
+      end
+    end)
+    ctx._set_right_chrome({ { "+2 cols", "DevonDim" } })
+    if self.on_attach then
+      self.on_attach(ctx)
+    end
+  end
+
+  function widget:detach(ctx)
+    assert(calls.disposed[ctx], "detach receives its context after disposal")
+    calls.detached[#calls.detached + 1] = ctx
+  end
+
+  function widget:destroy()
+    calls.destroyed = calls.destroyed + 1
+  end
+
+  return widget, calls, ns
+end
+
+local function takeover_fixture(mode, shape, on_pane_rebind)
+  local host = new_grid(120, 40)
+  local original = shape ~= "owned" and code_buffer(row_text(50)) or nil
+  local widget, calls, ns = takeover_widget()
+  local primary = {
+    name = "primary",
+    bufnr = original,
+    title = "Rows",
+    actions = {
+      action("zX", function()
+        calls.acted = calls.acted + 1
+      end, { desc = "Inspect" }),
+    },
+  }
+  if shape ~= "empty" then
+    primary.widget = widget
+  end
+  local panes = { primary }
+  if shape == "shared" then
+    panes[2] = { name = "detail", bufnr = original, widget = widget, title = "Shared" }
+  elseif shape == "single" then
+    panes[2] = { name = "detail" }
+  end
+  local layout = console(mode, {
+    orientation = shape == "shared" and "horizontal" or "single",
+    panes = panes,
+    on_pane_rebind = on_pane_rebind,
+  })
+  assert(layout:open())
+  local pane = layout:pane("primary")
+  if not original then
+    original = pane:bufnr()
+    local doc = { lines = {} }
+    for index, content in ipairs(row_text(50)) do
+      doc.lines[index] = { text = content, spans = {} }
+    end
+    devon.render.apply(original, ns, doc)
+  end
+  return {
+    host = host,
+    layout = layout,
+    pane = pane,
+    state = pane._pane,
+    winid = assert(pane:winid()),
+    original = original,
+    widget = widget,
+    calls = calls,
+    ns = ns,
+    lost = 0,
+    make_binding = function()
+      return devon.buf.create_scratch({ attachment = "owned_editable", role = "prompt" })
+    end,
+  }
+end
+
+local function start_takeover(fixture, on_lost)
+  return fixture.pane:_takeover(function()
+    fixture.temp = fixture.make_binding()
+    return fixture.temp
+  end, function(...)
+    expect(0, select("#", ...), "on_lost receives no arguments")
+    fixture.lost = fixture.lost + 1
+    expect(nil, fixture.state.lease, "lost lease is cleared before on_lost")
+    expect(false, api.nvim_buf_is_valid(fixture.temp), "temporary buffer disposed before on_lost")
+    if on_lost then
+      on_lost()
+    end
+  end)
+end
+
+local function pane_view(winid, row, top)
+  return api.nvim_win_call(winid, function()
+    if row then
+      fn.winrestview({ lnum = row, topline = top, col = 2 })
+    end
+    return fn.winsaveview()
+  end)
+end
+
+local function successor_actions(bufnr)
+  for _, lhs in ipairs({ "q", "zX" }) do
+    vim.keymap.set("n", lhs, function() end, { buffer = bufnr, desc = "successor " .. lhs })
+  end
+end
+
+local function expect_successor(fixture, bufnr, view, writer, attachment)
+  expect(bufnr, api.nvim_win_get_buf(fixture.winid), "successor remains displayed")
+  expect(bufnr, fixture.pane:bufnr(), "pane reports the successor buffer")
+  expect(attachment, fixture.state.attachment, "pane tracks the successor attachment")
+  expect(view, pane_view(fixture.winid), "successor view survives loss")
+  expect("successor q", mapping(bufnr, "q").desc, "successor close mapping survives")
+  expect("successor zX", mapping(bufnr, "zX").desc, "successor action survives")
+  assert(
+    rawequal(writer, devon.buf.record(bufnr).writer_token),
+    "successor retains its exact writer"
+  )
+end
+
+local function expect_takeover_loss(fixture, count)
+  expect(1, fixture.lost, "on_lost fires exactly once")
+  expect(nil, fixture.state.lease, "lease is cleared")
+  expect(nil, fixture.state.widget, "original widget stays detached")
+  assert(rawequal(fixture.widget, fixture.state.suspended_widget), "layout retains original widget")
+  expect(count or 1, #fixture.calls.contexts, "no unexpected widget attachment")
+  expect(false, api.nvim_buf_is_valid(fixture.temp), "temporary resource was reclaimed")
+end
+
+function cases.layout_atomic_mount_and_binding_right_chrome()
+  for _, mode in ipairs(modes) do
+    local f = takeover_fixture(mode)
+    local first = f.calls.contexts[1]
+    expect("lent_display", first.attachment, "context exposes effective attachment")
+    expect("panel", first.role, "context exposes effective role")
+    local hints = devon.actions.hints({ action("zX", function() end, { desc = "Inspect" }) })
+    f.pane:set_chrome("right", hints)
+    local function surface()
+      return mode == "float" and fragments_text(api.nvim_win_get_config(f.winid).footer or {})
+        or vim.wo[f.winid].winbar
+    end
+    contains(surface(), "Inspect", "right chrome keeps action hints")
+    contains(surface(), "+2 cols", "right chrome includes the widget contribution")
+    expect(2, #hints, "composing fragments does not mutate action hints")
+    expect(
+      "zX Inspect  +2 cols",
+      fragments_text(f.state.win.chrome_slots.right),
+      "combined hint separator"
+    )
+    f.pane:set_chrome("right", {})
+    expect(
+      "+2 cols",
+      fragments_text(f.state.win.chrome_slots.right),
+      "empty base adds no separator"
+    )
+    f.pane:set_chrome("right", hints)
+
+    local err = {}
+    local rejected = {
+      attach = function()
+        error("incompatible widget was attached")
+      end,
+      detach = function() end,
+      destroy = function() end,
+    }
+    rejected._can_attach = function(info)
+      expect(
+        { bufnr = f.original, attachment = "lent_display", role = "panel" },
+        info,
+        "preflight target"
+      )
+      return false
+    end
+    local binding = f.state.binding
+    expect_error("mount refusal", function()
+      f.pane:mount(rejected)
+    end, "cannot attach")
+    rejected._can_attach = function()
+      error(err, 0)
+    end
+    local ok, got = pcall(f.pane.mount, f.pane, rejected)
+    assert(not ok and rawequal(got, err), "mount propagates preflight errors unchanged")
+    assert(rawequal(binding, f.state.binding), "refused mounts preserve the current binding")
+    expect(0, #f.calls.detached, "refused mounts did not detach the original widget")
+
+    local replacement = {
+      attach = function(_, ctx)
+        ctx._set_right_chrome({ { "+1 col", "DevonDim" } })
+      end,
+      detach = function() end,
+      destroy = function() end,
+    }
+    f.pane:mount(replacement)
+    assert(rawequal(first, f.calls.detached[1]), "detach gets the disposed context identity")
+    first._set_right_chrome({ "stale" })
+    local live = surface()
+    contains(live, "Inspect", "base hints survive replacement")
+    contains(live, "+1 col", "replacement contributes to right chrome")
+    assert(not live:find("+2 cols", 1, true) and not live:find("stale", 1, true))
+    f.pane:mount(nil)
+    contains(surface(), "Inspect", "unmount clears only widget chrome")
+    assert(not surface():find("+1 col", 1, true))
+    f.layout:destroy()
+    f.widget:destroy()
+  end
+end
+
+function cases.layout_takeover_release_and_preflight()
+  for _, mode in ipairs(modes) do
+    local f = takeover_fixture(mode, mode == "float" and "owned" or nil)
+    if mode == "float" then
+      f.widget._can_attach = nil
+      local attach = f.widget.attach
+      f.widget.attach = function(widget, ctx)
+        return api.nvim_win_call(ctx.winid, function()
+          return api.nvim_buf_call(ctx.bufnr, function()
+            return attach(widget, ctx)
+          end)
+        end)
+      end
+    end
+    api.nvim_set_current_win(f.host)
+    local focus = { tabpage = api.nvim_get_current_tabpage(), winid = f.host }
+    local view = pane_view(f.winid, 22, 18)
+    local lease = start_takeover(f)
+    expect(f.temp, lease.temp_bufnr, "lease exposes its temporary buffer")
+    expect(f.winid, lease.winid, "lease exposes its pane window")
+    expect(focus, lease.orig_focus, "lease captures focus before takeover")
+    expect(true, lease:is_current(), "lease owns the displayed temporary buffer")
+    expect(f.temp, f.pane:bufnr(), "takeover displays the temporary buffer")
+    expect(false, lease.released, "active lease has no release result")
+    expect(true, vim.bo[f.temp].modifiable, "temporary scratch is editable while displayed")
+    expect({}, mapping(f.original, "q"), "layout close mapping is suspended")
+    expect({}, mapping(f.original, "zX"), "pane actions are suspended")
+    expect({}, mapping(f.temp, "q"), "layout close keys are absent from temporary buffer")
+    expect({}, mapping(f.temp, "zX"), "pane actions are absent from temporary buffer")
+    expect_error("parallel takeover", function()
+      f.pane:_takeover(function()
+        error("factory called")
+      end)
+    end, "already has")
+    expect(true, lease:release(), "live lease restores original")
+    expect(true, lease:release(), "repeat release returns the settled result")
+    expect(true, lease.released, "release publishes settled state")
+    expect(false, lease:is_current(), "a released lease cannot authorize new work")
+    expect(true, lease.release_result, "release records restoration")
+    expect(nil, f.state.lease, "release clears the live lease")
+    expect(nil, f.state.suspended_widget, "the original widget is mounted again")
+    expect(0, f.lost, "successful release does not signal loss")
+    expect(2, #f.calls.contexts, "release reattaches the widget once")
+    expect(view, pane_view(f.winid), "release restores the original view")
+    expect(1, mapping(f.original, "q").buffer, "release restores layout close keys")
+    expect(1, mapping(f.original, "zX").buffer, "release restores pane actions")
+    expect(false, api.nvim_buf_is_valid(f.temp), "release destroys the temporary scratch")
+    f.layout:close()
+    expect_error("closed pane takeover", function()
+      f.pane:_takeover(function()
+        error("factory called")
+      end)
+    end, "open, visible")
+    f.layout:destroy()
+  end
+
+  local f = takeover_fixture("float", "single")
+  local hidden = f.layout:pane("detail")
+  expect_error("hidden pane takeover", function()
+    hidden:_takeover(function()
+      error("factory called")
+    end)
+  end, "open, visible")
+  local code = code_buffer()
+  assert(f.pane:set_buf(code, { attachment = "borrowed_readonly" }))
+  expect_error("borrowed pane takeover", function()
+    f.pane:_takeover(function()
+      error("factory called")
+    end)
+  end, "requires a display pane")
+  f.layout:destroy()
+
+  local code_layout = devon.layout.new({
+    panes = { { name = "code", role = "code", bufnr = code, attachment = "lent_display" } },
+  })
+  assert(code_layout:open())
+  expect_error("code role takeover", function()
+    code_layout:pane("code"):_takeover(function()
+      error("factory called")
+    end)
+  end, "requires a display pane")
+  code_layout:destroy()
+end
+
+function cases.layout_takeover_close_and_hide()
+  for _, change in ipairs({ "close", "hide", "external" }) do
+    local f = takeover_fixture("float", "single")
+    local view = pane_view(f.winid, 22, 17)
+    local lease = start_takeover(f)
+    if change == "close" then
+      f.layout:close()
+    elseif change == "hide" then
+      assert(f.layout:switch_pane("detail"))
+      expect(
+        f.layout:winid("detail"),
+        api.nvim_get_current_win(),
+        "hide completes the focus change"
+      )
+    else
+      api.nvim_win_close(f.winid, true)
+      scheduled_checkpoint()
+    end
+    expect(nil, f.pane:winid(), "closed or hidden pane has no visible winid")
+    expect(f.original, f.pane:bufnr(), "invalidation retains original buffer configuration")
+    expect(1, f.lost, "layout change invalidates the lease exactly once")
+    expect(false, lease:release(), "invalidated lease records loss")
+    expect(false, api.nvim_buf_is_valid(f.temp), "layout change destroys temporary scratch")
+    expect(nil, f.state.views[f.temp], "layout drops the temporary buffer's cached view")
+    if change == "hide" then
+      assert(f.layout:switch_pane("primary"))
+    else
+      assert(f.layout:open())
+    end
+    expect(f.original, api.nvim_win_get_buf(f.pane:winid()), "reopen shows original display buffer")
+    expect(view, pane_view(f.pane:winid()), "reopen restores the pre-takeover view")
+    assert(rawequal(f.widget, f.state.widget), "reopen keeps original widget")
+    expect(1, mapping(f.original, "q").buffer, "reopen restores layout close mapping")
+    f.layout:destroy()
+    expect(1, f.calls.destroyed, "destroy disposes the original widget once")
+  end
+end
+
+function cases.layout_takeover_refusal_rolls_back_the_original()
+  for _, throws in ipairs({ false, true }) do
+    local f = takeover_fixture("split")
+    local view = pane_view(f.winid, 22, 19)
+    local err = {}
+    with_replacement(f.state.win, "set_buf", function()
+      return function()
+        pane_view(f.winid, 5, 2)
+        if throws then
+          error(err, 0)
+        end
+        return false
+      end
+    end, function()
+      local ok, failure = pcall(start_takeover, f)
+      assert(not ok, "refused swap raises from takeover")
+      if throws then
+        assert(rawequal(err, failure), "throwing swap propagates the original error")
+      end
+      expect(nil, f.state.lease, "rollback clears the lease")
+      expect("lent_display", f.state.attachment, "rollback restores the original attachment")
+      assert(rawequal(f.widget, f.state.widget), "rollback remounts the original widget")
+      expect(2, #f.calls.contexts, "rollback reattaches exactly once")
+      expect(view, pane_view(f.winid), "rollback restores the original view")
+      expect(1, mapping(f.original, "q").buffer, "rollback restores layout close keys")
+      expect(1, mapping(f.original, "zX").buffer, "rollback restores pane actions")
+      expect(false, api.nvim_buf_is_valid(f.temp), "rollback deletes the temporary buffer")
+      expect(0, f.lost, "successful rollback does not report loss")
+    end)
+    f.layout:destroy()
+  end
+end
+
+function cases.layout_release_verifies_original_after_a_swap_error()
+  local f = takeover_fixture("float")
+  local view = pane_view(f.winid, 19, 14)
+  local lease = start_takeover(f)
+  with_replacement(f.state.win, "set_buf", function(set_buf)
+    return function(self, bufnr, opts)
+      assert(set_buf(self, bufnr, opts))
+      error("swap reported an error after publishing the original binding")
+    end
+  end, function()
+    expect(true, lease:release(), "release uses the verified original despite the swap error")
+  end)
+  expect(view, pane_view(f.winid), "verified restoration recovers the original view")
+  expect(2, #f.calls.contexts, "verified restoration attaches the widget once")
+  expect(0, f.lost, "verified restoration does not report loss")
+  expect(false, api.nvim_buf_is_valid(f.temp), "verified restoration disposes the scratch")
+  f.layout:destroy()
+end
+
+function cases.layout_takeover_same_buffer_readonly_or_foreign_writer()
+  for _, releasing in ipairs({ false, true }) do
+    for _, rival in ipairs({ "readonly", "writer", "same_namespace" }) do
+      local f = takeover_fixture("float")
+      pane_view(f.winid, 24, 20)
+      local previous = devon.buf.record(f.original).writer_token
+      local lease = releasing and start_takeover(f)
+      local view, token, ns, mode
+      local function successor()
+        successor_actions(f.original)
+        view = pane_view(f.winid, 13, 10)
+        mode = rival == "readonly" and "borrowed_readonly" or "lent_display"
+        ns = rival == "same_namespace" and f.ns or api.nvim_create_namespace("")
+        token = devon.buf.attach(f.original, mode, { ns = ns })
+        if rival == "same_namespace" then
+          local equality = {
+            __eq = function()
+              return true
+            end,
+          }
+          setmetatable(previous, equality)
+          setmetatable(token, equality)
+          f.widget._can_attach = function()
+            return true, previous
+          end
+        end
+      end
+      if releasing then
+        api.nvim_create_autocmd(
+          "BufEnter",
+          { buffer = f.original, once = true, callback = successor }
+        )
+        expect(false, lease:release(), "release refuses the incoming read-only or competing grant")
+        expect(false, lease:release(), "repeat release keeps its loss result")
+      else
+        with_replacement(f.state.win, "set_buf", function()
+          return function()
+            successor()
+            return false
+          end
+        end, function()
+          expect_error("takeover refusal with successor", function()
+            start_takeover(f)
+          end, "could not take over")
+        end)
+      end
+      scheduled_checkpoint()
+      expect_takeover_loss(f)
+      expect_successor(f, f.original, view, mode == "lent_display" and token or nil, mode)
+      if rival == "readonly" then
+        assert(devon.buf.record(f.original).borrow_tokens[token], "read-only grant survives")
+      else
+        devon.render.apply(f.original, ns, { lines = { { text = "foreign writer", spans = {} } } })
+        expect("foreign writer", lines(f.original)[1], "foreign writer still has write access")
+      end
+      f.layout:destroy()
+      expect(1, f.calls.destroyed, "the lost widget is eventually destroyed once")
+      local record = devon.buf.record(f.original)
+      if rival == "readonly" then
+        assert(record.borrow_tokens[token], "destroy preserves the foreign read-only grant")
+      else
+        assert(rawequal(token, record.writer_token), "destroy preserves the foreign writer grant")
+      end
+      devon.buf.detach(f.original, token)
+    end
+  end
+end
+
+function cases.layout_takeover_release_reuses_live_grants()
+  for _, kind in ipairs({ "shared", "empty" }) do
+    local f = takeover_fixture("float", kind)
+    local token = kind == "shared" and devon.buf.record(f.original).writer_token
+      or devon.buf.attach(f.original, "lent_display", { ns = f.ns })
+    local other = f.layout:winid("detail")
+    local other_view = other and pane_view(other, 26, 22)
+    local lease = start_takeover(f)
+    assert(
+      rawequal(token, devon.buf.record(f.original).writer_token),
+      "suspension preserves live grant"
+    )
+    expect(true, lease:release(), "release succeeds with compatible or widget-free binding")
+    assert(
+      rawequal(token, devon.buf.record(f.original).writer_token),
+      "release preserves live grant"
+    )
+    if other then
+      expect(other_view, pane_view(other), "release leaves the other window's view alone")
+      expect(other, f.calls.contexts[2].winid, "the other context was not detached and replaced")
+      assert(rawequal(f.calls.contexts[1], f.calls.detached[1]))
+      expect(3, #f.calls.contexts, "only the leased pane gets a fresh context")
+    end
+    f.layout:destroy()
+    if kind == "empty" then
+      devon.buf.detach(f.original, token)
+    else
+      expect(1, f.calls.destroyed, "the shared widget is destroyed once")
+    end
+  end
+end
+
+function cases.layout_takeover_rechecks_writer_after_callbacks()
+  for _, stage in ipairs({ "rollback", "release" }) do
+    for _, callback in ipairs({
+      { event = "attach" },
+      { event = "rebind" },
+      { event = "attach", custom_writer = true },
+      { event = "before_dispose_registration", custom_writer = true },
+      { event = "before_dispose_registration", custom_writer = true, skip_writer = true },
+      { event = "rebind", custom_writer = true },
+    }) do
+      local compete
+      local f = takeover_fixture("float", nil, function(name, winid)
+        if name == "primary" and compete and callback.event == "rebind" then
+          compete(winid)
+        end
+      end)
+      local other = api.nvim_open_win(f.original, false, { win = f.host, split = "right" })
+      local successor = devon.table.new({
+        bufnr = f.original,
+        columns = { { id = "label", title = "Label" } },
+        show_header = false,
+      })
+      if callback.custom_writer then
+        f.widget._can_attach = nil
+        f.widget.skip_writer = callback.skip_writer
+        successor.ns = f.ns
+      end
+      local rows = {}
+      for row, content in ipairs(lines(f.original)) do
+        rows[row] = { id = tostring(row), cells = { label = content } }
+      end
+      successor:render(rows)
+      api.nvim_set_current_win(f.winid)
+      pane_view(f.winid, 18, 15)
+      local writer, pane_after, other_after
+      compete = function(winid)
+        expect(f.winid, winid, "callback runs for the restoring window")
+        local record = devon.buf.record(f.original)
+        local partial = record and record.writer_token
+        if callback.skip_writer then
+          expect(nil, partial, "custom widget leaves the writer slot free")
+        else
+          devon.buf.detach(f.original, assert(partial))
+        end
+        successor:mount(other)
+        writer = assert(devon.buf.record(f.original).writer_token)
+        assert(not rawequal(partial, writer), "successor acquires a new grant")
+        pane_after = pane_view(f.winid, 9, 6)
+        other_after = pane_view(other, 24, 20)
+        local callback = mapping(f.original, "zX").callback
+        if callback then
+          callback()
+        end
+      end
+      if callback.event == "attach" then
+        f.widget.on_attach = function(ctx)
+          compete(ctx.winid)
+        end
+      elseif callback.event == "before_dispose_registration" then
+        f.widget.before_dispose_registration = function(ctx)
+          compete(ctx.winid)
+        end
+      end
+
+      if stage == "rollback" then
+        with_replacement(f.state.win, "set_buf", function()
+          return function()
+            return false
+          end
+        end, function()
+          expect_error("takeover refusal", function()
+            start_takeover(f)
+          end, "could not take over")
+        end)
+      else
+        local lease = start_takeover(f)
+        expect(false, lease:release(), "reentrant writer replacement makes release fail")
+        expect(false, lease:release(), "repeat release keeps the loss result")
+      end
+
+      assert(writer and other_after and pane_after, "the callback mounted the competing table")
+      expect_takeover_loss(f, 2)
+      expect(2, #f.calls.detached, "only the partial context is detached on loss")
+      assert(rawequal(f.calls.contexts[2], f.calls.detached[2]))
+      expect(0, f.calls.acted, "the old action cannot fire inside a restore callback")
+      expect({}, mapping(f.original, "zX"), "the old action stays detached")
+      expect({}, mapping(f.original, "q"), "the old close key stays detached")
+      expect(pane_after, pane_view(f.winid), "loss leaves the pane's current view alone")
+      expect(other_after, pane_view(other), "loss leaves the competing table's view alone")
+      f.layout:destroy()
+      expect(1, f.calls.destroyed, "layout destroys the detached widget once")
+      assert(
+        rawequal(writer, devon.buf.record(f.original).writer_token),
+        "successor keeps its grant"
+      )
+      scheduled_checkpoint()
+      expect(
+        { other_after.lnum, other_after.col },
+        api.nvim_win_get_cursor(other),
+        "successor cursor survives paint"
+      )
+      expect(
+        tostring(other_after.lnum),
+        successor:selection_source().id_at(other_after.lnum),
+        "successor paints with its grant"
+      )
+      successor:destroy()
+      api.nvim_win_close(other, true)
+      api.nvim_buf_delete(f.original, { force = true })
+    end
+  end
+end
+
+function cases.layout_takeover_rejects_writer_from_user_autocmd()
+  for _, stage in ipairs({ "rollback", "release" }) do
+    local f = takeover_fixture("float")
+    local other = api.nvim_open_win(f.original, false, { win = f.host, split = "right" })
+    f.widget._can_attach = nil
+    f.widget.skip_writer = true
+    api.nvim_set_current_win(f.winid)
+    pane_view(f.winid, 18, 15)
+    local writer, pane_after, other_after
+    api.nvim_create_autocmd("User", {
+      pattern = "DevonTakeoverCompetitor",
+      once = true,
+      callback = function()
+        api.nvim_win_call(other, function()
+          writer = devon.buf.attach(f.original, "lent_display", { ns = f.ns })
+          other_after = pane_view(other, 24, 20)
+        end)
+        pane_after = pane_view(f.winid, 9, 6)
+        local callback = mapping(f.original, "zX").callback
+        if callback then
+          callback()
+        end
+      end,
+    })
+    f.widget.on_attach = function()
+      api.nvim_exec_autocmds("User", { pattern = "DevonTakeoverCompetitor" })
+    end
+
+    if stage == "rollback" then
+      with_replacement(f.state.win, "set_buf", function()
+        return function()
+          return false
+        end
+      end, function()
+        expect_error("takeover refusal", function()
+          start_takeover(f)
+        end, "could not take over")
+      end)
+    else
+      local lease = start_takeover(f)
+      expect(false, lease:release(), "a User autocmd's writer invalidates release")
+      expect(false, lease:release(), "release keeps the loss result")
+    end
+    assert(writer and other_after and pane_after, "the User consumer acquired its own grant")
+    expect_takeover_loss(f, 2)
+    expect(2, #f.calls.detached, "loss disposes the partial widget attachment")
+    expect(0, f.calls.acted, "the old action cannot run during restoration")
+    expect({}, mapping(f.original, "zX"), "the old action stays detached")
+    expect({}, mapping(f.original, "q"), "the old close key stays detached")
+    expect(pane_after, pane_view(f.winid), "the pane's current view survives")
+    expect(other_after, pane_view(other), "the competing consumer's cursor and view survive")
+    f.layout:destroy()
+    expect(1, f.calls.destroyed, "layout destroys the detached widget once")
+    assert(rawequal(writer, devon.buf.record(f.original).writer_token), "the exact grant survives")
+    devon.buf.detach(f.original, writer)
+    api.nvim_win_close(other, true)
+    api.nvim_buf_delete(f.original, { force = true })
+  end
+end
+
+function cases.layout_takeover_native_redirect_and_close()
+  for _, change in ipairs({ "start", "release", "close", "native", "active" }) do
+    local f = takeover_fixture("float")
+    local successor = code_buffer(row_text(50))
+    local ns = api.nvim_create_namespace("")
+    local writer = devon.buf.attach(successor, "lent_display", { ns = ns })
+    local view
+    local function redirect(requested)
+      api.nvim_create_autocmd("BufEnter", {
+        buffer = requested,
+        once = true,
+        nested = true,
+        callback = function()
+          if change == "close" then
+            api.nvim_win_close(f.winid, true)
+          else
+            api.nvim_win_set_buf(f.winid, successor)
+            successor_actions(successor)
+            view = pane_view(f.winid, 15, 9)
+          end
+        end,
+      })
+    end
+    if change == "start" or change == "close" then
+      local make = f.make_binding
+      f.make_binding = function()
+        local temp = make()
+        redirect(temp)
+        return temp
+      end
+      expect_error("interrupted takeover", function()
+        start_takeover(f)
+      end, "could not take over")
+    else
+      local lease = start_takeover(f)
+      if change == "release" then
+        redirect(f.original)
+        expect(false, lease:release(), "swap-back redirect prevents release")
+      elseif change == "native" then
+        successor_actions(successor)
+        vim.wo[f.winid].winfixbuf = false
+        api.nvim_win_set_buf(f.winid, successor)
+        view = pane_view(f.winid, 15, 9)
+      else
+        successor_actions(successor)
+        assert(f.pane:set_buf(successor, { attachment = "lent_display" }))
+        view = pane_view(f.winid, 15, 9)
+      end
+      expect(false, lease:release(), "losing an active lease is permanent")
+      expect(false, lease:is_current(), "a lost lease cannot authorize new work")
+    end
+    scheduled_checkpoint()
+    expect_takeover_loss(f)
+    if change == "close" then
+      expect(nil, f.pane:winid(), "aborted swap does not recreate a closed pane")
+      expect(false, api.nvim_win_is_valid(f.winid), "native window stays closed")
+    else
+      expect_successor(
+        f,
+        successor,
+        view,
+        writer,
+        change == "active" and "lent_display" or "borrowed_readonly"
+      )
+    end
+    f.layout:destroy()
+    expect(1, f.calls.destroyed, "redirected lease leaves original widget for one destruction")
+    devon.buf.detach(successor, writer)
+  end
+end
+
+function cases.layout_takeover_sibling_closes_during_release()
+  local f = takeover_fixture("float", "shared")
+  local sibling = f.layout:winid("detail")
+  local lease = start_takeover(f)
+  api.nvim_create_autocmd("BufEnter", {
+    buffer = f.original,
+    once = true,
+    nested = true,
+    callback = function()
+      api.nvim_win_close(sibling, true)
+    end,
+  })
+  expect(false, lease:release(), "native sibling closure invalidates the releasing lease")
+  expect_takeover_loss(f, 2)
+  expect(false, api.nvim_win_is_valid(f.winid), "retired pane closes before release returns")
+  f.layout:destroy()
+  expect(1, f.calls.destroyed, "shared widget is destroyed once")
+end
+
+function cases.layout_takeover_partial_restore_preserves_successor_on_error()
+  local f = takeover_fixture("split")
+  local successor = code_buffer(row_text(50))
+  local writer = devon.buf.attach(successor, "lent_display", { ns = api.nvim_create_namespace("") })
+  local view, next_lease
+  local loss_error = {}
+  local lease = start_takeover(f, function()
+    expect_successor(f, successor, view, writer, "lent_display")
+    next_lease = f.pane:_takeover(f.make_binding)
+    error(loss_error, 0)
+  end)
+  f.widget.on_attach = function()
+    assert(f.pane:set_buf(successor, { attachment = "lent_display" }))
+    successor_actions(successor)
+    view = pane_view(f.winid, 18, 12)
+    error("partial widget attach")
+  end
+  local ok, err = pcall(lease.release, lease)
+  assert(not ok and rawequal(err, loss_error), "the loss callback propagates its original error")
+  assert(
+    next_lease and not rawequal(lease.lease_id, next_lease.lease_id),
+    "successor owns new lease"
+  )
+  assert(rawequal(next_lease, f.state.lease), "old cleanup leaves the successor lease active")
+  expect(false, lease:release(), "stale release stays settled")
+  assert(rawequal(next_lease, f.state.lease), "stale release cannot clear the successor lease")
+  expect(true, next_lease:release(), "successor lease can restore its own binding")
+  expect_takeover_loss(f, 2)
+  expect_successor(f, successor, view, writer, "lent_display")
+  assert(
+    rawequal(f.calls.contexts[2], f.calls.detached[2]),
+    "failure detaches only its partial context"
+  )
+  f.layout:destroy()
+  expect(1, f.calls.destroyed, "the partially restored widget is destroyed once")
+  devon.buf.detach(successor, writer)
+end
+
+function cases.external_winclosed_restores_focus_before_callback()
+  for _, mode in ipairs(modes) do
+    for _, route in ipairs({ "restore", "background", "winclosed", "winenter" }) do
+      local origin = new_grid(120, 40)
+      local fallback = api.nvim_open_win(0, false, { win = origin, split = "right" })
+      local chosen = api.nvim_open_win(0, false, { win = origin, split = "below" })
+      local modal, chained, native
+      local callback_count = 0
+      modal = devon.win.new(mode, {
+        role = "confirm",
+        win = fallback,
+        position = "below",
+        width = 40,
+        height = 6,
+        enter = false,
+        on_close = function()
+          callback_count = callback_count + 1
+          expect(false, api.nvim_win_is_valid(native), "on_close runs after native teardown")
+          expect(
+            route == "restore" and origin or chosen,
+            api.nvim_get_current_win(),
+            "focus before on_close"
+          )
+          chained = devon.win.new("float", { role = "prompt", width = 36, height = 1 })
+          assert(chained:open())
+        end,
+      })
+      native = assert(modal:open())
+      api.nvim_set_current_win(route == "background" and chosen or fallback)
+      if route ~= "background" then
+        assert(modal:focus())
+      end
+      if route == "winclosed" then
+        api.nvim_create_autocmd("WinClosed", {
+          pattern = tostring(native),
+          once = true,
+          callback = function()
+            api.nvim_set_current_win(chosen)
+          end,
+        })
+      elseif route == "winenter" then
+        api.nvim_create_autocmd("WinEnter", {
+          once = true,
+          callback = function()
+            api.nvim_set_current_win(chosen)
+          end,
+        })
+      end
+      api.nvim_win_close(native, true)
+      scheduled_checkpoint()
+      expect(1, callback_count, "on_close runs once")
+      expect(chained:winid(), api.nvim_get_current_win(), "the chained modal retains focus")
+      chained:destroy()
+      modal:destroy()
+    end
+  end
+end
+
 if arg[1] then
   vim.o.runtimepath = assert(arg[2], "child runtimepath required")
   vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
