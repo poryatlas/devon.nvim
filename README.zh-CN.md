@@ -16,7 +16,7 @@
 
 ## 项目设计
 
-1. **精简零依赖原生内核。** 基于 **Neovim >= 0.11.0** 洁净室构建，零第三方运行时依赖，不提供顶层 `plugin/` 目录，并将 `v1.0.0` 公共模块严格控制在 **<= 20 个**以内。`require("devon")`、`devon.has()`、`devon.require()`、纯格式化器 `text.compile` 与 `text.fit` 以及状态读取接口均无副作用。21 个 `default = true` 的 `Devon*` 高亮组（上限 24）与唯一 `ColorScheme` augroup 仅在首次产生高亮的操作（或 `setup()`）时惰性初始化。
+1. **精简零依赖原生内核。** 基于 **Neovim >= 0.12.0** 洁净室构建，零第三方运行时依赖，不提供顶层 `plugin/` 目录，并将 `v1.0.0` 公共模块严格控制在 **<= 20 个**以内。`require("devon")`、`devon.has()`、`devon.require()`、纯格式化器 `text.compile` 与 `text.fit` 以及状态读取接口均无副作用。21 个 `default = true` 的 `Devon*` 高亮组（上限 24）与唯一 `ColorScheme` augroup 仅在首次产生高亮的操作（或 `setup()`）时惰性初始化。
 2. **视觉质感、多分辨率适配与 SSH 隔离。** 在 `mouse = ""` 下完整可用且零空闲重绘。支持富样式标题（`DevonTitle`）、三种高亮自定义形态、`"ascii"` / `"unicode"` / 显式开启的 Nerd Font v3 `"nerd"` 图标预设（带运行期 `strdisplaywidth()` 与 `ambiwidth` 处理）、覆盖 `40×12` 至 `320×80` 终端的夹紧 `DevonSize` 尺寸、带迟滞的 `horizontal -> vertical -> single` 方向切换、L0–L5 chrome 降级与焦点提示以及真实文本增量补丁（`render`）。只读尊重 `vim.o.winborder`，绝不覆写 `vim.ui.input` / `vim.ui.select` / `vim.notify`，不绑定 `<leader>` 或遮蔽 `?`（展示窗格默认帮助键 `g?`，动作默认 `nowait = false`），拒绝动画、背景遮罩、`winblend`、滚动条浮窗与每帧重绘 Lua 回调。
 3. **面向宿主与独立客户端的版本化单例。** 编辑器宿主（如 `poryatlas/azalea.nvim`）经 `devon.require(...)` 校验能力后调用一次 `devon.setup(...)`；独立工具客户端（如 `poryatlas/Hoopa` 的 `hoopa-ring.nvim`）将 `poryatlas/devon.nvim` 声明为依赖（不做源码内嵌），通过 `DevonStyle` 按实例定制外观，禁止调用 `setup()`，在无宿主与有宿主模式下行为一致。
 
@@ -92,17 +92,17 @@ local modal = devon.popup.new({
 
 ### 未发布的兼容性与迁移说明
 
-阶段 A 维持 **Neovim >= 0.11.0**，支持 `0.11.x` 和 `0.12.x`。[验证矩阵](docs/PRD.zh-CN.md#verification)保留 `0.11.0`、`0.12.0`、`0.12.6`，增加 `0.12.7` 和过渡样本 `0.13.0`。四个 `0.12` 与 `0.13` 样本都要在附着界面验证 `ui2` 与 `cmdheight = 0`。缓冲区局部自动命令使用 `buffer`，不含 `0.10` 兼容层。
+**本修订要求 Neovim >= 0.12.0**。阶段 B 面向 `0.12.x` 和 `0.13.x`。[验证矩阵](docs/PRD.zh-CN.md#verification)固定为 `0.12.0`、`0.12.7`、`0.13.0`，三版均测试普通附着输入和 `ui2` 搭配 `cmdheight = 0`。`0.12.6` 仍在目标线内，已退出固定抽样。缓冲区局部自动命令继续使用 `buffer`。
 
-**阶段 A 已通过验收。** [验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)对应 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)。使用 `0.11` 时可固定到这一提交。使用阶段 B 前请升级到支持线内的 `0.12.0` 或更高版本，不能假定最新 `main` 始终兼容旧版。
+**使用 `0.11` 时**，请固定到[阶段 A 验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)中的 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)，或升级到目标线内的 `0.12.0` 或更高版本再使用 B。A 的正式支持线为 `0.11.x` 和 `0.12.x`，最新 `main` 可能已无法在旧版上运行。
 
-运行 `:checkhealth devon` 可查看所安装修订的要求。[治理修订](.specify/memory/constitution.md#governance)生效后才能实施 B。按 `main` 上 B 的完整合入提交号找到对应合并请求。获授权维护者在讨论区发布该提交的[验收通过记录](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后，正式支持线才切换为 `0.12.x` 和 `0.13.x`。此前以 A 的已验收提交为准。[Base UI 验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)仅覆盖早期修订。
+运行 `:checkhealth devon` 可查看已安装修订的要求。核实正式支持时，按 `main` 上 B 的完整合入提交号找到对应合并请求。获授权维护者在讨论区发布该提交的[验收通过记录](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后，正式支持线才切换到 B。此前即使已合入，或检查失败、证据缺失、提交不符，也以 A 的已验收提交为准。[Base UI 结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)仅覆盖早期修订。
 
 **客户端兼容性。** API 第 1 级保留全部 14 项稳定能力和 `testing`、`testing.grid` 两项实验能力。用 `devon.has()` 逐项查询。预览、缩放与树节点按需展开计划在第 2 级提供。
 
 **关闭布局。** 展示窗格默认用 `q` 关闭、`g?` 打开帮助。借用代码窗格默认将两键留给编辑器。要恢复原关闭键，在布局上设置 `close_keys = { "q" }`，这会在命中的窗格接管原生 `q` 前缀，包括宏录制。设置 `close_keys = false` 或 `close_keys = {}` 可禁用整个布局的关闭键。单个窗格可设置 `help_key = "g?"` 或 `help_key = false`。原生 `?` 反向搜索保持可用。
 
-**进度与会话。** 两个客户端应使用不同的进程级键，如 `alpha:build` 和 `beta:build`。即使 `source` 不同，同键也会替换旧任务。第 1 级保留按最近更新排序的独立快照和终态过期语义。普通状态栏表达式直接返回 `devon.status()`。拼接格式串时用 `devon.status({ escape_statusline = true })` 转义一次，确保 `50%` 正确显示。保存会话前，宿主在主循环中为每个待清理的客户端调用 `devon.close_all({ client = "alpha" })`，处理清理错误后再决定是否保存。关闭窗口后，进度仍留在当前进程中。
+**进度与会话。** 两个客户端应使用不同的进程级键，如 `alpha:build` 和 `beta:build`。即使 `source` 不同，同键也会替换旧任务。第 1 级保留按最近更新排序的独立快照，仅让完整业务键和代次都匹配的终态过期。普通状态栏表达式直接返回 `devon.status()`。拼接格式串时用 `devon.status({ escape_statusline = true })` 转义一次，确保 `50%` 正确显示。保存会话前，宿主在主循环中为每个待清理的客户端调用 `devon.close_all({ client = "alpha" })`，处理清理错误后再决定是否保存。关闭窗口后，进度仍留在当前进程中。
 
 <a name="readme-architecture"></a>
 

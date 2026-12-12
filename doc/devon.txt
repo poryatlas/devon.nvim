@@ -2,7 +2,7 @@
 
 Devon UI kernel                                                        *devon*
 
-Requires Neovim 0.11.0 or later. Devon uses native Lua and Neovim APIs and
+Requires Neovim 0.12.0 or later. Devon uses native Lua and Neovim APIs and
 has zero third-party runtime dependencies. Loading require("devon") is pure.
 Standalone clients can use the API directly. There is no plugin/ entry script.
 >lua
@@ -345,10 +345,15 @@ spaced at least 100 ms apart.
 :checkhealth devon
     Reports runtime support, feature tiers, host configuration, terminal
     settings, kernel hygiene, and live highlight and icon diagnostics.
-    Target lines are 0.11.x and 0.12.x. The qualification samples are 0.11.0,
-    0.12.0, 0.12.6, 0.12.7 and 0.13.0 (transition). See the delivery record
-    for tested revisions. Pre-release builds precede the same release number.
-    Upgrade builds below 0.11.0. Unknown builds cannot establish the minimum.
+    This revision targets 0.12.x and 0.13.x. The fixed samples are
+    0.12.0, 0.12.7 and 0.13.0. Version 0.12.6 remains in range outside the
+    sample set. Pre-release and development builds precede the matching
+    release. Unknown builds cannot establish the minimum.
+
+    Upgrade older versions to at least 0.12.0. To stay on 0.11, pin stage A
+    at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f. API level 1 stays intact.
+    Check the delivery record in the pull request for the final commit.
+    Stage A governs public support until the stage B pass is published.
 
 Experimental ui.testing.with_size(cols, lines, fn, opts?) controls a headless
 screen for tests. Real UI resizing can emit intermediate events. This helper

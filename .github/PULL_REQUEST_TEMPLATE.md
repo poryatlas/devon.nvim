@@ -25,23 +25,24 @@ combinations `N/A`.
   in the PR discussion after matching local and hosted checks. Retest a changed
   final revision. Keep raw logs and local paths private.
 
-Stage A and governance keep the 0.11.0 floor and the 0.11.x / 0.12.x lines.
-Test 0.11.0, 0.12.0, 0.12.6, 0.12.7 and 0.13.0. The [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)
-governs public support until B's final passing record is published in its PR.
+Stage B requires Neovim 0.12.0 and targets 0.12.x / 0.13.x. Run all checks
+on 0.12.0, 0.12.7 and 0.13.0. Keep 0.12.6 in range outside the fixed matrix.
+The [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)
+governs public support until an authorized maintainer publishes the final
+B commit's passing record in its PR. Include the pin or upgrade path for 0.11.
 
 - Governance PRs must explain the constitutional version change and synchronize
   AGENTS.md, this template and all five bilingual pairs. Record approval,
   merged SHA on main, effective text, resolved conflicts and both CI events.
-- Before B, verify that the amendment is effective and record the outcome of
-  `git merge-base --is-ancestor "$GOVERNANCE_SHA" HEAD` on the B branch.
-  B targets 0.12.x / 0.13.x from 0.12.0. Test 0.12.0, 0.12.7 and 0.13.0.
-  Keep 0.12.6 in range. Retire only 0.11-specific adaptations and verify
+- For the B transition, verify the [effective amendment](https://github.com/poryatlas/devon.nvim/pull/4)
+  and record `git merge-base --is-ancestor "$GOVERNANCE_SHA" HEAD` on the
+  B branch. Retire only proven 0.11-specific adaptations and verify
   level-1 MRU order, independent snapshots and expiry by full key and generation.
 
 | Verification layer | Version and revision | Command and evidence | Result | Notes or reason |
 | --- | --- | --- | --- | --- |
 | Offline headless, 9 original suites, added regressions, six layout bands (seven sizes including both ultrawide samples) | | | | |
-| Attached input on every sample and ui2 with cmdheight=0 on each 0.12/0.13 sample | | | | |
+| Ordinary attached input and ui2 with cmdheight=0 on all three samples | | | | |
 | Experimental grid, five original screens, one-cell round trip, events and cleanup | | | | |
 | Local PTY, 22 original and five added scenarios separately, mouse disabled, clipboard isolation | | | | |
 | Real SSH, terminal settings and bytes each way | | | | |

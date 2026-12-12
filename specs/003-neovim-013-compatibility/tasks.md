@@ -210,13 +210,14 @@ description: "规格 003 的分故事实施与验证清单，覆盖 Neovim 0.13 
 
 - [X] T083 [US6] A 通过后，在独立主题分支按[治理程序](../../.specify/memory/constitution.md#governance)修订 `.specify/memory/constitution.md`，同一合并请求同步 `AGENTS.md`、`.github/PULL_REQUEST_TEMPLATE.md` 及 T075–T079 五组双语资料。明确[政策快照.正式支持线、政策快照.规则修订、政策快照.生效状态、推进规则.正式治理修订生效](data-model.md#4-资格与政策)、语义版本依据、授权实施 B 的条件和 B 通过记录发布前仍以 A 已验收提交履行承诺的规则。只退役 0.11 专用适配，保留第 1 级 MRU、快照和过期。提交前移除临时影响报告。
   - 本项记录同一分支中的修订提案与配套资料。宪法 `1.0.2` → `2.0.0` 按主版本修订，因为原则 I 的强制平台条件改为分阶段生效，且不再允许随上游发版自动移除第 1 级进度存储。审批、合入、生效和 B 基点另由 T084 核实。
-- [ ] T084 [US6] 核对治理合并请求和 `main` 实际合入的 `.specify/memory/constitution.md`。记录审批、正式版本、合入修订与生效依据，逐项验证冲突已消除、配套同步且生效条件满足。用 `git merge-base --is-ancestor` 确认 B 主题分支基点包含该修订。仅批准、未生效或任一核对失败均维持 A，禁止开始 T085–T095。
-- [ ] T085 [US6] T084 全部满足后，先在 `tests/test_status_health.lua`、`tests/test_matrix_host.lua` 设置 B 的预期，验证 0.11 固定 A 与升级指引、0.12.0 底线、0.12.6 在目标线内但不属固定样本、0.12.7 和 0.13.0 的矩阵身份。按[判定表](contracts/host.md#健康报告和支持状态)对照 B 栏全部等级，验证最低版预发布、开发版、未知构建及同名任务代次，先记录与 A 实现的差异。
-- [ ] T086 [US6] 在 `lua/devon/health.lua`、`lua/devon/types.lua`、`doc/devon.txt` 呈现 B 修订的运行底线、目标支持线、样本和迁移说明，明确资格另查交付记录，保留第 1 级接口。复测低版本错误、固定 A 的指引、矩阵外范围提示和未知构建处理，避免将任何未实测构建写成通过。
-- [ ] T087 [US6] 审核 `lua/devon/style.lua`、`lua/devon/win.lua`、`lua/devon/render.lua` 与 `lua/devon/status.lua` 的旧版适配。仅移除证明确属 0.11 专用的路径，保留 0.12.0 所需的 `buffer`、旧版分屏与目标页测量、命名标记恢复及第 1 级进度行为。对照 `tests/test_entrypoint_theme.lua` 的版本分支。
-- [ ] T088 [US6] 对照已生效的 `.specify/memory/constitution.md` 和 `AGENTS.md`，将 `.github/PULL_REQUEST_TEMPLATE.md` 与 T075–T079 五组英中资料切换到 B 的验收要求。复核最低版本、支持线、主矩阵、附着条件及进度政策。在双语 README 的 `#readme-platforms` 未发布说明写明 A 的完整提交号与结论链接、如何查找 B 合并请求的通过记录、0.11 固定 A 或升级的路径、0.12.6 抽样变化、第 1 级承诺及正式生效条件。保留 A 和历史规格事实。
-- [ ] T089 [US6] 将 `.github/workflows/ci.yml` 主矩阵切为 0.12.0、0.12.7、0.13.0，三版全跑 `ui2` 和各自的离线及终端检查。核对发行包摘要、运行时配套、工作流标题、选择条件和实际运行分支。保留 T070 的修订记录与失败判定。
-- [ ] T090 [US6] 按 `specs/003-neovim-013-compatibility/contracts/qualification.md` 对 A 存档和 B 当前修订逐项复查 T073–T089。运行 `tests/test_status_health.lua` 与 `tests/test_matrix_host.lua`，核对诊断、治理、文档、能力及未来条件的一致性，逐项比对两版 README 未发布说明与支持边界，复查 T065 的未发布和失败场景均指向 A，确认历史结果未改写。
+- [X] T084 [US6] 核对治理合并请求和 `main` 实际合入的 `.specify/memory/constitution.md`。记录审批、正式版本、合入修订与生效依据，逐项验证冲突已消除、配套同步且生效条件满足。用 `git merge-base --is-ancestor` 确认 B 主题分支基点包含该修订。仅批准、未生效或任一核对失败均维持 A，禁止开始 T085–T095。
+  - [治理 PR #4](https://github.com/poryatlas/devon.nvim/pull/4) 经维护者授权的独立 AI 审查通过后合入 [`13f2036deed0e46f2f28cc4a45df97d288326bbf`](https://github.com/poryatlas/devon.nvim/commit/13f2036deed0e46f2f28cc4a45df97d288326bbf)。[合并前](https://github.com/poryatlas/devon.nvim/actions/runs/48958576155)和[合入后](https://github.com/poryatlas/devon.nvim/actions/runs/48960406020)六项检查均通过。已核实合入条文、配套资料和冲突消除情况，宪法 `2.0.0` 生效。B 分支以该提交为基点，祖先检查通过。
+- [X] T085 [US6] T084 全部满足后，先在 `tests/test_status_health.lua`、`tests/test_matrix_host.lua` 设置 B 的预期，验证 0.11 固定 A 与升级指引、0.12.0 底线、0.12.6 在目标线内但不属固定样本、0.12.7 和 0.13.0 的矩阵身份。按[判定表](contracts/host.md#健康报告和支持状态)对照 B 栏全部等级，验证最低版预发布、开发版、未知构建及同名任务代次，先记录与 A 实现的差异。
+- [X] T086 [US6] 在 `lua/devon/health.lua`、`lua/devon/types.lua`、`doc/devon.txt` 呈现 B 修订的运行底线、目标支持线、样本和迁移说明，明确资格另查交付记录，保留第 1 级接口。复测低版本错误、固定 A 的指引、矩阵外范围提示和未知构建处理，避免将任何未实测构建写成通过。
+- [X] T087 [US6] 审核 `lua/devon/style.lua`、`lua/devon/win.lua`、`lua/devon/render.lua` 与 `lua/devon/status.lua` 的旧版适配。仅移除证明确属 0.11 专用的路径，保留 0.12.0 所需的 `buffer`、旧版分屏与目标页测量、命名标记恢复及第 1 级进度行为。对照 `tests/test_entrypoint_theme.lua` 的版本分支。
+- [X] T088 [US6] 对照已生效的 `.specify/memory/constitution.md` 和 `AGENTS.md`，将 `.github/PULL_REQUEST_TEMPLATE.md` 与 T075–T079 五组英中资料切换到 B 的验收要求。复核最低版本、支持线、主矩阵、附着条件及进度政策。在双语 README 的 `#readme-platforms` 未发布说明写明 A 的完整提交号与结论链接、如何查找 B 合并请求的通过记录、0.11 固定 A 或升级的路径、0.12.6 抽样变化、第 1 级承诺及正式生效条件。保留 A 和历史规格事实。
+- [X] T089 [US6] 将 `.github/workflows/ci.yml` 主矩阵切为 0.12.0、0.12.7、0.13.0，三版全跑 `ui2` 和各自的离线及终端检查。核对发行包摘要、运行时配套、工作流标题、选择条件和实际运行分支。保留 T070 的修订记录与失败判定。
+- [X] T090 [US6] 按 `specs/003-neovim-013-compatibility/contracts/qualification.md` 对 A 存档和 B 当前修订逐项复查 T073–T089。运行 `tests/test_status_health.lua` 与 `tests/test_matrix_host.lua`，核对诊断、治理、文档、能力及未来条件的一致性，逐项比对两版 README 未发布说明与支持边界，复查 T065 的未发布和失败场景均指向 A，确认历史结果未改写。
 
 **检查点**　A 的证据、治理生效记录及 B 的候选说明分别可查。B 的最终资格取决于下阶段在同一最终修订取得的结果。
 
@@ -226,9 +227,9 @@ description: "规格 003 的分故事实施与验证清单，覆盖 Neovim 0.13 
 
 **目标**　以同一 B 修订复查静态约束、三版资格和所有成功标准。
 
-- [ ] T091 [P] 按 `.github/workflows/ci.yml` 与 `stylua.toml` 运行全量 Lua 格式和加载检查、`tests/run.sh` 及三个 Git 钩子的 `sh -n`、路径和仓库规定的静态检查。按工作流用空树对照整个受验提交检查空白，再核对实际差异及新增文件的 UTF-8、末尾换行和空白。
-- [ ] T092 [P] 对照 `AGENTS.md`、`.specify/memory/constitution.md` 和 `docs/DESIGN.md` 复核下表六项原则。对 T075–T079 五对文档逐章核对显式锚点、签名、数量、版本和里程碑，验证全部 Markdown 相对链接及标题锚点。
-- [ ] T093 在 B 候选修订的独立干净检出按 `specs/003-neovim-013-compatibility/quickstart.md` 执行 `DEVON_PHASE=B` 的 15 行命令与手工对照。按[推进规则.B 三版在新修订上重验](data-model.md#4-资格与政策)核对三版各 9/9、六档、原五组画面与新增极窄网格往返、22/22、3/3 加载、新增用例及附着 3/3，复查原样例未改。
+- [X] T091 [P] 按 `.github/workflows/ci.yml` 与 `stylua.toml` 运行全量 Lua 格式和加载检查、`tests/run.sh` 及三个 Git 钩子的 `sh -n`、路径和仓库规定的静态检查。按工作流用空树对照整个受验提交检查空白，再核对实际差异及新增文件的 UTF-8、末尾换行和空白。
+- [X] T092 [P] 对照 `AGENTS.md`、`.specify/memory/constitution.md` 和 `docs/DESIGN.md` 复核下表六项原则。对 T075–T079 五对文档逐章核对显式锚点、签名、数量、版本和里程碑，验证全部 Markdown 相对链接及标题锚点。
+- [X] T093 在 B 候选修订的独立干净检出按 `specs/003-neovim-013-compatibility/quickstart.md` 执行 `DEVON_PHASE=B` 的 15 行命令与手工对照。按[推进规则.B 三版在新修订上重验](data-model.md#4-资格与政策)核对三版各 9/9、六档、原五组画面与新增极窄网格往返、22/22、3/3 加载、新增用例及附着 3/3，复查原样例未改。
 - [ ] T094 按[托管验证与修订匹配](contracts/qualification.md#托管验证与修订匹配)核实 `.github/workflows/ci.yml` 在 B 合并请求和合入后 `main` 推送的三版结果。最终检出修订变化时重跑 T091–T093。依据 `.github/PULL_REQUEST_TEMPLATE.md` 分列本地 PTY、真实 SSH 与双向字节、模拟宿主与锁定版 azalea.nvim、外部客户端、macOS 校准。两阶段有条件项目均记录实测或缺失原因及所属里程碑。
 - [ ] T095 用 `specs/003-neovim-013-compatibility/spec.md` 和 `specs/003-neovim-013-compatibility/contracts/qualification.md` 对照下表、A 与 B 的四层证据及治理记录，复核 SC-001 至 SC-008。按[推进规则.同步对外发布支持结论、一次记录.结论链接](data-model.md#4-资格与政策)核对两版 README 平台章节的未发布说明，取得授权后按[交付契约](contracts/qualification.md#交付记录与支持生效)在 B 合并请求发布通过记录，列明最终完整提交号、支持范围、迁移与未验项目。仅发布后切换正式支持。未通过或未发布则不勾选，继续指向 A。
 

@@ -968,7 +968,7 @@ function cases.popup_relative_border_roundtrip()
       vim.wait(1000, function()
         local cfg = api.nvim_win_get_config(id)
         if size == 1 then
-          return cfg.border == nil or cfg.border == "none"
+          return cfg.border == "none"
         end
         return vim.deep_equal(border, cfg.border)
       end, 5),
@@ -1125,7 +1125,6 @@ end
 
 function cases.split_preflight_float_target()
   local style = require("devon").style
-  local can_split = fn.has("nvim-0.12") == 1
   vim.o.equalalways = false
   vim.o.winwidth = 12
   vim.o.winminwidth = 12
@@ -1139,37 +1138,30 @@ function cases.split_preflight_float_target()
     local target_height = api.nvim_win_get_height(target)
     local target_pos = api.nvim_win_get_position(target)
     local result = style.split_opts(opts)
-    expect(can_split, result.fits, "implicit split from a float matches the native version")
+    expect(true, result.fits, "an implicit split uses the last ordinary window")
     expect(nil, result.win, "resolved target does not add a result field")
     local config = { split = result.position, win = opts.win, height = math.max(1, result.height) }
-    if can_split then
-      local child = api.nvim_open_win(0, false, config)
-      expect(target_width, result.inner_width, "preflight uses the last ordinary pane width")
-      expect(target_width, api.nvim_win_get_width(child), "native split uses the same width")
-      expect(
-        target_height - 1 - vim.o.winminheight,
-        result.height,
-        "preflight clamps to target height"
-      )
-      expect(
-        result.inner_height,
-        api.nvim_win_get_height(child),
-        "native split uses the clamped height"
-      )
-      expect(target_pos, api.nvim_win_get_position(child), "native split is above the target pane")
-      api.nvim_win_close(child, true)
-    else
-      expect_split_error(config, "Cannot split a floating window")
-    end
+    local child = api.nvim_open_win(0, false, config)
+    expect(target_width, result.inner_width, "preflight uses the last ordinary pane width")
+    expect(target_width, api.nvim_win_get_width(child), "native split uses the same width")
+    expect(
+      target_height - 1 - vim.o.winminheight,
+      result.height,
+      "preflight clamps to target height"
+    )
+    expect(
+      result.inner_height,
+      api.nvim_win_get_height(child),
+      "native split uses the clamped height"
+    )
+    expect(target_pos, api.nvim_win_get_position(child), "native split is above the target pane")
+    api.nvim_win_close(child, true)
   end
 
   local float = open_float()
   expect(owner, fn.win_getid(fn.winnr("#")), "previous window is the wider pane")
   expect(false, style.split_opts({ position = "right" }).fits, "narrow target would raise E36")
-  expect_split_error(
-    { split = "right", width = 12 },
-    can_split and "E36" or "Cannot split a floating window"
-  )
+  expect_split_error({ split = "right", width = 12 }, "E36")
   check_stacked_split(narrow, { position = "above", height = 99 })
   expect(false, style.split_opts({ win = float }).fits, "explicit floating target cannot be split")
   expect_split_error({ split = "above", win = float, height = 2 }, "Cannot split a floating window")

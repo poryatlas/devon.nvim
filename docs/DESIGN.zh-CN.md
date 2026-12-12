@@ -6,11 +6,11 @@
 
 本文档定义 `poryatlas/devon.nvim`（`require("devon")`）的架构模型、工程模式、禁止反模式、目标仓库目录布局（`v1.0.0` 公共模块上限 **<= 20 个**）、LuaCATS 公共类型契约、视觉/主题/图标/多分辨率适配规范、Layer 0–3 模块接口，以及宿主与独立客户端集成约定。
 
-**阶段 A 与治理修订（未发版）** 保持 Neovim 最低版本 `0.11.0`，正式支持 `0.11.x` 和 `0.12.x`。过渡矩阵覆盖 `0.11.0`、`0.12.0`、`0.12.6`、`0.12.7` 和 `0.13.0`，后四版另须验证实际附着的 `ui2` 与 `cmdheight = 0`。`0.13.0` 是支持线外的附加验证样本。各修订的结果见[平台与交付记录](../README.zh-CN.md#readme-platforms)。
+**阶段 B** 要求 Neovim `0.12.0` 或更高版本，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。对 `0.12.0`、`0.12.7` 和 `0.13.0` 逐版验证普通附着界面下的按键与缩放（`plain`），另测实际附着的 `ui2` 与 `cmdheight = 0`。`0.12.6` 仍在目标线内，退出固定抽样。
 
-**阶段 B 的设计边界。** [阶段 A 已通过验收](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)。实施 B 前须核实独立的[治理修订](../.specify/memory/constitution.md#governance)已获批并在 `main` 生效，且 B 分支基点包含该修订。B 候选以 `0.12.0` 为底线，目标为 `0.12.x` 与 `0.13.x`。获授权维护者在 B 合并请求发布最终修订的通过记录前，正式支持仍以 A 的已验收提交为准。
+[治理修订](../.specify/memory/constitution.md#governance)已授权实施 B。获授权维护者在 B 合并请求讨论区发布最终修订的通过记录前，正式支持以[阶段 A 的已验收提交](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)为准。`0.11` 用户可[固定到 A 或升级](../README.zh-CN.md#readme-platforms)。
 
-仅退役可证实只为 `0.11` 服务的适配。保留 `0.12.0` 所需的 `buffer`、旧版分屏及目标标签页测量路径，继续恢复命名标记。第 1 级进度在进程内按最近更新优先排序，返回独立快照，按完整业务键及代次过期。未来可选的原生进度转发不能替代该存储。
+仅退役已证实只服务于 `0.11` 的适配。保留 `0.12.0` 所需的分屏调整和目标标签页测量路径，继续恢复命名标记。缓冲区局部自动命令须使用 `buffer`（绝不使用 `buf`），不得同时传入 `pattern`。第 1 级进度在进程内按最近更新优先排序，返回独立快照，按完整业务键及代次过期。计划中的可选原生进度适配器须保留该存储。
 
 <a name="motivation"></a>
 
@@ -19,25 +19,25 @@
 编辑器宿主（`poryatlas/azalea.nvim`）与独立 Neovim 前端工具客户端（如 `poryatlas/Hoopa` 的 `hoopa-ring.nvim`），共同需要一个专为真实 SSH 终端与克制缓冲隔离打造的小而稳、带版本契约的原生 Lua UI 内核：
 
 1. **上游维护停滞与缺少版本化公共契约：** 低频维护的传统包装库（如 [`MunifTanjim/nui.nvim`](https://github.com/MunifTanjim/nui.nvim) 的树行号回归 [`#421`](https://github.com/MunifTanjim/nui.nvim/issues/421) / 修复 [`#422`](https://github.com/MunifTanjim/nui.nvim/pull/422) 长期未合入）会锁死下游版本；而面向终端用户的 QoL 套件（如 `snacks.nvim`）不提供通用稳定 ID 表格/树原语，也不向第三方插件依赖承诺版本化的 `api_level` 稳定契约。
-2. **真实终端正确性、视觉质感与多分辨率适配：** 朴素宽度计算会导致 CJK、`ambiwidth=double` 符号、制表符与 emoji 错位；整缓冲 `nvim_buf_set_lines` 替换会偏移或清除无关标记；`on_lines` 文本锁内同步调用 `on_change` 触发 `E565`（参见 [`nui.nvim` `input/init.lua`](https://github.com/MunifTanjim/nui.nvim/blob/f535005e6ad1016383f24e39559833759453564e/lua/nui/input/init.lua#L82-L93) 与 Neovim [textlock 文档](https://github.com/neovim/neovim/blob/v0.11.0/runtime/doc/api.txt#L367-L377)）；同步 `<CR>` 提交在真实 PTY 下丢失同批括号粘贴；无上限比例在 4K 超宽屏上过度拉伸，而僵硬断点又会压扁窄高 tmux 窗格。
+2. **真实终端正确性、视觉质感与多分辨率适配：** 朴素宽度计算会导致 CJK、`ambiwidth=double` 符号、制表符与 emoji 错位；整缓冲 `nvim_buf_set_lines` 替换会偏移或清除无关标记；`on_lines` 文本锁内同步调用 `on_change` 触发 `E565`（参见 [`nui.nvim` `input/init.lua`](https://github.com/MunifTanjim/nui.nvim/blob/f535005e6ad1016383f24e39559833759453564e/lua/nui/input/init.lua#L82-L93) 与 Neovim [textlock 文档](https://github.com/neovim/neovim/blob/v0.12.0/runtime/doc/api.txt#L352-L362)）；同步 `<CR>` 提交在真实 PTY 下丢失同批括号粘贴；无上限比例在 4K 超宽屏上过度拉伸，而僵硬断点又会压扁窄高 tmux 窗格。
 3. **体量克制的宿主无关单例：** Devon 定位为进程级插件依赖（不可内联多份拷贝），以清晰的 Layer 0–3 底座、统一的 `DevonStyle` 外观定制和明确的停止线，随 Neovim `0.12+` 核心演进保持轻巧、沉静与高速。
 
 <a name="engineering-patterns"></a>
 
 ## 2. 采纳的 8 条工程模式
 
-综合社区久经考验的原生 Neovim UI 实现（包括去 `nui.nvim` 先例 [`esmuellert/codediff.nvim` PR #260](https://github.com/esmuellert/codediff.nvim/pull/260) 以及 `lazy.nvim`、`mason.nvim`、`snacks.nvim`、`trouble.nvim` v3、`diffview.nvim`、`neogit`、`grug-far.nvim`、`kubectl.nvim`、`overseer.nvim`、`mini.nvim`、`nvim-dap-ui` 与 `neotest`），Devon.nvim 以 MIT 洁净室方式固化 **8 条工程模式**：
+综合社区久经考验的原生 Neovim UI 实现（包括 [`esmuellert/codediff.nvim` PR #260](https://github.com/esmuellert/codediff.nvim/pull/260) 以及 `lazy.nvim`、`mason.nvim`、`snacks.nvim`、`trouble.nvim` v3、`diffview.nvim`、`neogit`、`grug-far.nvim`、`kubectl.nvim`、`overseer.nvim`、`mini.nvim`、`nvim-dap-ui` 与 `neotest`），Devon.nvim 以 MIT 洁净室方式固化 **8 条工程模式**：
 
-| 编号 | 工程模式 | 开源参考 | 对 `devon.nvim` 的要求 |
+| 编号 | 工程模式 | 开源参考 | Devon.nvim 要求 |
 | --- | --- | --- | --- |
 | **P1** | **共享文档编译为真实文本行 + 最小增量补丁** | [`lazy.nvim` `view/text.lua`](https://github.com/folke/lazy.nvim/blob/306a05526ada86a7b30af95c5cc81ffba93fef97/lua/lazy/view/text.lua#L63-L113) · [`mason.nvim` `ui/display.lua`](https://github.com/mason-org/mason.nvim/blob/2a6940af80375532e5e9e7c1f2fc6319a1b7a69d/lua/mason-core/ui/display.lua#L29-L43) · [`overseer.nvim` `render.lua`](https://github.com/stevearc/overseer.nvim/blob/a93d9f6d6defdac4bcd6d2c8ba988650e42e0a0e/lua/overseer/render.lua#L5-L48) | 先规范化控制字节/制表符并在运行态 `ambiwidth` 下测量图标槽位，再经 `strdisplaywidth()` 编译为强类型 `DevonDoc` 与 UTF-8 字节区间 `[start_byte, end_byte)`，通过 Layer 0 `render.apply` 最小补丁写入（无变更 0 写入；局部/变更段写入与 `nvim_buf_set_text` 保护无关标记与折叠）。虚拟文本仅作装饰。 |
 | **P2** | **逻辑身份独立于屏幕行号** | [`mason.nvim` 光标恢复](https://github.com/mason-org/mason.nvim/blob/2a6940af80375532e5e9e7c1f2fc6319a1b7a69d/lua/mason-core/ui/display.lua#L294-L319) · [`codediff.nvim` `ui/lib/tree.lua`](https://github.com/esmuellert/codediff.nvim/blob/d72a1ece94826ca3e46744b5d76b44306038ff7c/lua/codediff/ui/lib/tree.lua#L189-L269) · [`trouble.nvim` v3](https://github.com/folke/trouble.nvim) · [反例：`nui.nvim#421`](https://github.com/MunifTanjim/nui.nvim/issues/421) | 表格与树以唯一稳定 `id` 持久化选中与展开态；变更缓冲前先校验 ID 并原子构建下一代 `id -> row` 与 `row -> id` 索引，在每个关联窗口内经 `winsaveview()` 恢复选中项与视口偏移。 |
 | **P3** | **三元所有权分离与 `DevonWidget` 挂载协议** | [`snacks.nvim` `win.lua`](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/win.lua#L541-L581) · [`trouble.nvim` `preview.lua`](https://github.com/folke/trouble.nvim/blob/main/lua/trouble/view/preview.lua) · [`diffview.nvim`](https://github.com/sindrets/diffview.nvim) | 严格区分（1）自有 scratch 缓冲（展示 vs 打开态可编辑的 `prompt`/`composer`）、（2）调用方出借的独占展示缓冲与（3）借入 `role = "code"` 缓冲（绝不改写文本、`modifiable`、`filetype`、`undolevels`、`winfixbuf`、基线 UI `win_opts` 或焦点 `winhighlight`）。通过强类型 `DevonWidget` + `DevonAttachmentContext` 挂载控件。 |
 | **P4** | **请求令牌、取消链与 fast-event 安全** | [`grug-far.nvim` `tasks.lua`](https://github.com/MagicDuck/grug-far.nvim/blob/91b7e58b6ffc6ddad5acb7a7c1df21257724449e/lua/grug-far/tasks.lua#L84-L123) | 句柄构造函数在主循环同步执行；异步任务启动时捕获单调请求令牌（`guard:next()`）并在应用结果时校验 `guard:is_current(token)`。fast-event 投递经 `vim.schedule` 排队，高频刷新按事件循环 tick 合并。 |
-| **P5** | **多维有界流式日志与按窗口阅读位置保护** | [`grug-far.nvim` 更新队列](https://github.com/MagicDuck/grug-far.nvim/blob/91b7e58b6ffc6ddad5acb7a7c1df21257724449e/lua/grug-far/actions/search.lua#L133-L158) · [`kubectl.nvim` 日志会话](https://github.com/ramilito/kubectl.nvim/blob/e60cadd8845cced40b9feb1f996faf576a5f6ea8/lua/kubectl/views/logs/session.lua#L139-L185) | 自有日志首次写入前设局部 `undolevels = -1`；同时限制显示 `max_lines`、待刷字节数与未换行半行长度；剥离 ANSI/`\r`；顶部裁剪按窗口同步修正读者光标与 `topline`；仅开启跟随且位于末尾时自动滚底。 |
-| **P6** | **钳制多分辨率方向切换、保 `winid` 与模态焦点栈** | [`snacks.nvim` `layout.lua`](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/layout.lua#L112-L164) · [`diffview.nvim`](https://github.com/sindrets/diffview.nvim) | 用 `min`/`max` 钳制跨分辨率尺寸；按实际容纳能力 + 迟滞防抖驱动 `horizontal -> vertical -> single` 方向链；同时监听 `VimResized` 与 `WinResized`；缩放与隐藏尽量保 `winid`；仅在 Devon 主动关闭唯一标签页最后一窗时避免 `E444`；嵌套模态框按 `(tabpage, winid)` 逐层还原焦点。 |
+| **P5** | **多维有界流式日志与按窗口阅读位置保护** | [`grug-far.nvim` 更新队列](https://github.com/MagicDuck/grug-far.nvim/blob/91b7e58b6ffc6ddad5acb7a7c1df21257724449e/lua/grug-far/actions/search.lua#L133-L158) · [`kubectl.nvim` 日志会话](https://github.com/ramilito/kubectl.nvim/blob/e60cadd8845cced40b9feb1f996faf576a5f6ea8/lua/kubectl/views/logs/session.lua#L139-L185) | 自有日志首次写入前设局部 `undolevels = -1`；同时限制显示 `max_lines`、待刷字节数与未换行半行长度；剥离 ANSI/`\r`；顶部裁剪按窗口同步修正读者光标与 `topline`；仅在 `follow` 开启且窗口位于末尾时自动滚底。 |
+| **P6** | **钳制多分辨率方向切换、窗口稳定与模态焦点栈** | [`snacks.nvim` `layout.lua`](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/layout.lua#L112-L164) · [`diffview.nvim`](https://github.com/sindrets/diffview.nvim) | 用 `min`/`max` 钳制跨分辨率尺寸；按实际容纳能力 + 迟滞防抖驱动 `horizontal -> vertical -> single` 方向链；同时监听 `VimResized` 与 `WinResized`；缩放与隐藏尽量保 `winid`；仅在 Devon 主动关闭唯一标签页最后一窗时避免 `E444`；嵌套模态框按 `(tabpage, winid)` 逐层还原焦点。 |
 | **P7** | **防粘贴竞态、防文本锁的提示框提交路径** | [`snacks.nvim` `input.lua`](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/input.lua#L122-L135) · [反例：`nui.nvim` `input`](https://github.com/MunifTanjim/nui.nvim/blob/f535005e6ad1016383f24e39559833759453564e/lua/nui/input/init.lua#L82-L93) | 在文本锁外合并派发 `TextChangedI`/`TextChanged`/`TextChangedP`；将 `<CR>` 视为提交请求，保持缓冲/焦点/插入态直至待处理终端输入（含同批括号粘贴）应用完毕，再读取实时行、合并换行且不 trim 空白、作废待发 `on_change`、关闭、恢复有效焦点并单次回调 `done`。显式映射 `i_<C-c>`。 |
-| **P8** | **单一装饰栏归属（L0–L5 降级梯）+ 解耦动作分发 + `g?` 速查** | [`snacks.nvim` 页脚生成](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/win.lua#L843-L861) · [`mason.nvim` 头部组件](https://github.com/mason-org/mason.nvim/blob/2a6940af80375532e5e9e7c1f2fc6319a1b7a69d/lua/mason/ui/components/header.lua#L23-L31) | 所有 `winbar`/浮窗 `title`/`footer` 统一由 Layer 1 `chrome` 输出（`chrome.fit` L0–L5 降级梯 + 适配救援；绝不占缓冲首行；零每帧 Lua 回调）。动作（默认 `nowait = false`）经 Layer 0 `DevonSelectionSource` 解析，共享缓冲按活跃窗口分发，`detach()` 仅还原 Devon 仍持有的映射与 `winbar`，并由 `g?` 呼出速查。 |
+| **P8** | **单一装饰栏归属（L0–L5 降级梯）+ 解耦动作分发 + `g?` 速查** | [`snacks.nvim` 页脚生成](https://github.com/folke/snacks.nvim/blob/882c996cf28183f4d63640de0b4c02ec886d01f2/lua/snacks/win.lua#L843-L861) · [`mason.nvim` 头部组件](https://github.com/mason-org/mason.nvim/blob/2a6940af80375532e5e9e7c1f2fc6319a1b7a69d/lua/mason/ui/components/header.lua#L23-L31) | 所有 `winbar`/浮窗 `title`/`footer` 统一由 Layer 1 `chrome` 输出（`chrome.fit` L0–L5 降级梯 + 适配救援；绝不占缓冲首行；零每帧 Lua 回调）。动作（默认 `nowait = false`）经 Layer 0 `DevonSelectionSource` 解析，共享缓冲按活跃窗口分发，解除挂载时仅还原 Devon 仍持有的映射与 `winbar`，并由 `g?` 呼出速查。 |
 
 <a name="anti-patterns"></a>
 
@@ -536,7 +536,7 @@ devon.nvim/
   - **21 个规范令牌：** `DevonNormal`、`DevonBorder`、`DevonBorderActive`（默认 `DevonAccent`）、`DevonTitle`、`DevonTitleActive`（默认 `FloatTitle`）、`DevonFooter`、`DevonCursorLine`、`DevonHeader`、`DevonAccent`、`DevonKey`（默认 `Special`）、`DevonDim`（默认 `NonText`）、`DevonMatch`（默认 `Special`）、`DevonOk`、`DevonWarn`、`DevonError`、`DevonInfo`、`DevonMuted`、`DevonStale`、`DevonUnknown`、`DevonEstimated`、`DevonMark`。刻意不设：`DevonBadge` 胶囊背景（16 色终端观感差）、`DevonDiff*`（直接传原生 `Added`/`Changed`/`Removed`/`DiffAdd`）、按控件拆分的令牌家族（改用单实例重映射）。
   - **三种 `setup({ highlights })` 形式：** 链接字符串、显式 `nvim_set_hl` 属性表（只配 RGB 未配 `ctermfg`/`ctermbg` 时在 `:checkhealth devon` 警告）、动态回调函数 `fun(ctx: DevonThemeCtx): table`（惰性求值并在 `ColorScheme` 经 `pcall` 重算，出错回退默认）。单实例 `DevonStyle.highlights` 仅支持令牌名称重映射（在编译区间与拼装 `winhighlight` 时解析，不修改全局高亮也不调 `nvim_win_set_hl_ns`）。
   - **迟到 `setup()` 优先级：** 对全部三种形式统一追踪 Devon 默认、宿主覆写与用户/配色方案定义。未知键忽略并在 `:checkhealth` 报告。
-  - **区间高亮优先级：** 数组 `DevonHl` 严格按 **`行基础高亮 -> 单元格高亮 -> 语义覆盖`**（`DevonMatch` / `DevonMark`）解析，不依赖虚拟文本的 `hl_mode`。
+  - **区间高亮优先级：** 数组 `DevonHl` 严格按 **行基础高亮 → 单元格高亮 → 语义覆盖**（`DevonMatch` / `DevonMark`）解析，不依赖虚拟文本的 `hl_mode`。
   - **内置图标预设（默认 `"ascii"`，可选 `"unicode"` 与显式开启的 Nerd Font v3 `"nerd"`）：**
 
 | 槽位 | `ascii`（默认） | `unicode` | `nerd`（Nerd Font v3，显式开启） | 宽度分组 |
@@ -550,15 +550,16 @@ devon.nvim/
 | `prompt` | `> ` | `❯ ` | `U+F054`（`nf-fa-chevron_right`）+ ` ` | 自由宽度 |
 | `ok` / `warn` / `error` / `info` / `loading` | `+` `!` `x` `i` `...` | `✓` `!` `✗` `i` `…` | `U+F058` `U+F071` `U+F057` `U+F05A` `…`（`nf-fa-circle_check`/`triangle_exclamation`/`circle_xmark`/`circle_info`） | 始终配合文本；`loading` 为静态符号 |
 
-  - 每个槽位按运行时 `strdisplaywidth()`（尊重 `setcellwidths()`）实测，同宽度分组自动对齐至组内最大宽度。`"unicode"` 排除带 emoji 展示属性的码位，且在 `ambiwidth=double` 下发生宽变的符号自动回退至 `"ascii"`（在 `:checkhealth` 报告）。`"nerd"` 严格显式开启（绝不自动探测，宿主可按 `vim.g.have_nerd_font and "nerd" or "ascii"` 接入），采用稳定的 Font Awesome BMP PUA 码位（`U+F000..U+F2FF`，不受 Nerd Font v2->v3 `nf-mdi` 迁移影响），在 `ambiwidth=double` 下保持按运行时 `strdisplaywidth()` 对齐，并在未配置 `setcellwidths()` 时于 `:checkhealth` 给出提示。文件类型/领域图标库（`mini.icons`、`nvim-web-devicons`）保留在零依赖内核之外，可通过 `format_node`、`cells` 或 `DevonTitle` 传入 `DevonFragment[]` 组合；`blend()` 保留在 `doc/devon.txt` 配方中。
+  - 每个槽位按运行时 `strdisplaywidth()`（尊重 `setcellwidths()`）实测，同宽度分组自动对齐至组内最大宽度。`"unicode"` 排除带 emoji 展示属性的码位，且在 `ambiwidth=double` 下发生宽变的符号自动回退至 `"ascii"`（在 `:checkhealth` 报告）。`"nerd"` 严格显式开启（绝不自动探测，宿主可按 `vim.g.have_nerd_font and "nerd" or "ascii"` 接入），采用稳定的 Font Awesome BMP PUA 码位（`U+F000..U+F2FF`，不受 Nerd Font v2->v3 `nf-mdi` 迁移影响），在 `ambiwidth=double` 下保持按运行时 `strdisplaywidth()` 对齐。若 `ambiwidth=double` 且未配置 `setcellwidths()`，则在 `:checkhealth` 给出提示。文件类型/领域图标库（`mini.icons`、`nvim-web-devicons`）保留在零依赖内核之外，可通过 `format_node`、`cells` 或 `DevonTitle` 传入 `DevonFragment[]` 组合；`blend()` 保留在 `doc/devon.txt` 配方中。
 - **`style`（`DevonStyle` 与钳制 `DevonSize`）：**
   - 边框严格按 **单实例 -> `setup()` -> 非空只读 `vim.o.winborder` -> `"rounded"`** 解析（结构浮窗始终 `"none"`）。按实际动态占格扣除 `cmdheight`（含 `0`）、`laststatus`、`showtabline` 及非对称边框边缘。
   - 默认钳制尺寸（`DevonSize`）：控制台浮窗 `{ ratio = 0.85, min = 60, max = 180 }` × `{ ratio = 0.85, min = 16, max = 60 }`；分屏侧栏 `{ ratio = 0.3, min = 30, max = 60 }`；`confirm` `"auto"` `[40, 80]`；`select` `"auto"` `[30, 72]`、最大 60% 高度；`prompt` `{ ratio = 0.5, min = 30, max = 80 }` × `1`；`help` `"auto"` 最大 `100`（宽屏多列网格）。
   - 内部 `zindex < 100`（`layout = 50 < prompt = 60 < composer = 65 < confirm/select = 70 < help = 80`，可配 `zindex_base`）。基线 UI `win_opts` 绝不施加于 `role = "code"` 或 `win_opts = "inherit"`。
 - **`text`（纯函数）与 `render`（公共增量补丁器与自适应列分配器）：**
   - `text.compile(fragments, opts?) -> DevonLine` 与 `text.fit(fragments, width, opts?) -> DevonFragment[]` 均为纯函数，不初始化高亮或自动命令。
-  - `render.apply(bufnr, ns, doc, opts?)` 在触碰缓冲前校验 ID，独立推导文本、区间与 `id <-> row` 差异（无变更或仅高亮变更 0 次文本写入；变更段与 `nvim_buf_set_text` 保护无关标记与折叠），施加水平 `padding`（行首空格；右侧预留宽度、无尾随空格；绝无垂直空行），并实现 `DevonSelectionSource`。
-  - **纯 O(列数) 自适应列分配**按四步处理。（1）当 `sum(min_width) + 分隔符 > 可用宽度` 时依次隐藏最低 `priority` 列，向 `chrome` 右侧槽位提供着 `DevonDim` 的 `+N cols`。（2）分配受 `width`/`max_width` 约束的自然宽度。（3）按 `flex` 分摊盈余宽度。（4）不足时压缩低 `priority` 列至 `min_width` 再以 `icons.truncate` 截断。
+  - `render.apply(bufnr, ns, doc, opts?)` 在写入前校验 ID，独立计算文本、区间和 `id <-> row` 映射的变化。无变更或仅高亮变更时文本写入为零。水平 `padding` 在行首加入空格，右侧仅预留宽度，不写尾随空格或垂直填充行。渲染器实现 `DevonSelectionSource`。
+  - 行数改变时，用 `vim.text.diff` 定位分散的变更段，自下而上写入。行数相同时，用 `nvim_buf_set_text` 按 UTF-8 边界仅写入变更字节。恢复未改文本上的命名标记，调整后缀的字节列并保留行尾哨兵值 `vim.v.maxcol`。无关标记与折叠保持不变。
+  - **纯 O(列数) 自适应列分配**按四步处理。（1）当 `sum(min_width) + separators > width` 时依次隐藏最低 `priority` 列，以 `DevonDim` 高亮向装饰栏 `right` 槽位提供 `+N cols`。（2）分配受 `width`/`max_width` 约束的自然宽度。（3）按 `flex` 分摊盈余宽度。（4）不足时压缩低 `priority` 列至 `min_width` 再以 `icons.truncate` 截断。
 - **`buf` 与 `guard`：**
   - `buf` 为自有临时缓冲（`owned_display` 或 `owned_editable`）设置 `b:devon_role` 和 `b:devon_client`。调用方保留 `lent_display` 和 `borrowed_readonly` 缓冲的销毁权。展示缓冲允许一个文本写入者和多个按命名空间隔离的装饰挂载。借入缓冲不授予文本写入权。Layer 3 重导出 `yank(text, opts?)`。
   - `guard` 提供 `guard.new()`（`:next`、`:is_current`、`:cancel`）、`guard.token()`（`DevonCancelToken`）、按 tick 合并（`batch(fn)`）及异步数据 `vim.in_fast_event()` 调度，保持构造函数同步。
@@ -568,11 +569,11 @@ devon.nvim/
 ## 8. Layer 1 — 窗口、多分辨率布局、装饰栏、动作与预览
 
 - **`win`** 支撑 `devon.popup` 和 `devon.split`。句柄幂等提供 `open()`、`hide()`、`show()`、`update(cfg)`、`focus()`、`is_open()`、`bufnr()`、`winid()`、`set_chrome()` 与 `destroy()`。隐藏与缩放时保留可复用的窗口 ID。浮窗使用 `hide = true` 和 `nvim_win_set_config`。切换缓冲时用 `pcall` 保护操作并恢复 `winfixbuf`，复核窗口与缓冲后才重新应用仍归 Devon 持有的装饰栏。
-  - 分屏仅移动与实际相邻窗框的共享边界，保持另一轴、无关兄弟窗与焦点稳定。有 `nvim_win_resize` 时固定外边，未改轴传 `-1`。旧版通过 `nvim_win_set_width` 或 `nvim_win_set_height` 调整目标窗或前一相邻窗。边界固定或无法确定时保持原状。
+  - 分屏仅移动与实际相邻窗框的共享边界，保持另一轴、无关兄弟窗与焦点稳定。有 `nvim_win_resize` 时固定外边，未改轴传 `-1`。`0.12.0` 等缺少该接口的版本通过 `nvim_win_set_width` 或 `nvim_win_set_height` 调整目标窗或前一相邻窗。边界固定或无法确定时保持原状。
   - 分屏与布局同步打开。`0.13` 的 `DiffUpdated` 期间若打开被拒，须回滚，不能遗留新增窗口、绑定、映射或监听，也不能移动焦点。失败后销毁句柄。按[延后打开配方](../doc/devon.txt)用 `vim.schedule` 排到刷新后尝试一次。执行前复核客户端、请求代次、标签页、来源窗口、缓冲与挂载归属，丢弃过期请求。`guard.schedule` 可能立即执行。
 - **`layout`（`ui.layout.new(spec) -> DevonLayout`）：**
   - 使用 `mode = "float" | "split"`，独立标签页可用 `:tabnew` 配合分屏。第 1 级拒绝 `root`。`orientation = "auto"` 依次尝试 `horizontal`（默认 96 列）、`vertical`（60 列且有 20 行可用空间）、`single`。显式窗格最小尺寸会计入边框或分隔线及装饰栏，`breakpoints` 可覆盖阈值。恢复展开时 `hysteresis` 默认额外要求 4 格。显式方向跳过自动选择。用 `layout:on("orientation", fn)` 订阅方向变化。`single` 下用 `switch_pane` 或 `cycle_pane` 切换聚焦窗格。隐藏窗格返回 `winid = nil`，左槽显示 `routes 1/2` 等窗格位置。
-  - 每个控制台拥有一组可释放的监听，独立窗口自行跟踪尺寸。合并相关的 `VimResized`、`WinResized`、选项、标签页和窗口变化。`update({})` 也会重新测量。按所属页扣除命令行、状态栏与标签栏实际占行，仅扣一次，临时覆盖不占行。旧版离页前缓存 `cmdheight`。未知时推迟后台尺寸写入至回页，绝不套用前台页高度或抢焦点。回页和 `CmdlineLeave` 后复核。
+  - 每个控制台拥有一组可释放的监听，独立窗口自行跟踪尺寸。合并相关的 `VimResized`、`WinResized`、选项、标签页和窗口变化。`update({})` 也会重新测量。按所属页扣除命令行、状态栏与标签栏实际占行，仅扣一次，临时覆盖不占行。若 `cmdheight` 属于标签页局部选项，则直接读取目标页的值。否则按 `0.12.0` 的处理方式，在离页前缓存该值。未知时推迟后台尺寸写入至回页，绝不套用前台页高度或抢焦点。回页和 `CmdlineLeave` 后复核。
   - 按预期窗口 ID 和重排代次区分内部调整与外部关闭，过期回调不得重开已关闭的窗口。仅在 Devon 主动关闭唯一标签页最后一个普通窗口时创建空白替代窗口防止 `E444`。嵌套模态框仅在仍持有焦点时按有效的 `(tabpage, winid)` 逐层恢复焦点。
   - 暴露 `DevonPane` 用于挂载强类型 `DevonWidget`。布局先运行该挂载的 `on_dispose` 钩子，再把同一上下文传给 `detach(ctx)`。多个窗口乱序解除挂载时，控件可释放对应的视图。控件可以忽略这个可选上下文。
 - **`chrome`（单一 `winbar` / `title` / `footer` 归属）：**
@@ -618,7 +619,7 @@ devon.nvim/
   - `status_items()` 与主循环上的可选 `progress_sink(item)` 收到时间戳相同的独立快照。`percent` 缺省、`0` 和 `100` 分别保留。仅 `done = true` 或 `status` 为 `success`、`failed`、`cancel` 时任务结束。当前终态的 `WARN+` 还会送达通知接收方。
   - 终态按 `clear_after_ms` 过期（默认 `3000`，`0` 表示投递后立即移除）。旧代次回调不得投递或移除新项。过期不调用两个接收方。变更和过期均触发 `User DevonStatus`，`on_status_change` 调用间隔至少 `100` 毫秒。关闭视图、退订或调用 `close_all` 后，进度仍保留至到期或进程退出。
 - **`ui.status_items() -> DevonStatusItem[]`** 按最近更新优先返回。**`ui.status(opts?) -> string`** 将换行合并为空格，按 `max_width`（默认 48 格）裁剪最新文本与其他条目计数 `(+N)`，不自动追加百分比。两者均为纯读取，空闲时分别返回 `{}` 和 `""`。
-- **`:checkhealth devon`** 分别报告运行版本、最低要求、目标支持线和固定样本。预发布和开发版低于同号正式版。低于底线时报错并提示升级。其他非正式构建、未知构建及高于支持线的正式版给出警告，阶段 A 的过渡样本 `0.13.0` 单列为提示。须读取本次完整报告，包括宿主设置之后的诊断。实际验收结果以交付记录为准。
+- **`:checkhealth devon`** 分别报告运行版本、最低要求、目标支持线和固定样本。预发布和开发版低于同号正式版。低于 `0.12.0` 时报错并建议升级，对 `0.11` 正式版另提示可固定的提交。未知构建、达到底线的非正式版及高于目标线的正式版给出警告。两条目标线内的正式版均报告正常，包括矩阵外的 `0.12.6` 和矩阵内的 `0.13.0`。须读取本次完整报告，包括宿主设置之后的诊断。实际验收结果以交付记录为准。
 - **`ui.testing`** 属于实验能力。`testing.grid()` 读取屏幕单元格。`testing.with_size` 在进入与恢复时各通知一次完整尺寸，设 `notify = false` 则保持静默。真实缩放可能产生中间事件。若原页 `cmdheight` 被自动夹紧，未观察到显式写入或不同实测值时，即使报错也恢复原值。屏蔽事件后再写相同值与未写入无法区分。不得将原值恢复到其他页。
 
 <a name="host-integration"></a>

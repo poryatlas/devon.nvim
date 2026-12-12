@@ -288,22 +288,8 @@ function M._editor_rect(tab, previous)
   local tabs = vim.o.showtabline
   local row = (tabs == 2 or (tabs == 1 and #api.nvim_list_tabpages() > 1)) and 1 or 0
   local status = vim.o.laststatus >= 2
-  local leaf_status = false
   if vim.o.laststatus == 1 then
-    local tree = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
-    status = tree[1] ~= "leaf"
-    if not status and current == tab then
-      -- A parked split can still reserve a statusline on 0.11. Only the
-      -- foreground frame can tell us about this extra row.
-      local id = tree[2]
-      local bottom = api.nvim_win_get_position(id)[1]
-        + api.nvim_win_get_height(id)
-        + (vim.wo[id].winbar ~= "" and 1 or 0)
-      status = bottom == vim.o.lines - cmdheight - 1
-    elseif not status and previous and previous.tab == tab and previous.leaf_status then
-      status = true
-    end
-    leaf_status = status and tree[1] == "leaf"
+    status = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1] ~= "leaf"
   end
   local reserved = cmdheight and cmdheight + row + (status and 1 or 0)
   return {
@@ -313,7 +299,6 @@ function M._editor_rect(tab, previous)
     row = row,
     width = vim.o.columns,
     height = reserved and math.max(0, vim.o.lines - reserved),
-    leaf_status = leaf_status,
   }
 end
 
@@ -463,7 +448,7 @@ function M.split_opts(opts, _setup_opts)
   local ordinary = is_ordinary_win(win)
   local tab = ordinary and api.nvim_win_get_tabpage(win) or api.nvim_get_current_tabpage()
   local tree = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
-  if target == 0 and not ordinary and vim.fn.has("nvim-0.12") == 1 then
+  if target == 0 and not ordinary then
     -- An implicit split from a float uses the last ordinary window in layout order.
     win = edge_window(tree, true)
     ordinary = true

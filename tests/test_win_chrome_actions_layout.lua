@@ -140,11 +140,6 @@ local function with_available_area(mode, area_for, work)
   end, work)
 end
 
-local function borderless(config)
-  -- 0.11 omits 'border' for a native borderless float. 0.12 reports "none".
-  return config.border == nil or config.border == "none"
-end
-
 local function fragments_text(fragments)
   local parts = {}
   for i, fragment in ipairs(fragments or {}) do
@@ -302,7 +297,7 @@ function cases.window_fit_rescue_and_configured_border()
     local config = api.nvim_win_get_config(winid)
     expect(true, tiny:is_open(), "the rescued window stays open")
     expect({ 1, 1 }, { config.width, config.height }, "the rescued float has a 1x1 interior")
-    assert(borderless(config), "the rescued native window is borderless")
+    assert(config.border == "none", "the rescued native window is borderless")
     expect("", vim.wo[winid].winbar, "one-row borderless float omits its requested title")
     tiny:destroy()
 
@@ -616,7 +611,7 @@ function cases.split_parking_and_anchor_fallback()
   expect({ "leaf", anchor }, fn.winlayout(), "parking frees the split frame")
   assert(api.nvim_win_get_width(anchor) > anchor_width, "anchor reclaims parked split space")
   local parked = api.nvim_win_get_config(winid)
-  assert(parked.relative ~= "" and borderless(parked), "parked split is a borderless float")
+  assert(parked.relative ~= "" and parked.border == "none", "parked split is a borderless float")
   expect(true, parked.hide, "parked split is hidden")
   expect(false, parked.focusable, "parked split is non-focusable")
   expect(true, win:show(), "parked split restores")
@@ -2765,7 +2760,7 @@ function cases.layout_one_by_one_rescue()
     local winid = assert(layout:winid("primary"))
     local config = api.nvim_win_get_config(winid)
     expect({ 1, 1 }, { config.width, config.height }, "rescued pane has exact 1x1 interior")
-    assert(borderless(config), "rescued layout uses a borderless float")
+    assert(config.border == "none", "rescued layout uses a borderless float")
     expect("", vim.wo[winid].winbar, "rescued layout omits chrome on one row")
     expect(nil, layout:winid("detail"), "single layout preflights only its visible pane")
     layout:destroy()
@@ -2869,13 +2864,13 @@ function cases.layout_reservations()
       assert(f.split:open())
     ]])
     step(nil, "single")
-    local retained = ui.exec([[
+    ui.exec([[
       local f=space
       assert(f.split:hide())
       assert(vim.fn.winlayout()[1]=="leaf")
-      return vim.api.nvim_win_get_height(f.host)==19
+      assert(vim.api.nvim_win_get_height(f.host)==20)
     ]])
-    step(nil, retained and "single" or "vertical")
+    step(nil, "vertical")
     ui.exec("assert(space.split:show())")
     step(nil, "single")
     ui.exec("space.split:destroy()")

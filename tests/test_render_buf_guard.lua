@@ -562,6 +562,7 @@ function cases.same_row_utf8_patch_preserves_marks()
   local after_id = api.nvim_buf_set_extmark(bufnr, foreign, 0, tail, { end_col = #old })
   api.nvim_buf_set_mark(bufnr, "a", 1, 0, {})
   api.nvim_buf_set_mark(bufnr, "z", 1, tail, {})
+  api.nvim_buf_set_mark(bufnr, "e", 1, vim.v.maxcol, {})
 
   local calls = {}
   local result = with_replacement(api, "nvim_buf_set_text", function(original)
@@ -595,6 +596,10 @@ function cases.same_row_utf8_patch_preserves_marks()
     api.nvim_buf_get_mark(bufnr, "z"),
     "named mark on suffix follows the edit"
   )
+  expect({ 1, vim.v.maxcol }, api.nvim_buf_get_mark(bufnr, "e"), "end-of-line mark survives growth")
+  render.apply(bufnr, ns, one_line(old))
+  expect({ 1, vim.v.maxcol }, api.nvim_buf_get_mark(bufnr, "e"), "end-of-line mark survives shrink")
+  expect({ 1, tail }, api.nvim_buf_get_mark(bufnr, "z"), "suffix mark follows the reverse edit")
 end
 
 function cases.structural_splices_preserve_retained_rows()

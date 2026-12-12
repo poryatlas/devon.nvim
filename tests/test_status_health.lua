@@ -75,7 +75,7 @@ do
   assert(ok, report)
   expect_health(report, {
     "start Devon UI kernel",
-    "ok Neovim " .. tostring(vim.version()) .. " (minimum 0.11.0)",
+    "ok Neovim " .. tostring(vim.version()) .. " (minimum 0.12.0)",
     "ok Runtime dependencies: native Neovim and Lua",
     "ok Devon has no plugin/ directory",
     "info Custom cell width ranges: " .. #vim.fn.getcellwidths(),
@@ -109,24 +109,27 @@ do
   end
   local real = health()
   expect_health(real, {
-    "info Target lines: 0.11.x, 0.12.x",
-    "info Qualification samples: 0.11.0, 0.12.0, 0.12.6, 0.12.7, 0.13.0",
+    "info Target lines: 0.12.x, 0.13.x\n",
+    "info Qualification samples: 0.12.0, 0.12.7, 0.13.0\n",
     "delivery record",
   })
   -- Supply controlled tuples to the public check, restoring even on an assertion.
   for _, sample in ipairs({
     { "0.10.4", "error", "error Below minimum", false },
     { "0.11.0-rc1", "error", "error Below minimum", false },
-    { "0.11.0", "ok", "ok Within target lines", true },
-    { "0.11.2", "ok", "ok Within target lines", false },
+    { "0.11.0", "error", "error Below minimum", false },
+    { "0.11.2", "error", "error Below minimum", false },
+    { "0.12.0-rc1", "error", "error Below minimum", false },
+    { "0.12.0-dev", "error", "error Below minimum", false },
     { "0.12.0", "ok", "ok Within target lines", true },
-    { "0.12.6", "ok", "ok Within target lines", true },
+    { "0.12.6", "ok", "ok Within target lines", false },
     { "0.12.7", "ok", "ok Within target lines", true },
     { "0.12.8", "ok", "ok Within target lines", false },
-    { "0.12.0-rc1", "ok", "warn Pre-release", false },
+    { "0.12.7-rc1", "ok", "warn Pre-release", false },
     { "0.13.0-dev", "ok", "warn Development", false },
-    { "0.13.0", "ok", "info Outside target lines (transition sample)", true },
-    { "0.13.1", "ok", "warn Outside target lines", false },
+    { "0.13.0", "ok", "ok Within target lines", true },
+    { "0.13.1", "ok", "ok Within target lines", false },
+    { "0.14.0", "ok", "warn Outside target lines", false },
     { "1.0.0", "ok", "warn Outside target lines", false },
     { "unknown", "warn", "warn Unknown build", false },
     { "invalid", "warn", "warn Unknown build", false },
@@ -148,8 +151,11 @@ do
       { minimum .. " Neovim ", details, "fixed sample: " .. (in_matrix and "yes" or "no") }
     )
     if minimum == "error" then
-      expect_health(report, { "upgrade" })
+      expect_health(report, { "upgrade to Neovim 0.12.0" })
     end
+    local pin = "pin stage A at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f"
+    assert((report:find(pin, 1, true) ~= nil) == (name == "0.11.0" or name == "0.11.2"), report)
+    assert(not report:find("transition sample", 1, true), report)
   end
 end
 
@@ -375,6 +381,16 @@ for _, signature in ipairs({
   "ui.guard.token() -> DevonCancelToken",
 }) do
   assert(manual:find(signature, 1, true), signature .. " absent from the calling reference")
+end
+for _, phrase in ipairs({
+  "Requires Neovim 0.12.0",
+  "0.12.x and 0.13.x",
+  "0.12.0, 0.12.7 and 0.13.0",
+  "0.12.6",
+  "316cf0793f2a32bcbb6b05014eefa8dcf56a957f",
+  "delivery record",
+}) do
+  assert(manual:find(phrase, 1, true), phrase .. " absent from the migration notes")
 end
 for _, recipe in ipairs({
   "vim.g.have_nerd_font",

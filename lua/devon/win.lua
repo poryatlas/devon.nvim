@@ -219,16 +219,9 @@ local function restore_focus(origin, excluded)
     and api.nvim_tabpage_is_valid(origin.tabpage)
     and valid_win(origin.winid)
     and api.nvim_win_get_tabpage(origin.winid) == origin.tabpage
+    and not api.nvim_win_get_config(origin.winid).hide
   then
-    local target = origin.winid
-    if api.nvim_win_get_config(target).hide then
-      -- 0.11 can select the hidden alternate itself during a native close.
-      -- Keep any visible native fallback or host redirect in place.
-      target = api.nvim_get_current_win() == target and ordinary_window(origin.tabpage, excluded)
-    end
-    if target then
-      return pcall(api.nvim_set_current_win, target)
-    end
+    return pcall(api.nvim_set_current_win, origin.winid)
   end
   return false
 end
@@ -599,7 +592,7 @@ local function watch_float(self, id)
     local cfg, desired = api.nvim_win_get_config(id), geo.config
     -- Fit rescue toggles the entire border. Remeasuring Neovim's expanded
     -- glyphs would mistake a named border for a wider one at ambiwidth=double.
-    local borderless = cfg.border == nil or cfg.border == "none"
+    local borderless = cfg.border == "none"
     if
       cfg.width ~= desired.width
       or cfg.height ~= desired.height
@@ -1338,7 +1331,7 @@ function Win:open(cfg)
     geo, anchor = popup_geometry(self, self.style, origin)
   else
     anchor = anchor_window(self.style) or 0
-    if anchor == 0 and not is_ordinary(current) and vim.fn.has("nvim-0.12") == 1 then
+    if anchor == 0 and not is_ordinary(current) then
       anchor = edge_window(vim.fn.winlayout(), true)
     end
     origin.anchor_win = anchor == 0 and current or anchor

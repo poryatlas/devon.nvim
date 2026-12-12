@@ -33,7 +33,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 ### 交付项
 
-- 初始化 `stylua.toml`、`lua/devon/types.lua` 与覆盖 CI 验证目标 `0.11.0`、`0.12.0`、`0.12.6` 的 `tests/run.sh`。
+- 初始化 `stylua.toml`、`lua/devon/types.lua` 与覆盖原始 CI 验证目标 `0.11.0`、`0.12.0`、`0.12.6` 的 `tests/run.sh`。
 - 在发布任何不可变 `v0.1.0` 标签前先行验证共享底座：Layer 0 `render`（`DevonSpan`/`DevonLine`/`DevonDoc` + 增量补丁 + `DevonSelectionSource`）、`buf` 三元挂载模式、`guard` 请求/取消令牌、Layer 1 统一 `win` 引擎 + 双窗格 `DevonLayout`/`DevonPane`/`DevonWidget` 挂载协议 + `chrome` 槽位 + `actions` 与 `DevonHandle`。
 - 通过调用方自定义详情窗格与未锁定的 `azalea.nvim` 集成分支实战检验人体工学，确保冻结 `api_level = 1` 前消除布局/句柄/控件形状隐患。
 
@@ -59,7 +59,7 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 - 冻结 **Layer 0**（`theme`、`style`、`text`、`render`、`buf`、`guard`）：
   - **21 个惰性 `default = true` `Devon*` 令牌**（`v1.0.0` 前硬上限 24），支持全部 3 种 `setup({ highlights })` 形态（链接字符串、带 `cterm*` 健康警告的属性表、`pcall` 包裹的 `DevonThemeCtx` 回调）、默认追踪迟到 `setup()`、按实例令牌重映射（`DevonStyle.highlights`）与单一惰性 `ColorScheme` augroup。
   - **14 槽位图标目录**（上限 20），内置 `"ascii"`（默认）、`"unicode"` 与显式开启的 Nerd Font v3 `"nerd"` 预设（绝不自动探测）、部分覆写、运行期 `strdisplaywidth()` 对齐、`"unicode"` 在 `ambiwidth=double` 自动回落 `"ascii"` 及 `:checkhealth` 宽度提示。
-  - **`DevonStyle` 与夹紧 `DevonSize`：** 统一 `title`（`DevonTitle`）、`title_pos`、水平 `padding`（浮窗 `1`、分屏 `0`，无行尾空格、无竖向空行填充）、只读 `vim.o.winborder` 回落链（`实例 > setup() > 非空 vim.o.winborder > "rounded"`）、`role = "code"` 与 `zindex < 100`。
+  - **`DevonStyle` 与夹紧 `DevonSize`：** 统一 `title`（`DevonTitle`）、`title_pos`、水平 `padding`（浮窗 `1`、分屏 `0`，无行尾空格、无竖向空行填充）、只读 `vim.o.winborder` 回落链（`instance > setup() > non-empty vim.o.winborder > "rounded"`）、`role = "code"` 与 `zindex < 100`。
   - 带制表符/控制字节规范化的纯 `text.compile` 与 `text.fit`；公开的 `render.apply` 增量补丁器 + 纯 O(列数) 响应式列宽分配器（`min_width`/`priority`/`flex`、`+N cols`）+ `DevonSelectionSource`；三元缓冲所有权 + `yank()`；请求/取消令牌 + 按 tick 合并。
 - 冻结 **Layer 1**（`win`、`layout`、`chrome`、`actions` 及 `devon.popup`/`devon.split`/`devon.help` 门面）：
   - 统一 `win` 引擎在隐藏与缩放时保持 `winid`。双窗格响应式 `float`/`split` 布局支持 `orientation = "auto" | "horizontal" | "vertical" | "single"`、`breakpoints`、`hysteresis = 4`、`layout:on("orientation", fn)` 与带 `detach(ctx?)` 的 `DevonWidget` 挂载协议。`v0.1.0` 传入预留的 `root` 键时会报错。
@@ -72,7 +72,7 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
   - 浮窗 + 可嵌入窗格 `prompt`（`filetype = "devon_prompt"`、等待同批括号粘贴应用的提交请求 `<CR>`、文本锁外 `on_change`、`i_<C-c>`）。
   - 默认取消的 `confirm`（`DevonConfirmHandle`、独立生效的 `cancel_on` 令牌与可选 `bind`）。两个模态句柄均在清理和恢复适用的焦点后派发终止事件，再调用 `done(...)`。`DevonConfirmHandle.mark_stale?` 延至 `v0.2.0`。[控件契约](DESIGN.zh-CN.md#layer-2-widgets)
 - 交付 **Layer 3**（`init`、`status`、`health`、实验性 `testing`）：
-  - 带合并语义的 `setup()` + 渲染期默认解析 + `progress_sink` 钩子、`api_level = 1`、`features`（14 个稳定与 2 个实验性能力键）、`has()`、`require()`、按客户端隔离的 `close_all(opts?)`、纯只读 `status()`/`status_items()` + 0.12 对齐字段 + `User DevonStatus` 及 `:checkhealth devon`（版本、隔离、缺失 `cterm*`、未知高亮键、`ambiwidth=double` 回落诊断）。
+  - 带合并语义的 `setup()` + 渲染期默认解析 + `progress_sink` 钩子、`api_level = 1`、`features`（14 个稳定与 2 个实验性能力键）、`has()`、`require()`、按客户端隔离的 `close_all(opts?)`、纯只读 `status()`/`status_items()` + 与 0.12 对齐的 `DevonStatusItem` 字段 + `User DevonStatus` 及 `:checkhealth devon`（版本、隔离、缺失 `cterm*`、未知高亮键、`ambiwidth=double` 回落诊断）。
 - 发布步骤待完成。以洁净室 MIT 实现发布不可变的 `v0.1.0` 标签（发布后永不替换或删除），供 `poryatlas/azalea.nvim` 将解引用提交 SHA 写入 `lazy-lock.json`。
 
 <a name="v010-exit-criteria"></a>
@@ -91,7 +91,7 @@ Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neov
 [托管 CI](https://github.com/poryatlas/devon.nvim/actions/runs/48902305405) 已在 `78bba658f044a5e92e723da65f62178da1071ff2` 上通过上述三版验证。[五版过渡阶段](#co-evolution)另在 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) 通过本地与托管验证，见[阶段 A 验收结论](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)。
 
 - 运行全套离线契约与 StyLua 检查。验证模块加载、能力查询、`text.compile`、`text.fit` 与状态读取零副作用，无顶层 `plugin/`，高亮与 `ColorScheme` 仅惰性初始化一次，并验证迟到的宿主 `setup()` 对三种高亮形态的优先级。
-- 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（普通单窗格夹紧为正内径并保留已配置边框、零崩溃；配套受限矩形夹具使带边框内径归零以验收 fit rescue `border -> "none"` + L4/L5 chrome）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
+- 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（普通单窗格夹紧为正内径并保留已配置边框、零崩溃；配套受限矩形夹具使带边框内径降至 `0`以验收 fit rescue `border -> "none"` + L4/L5 chrome）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
 - 通过**确定性渲染开销与状态保护门禁**：500 行无变更渲染执行 **0** 次文本写入；单行单元格或仅高亮更新不触碰无关行、extmark 与命名标记；有界 `log` 同时约束行数、待刷字节与未换行半行。
 - 通过**多窗口、焦点与 PTY 门禁**，覆盖双窗口同缓冲独立视口与乱序 `detach(ctx)`、后台关闭不抢焦点、自定义 `DevonWidget` 详情窗格经历隐藏/显示/缩放/方向切换无损恢复，以及真实本地 PTY 的同批括号粘贴 + `<CR>`、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、`mouse = ""` 与无隐式剪贴板查询的 `yank()`。
 - 分别以独立无宿主模式（不调 `setup()`）与模拟 `azalea.nvim` 宿主桥接模式（客户端分别在 `setup()` 前后加载）运行同一 level-1 控制台夹具，并在后续版本中保持该夹具零改动通过。
@@ -221,15 +221,17 @@ Devon.nvim 拒绝破坏 SSH 字节克制、16 色可读性或内核体积纪律�
 
 ## Neovim 协同演进与退场策略
 
-正式支持 **Neovim `0.11.0`** 起的 `0.11.x` 与 `0.12.x`。[迁移说明](../README.zh-CN.md#readme-platforms)介绍如何核对已安装修订。矩阵列出固定验证目标，实测结论仅适用于受验修订。
+**阶段 B 要求 Neovim >= 0.12.0**，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。`0.12.6` 退出固定抽样，仍在目标线内。[迁移说明](../README.zh-CN.md#readme-platforms)介绍如何按修订查找交付记录。实测结论仅适用于受验提交。
 
-| 阶段 | Neovim 验证目标 | 实际附着 `ui2` 与 `cmdheight = 0` |
+| 阶段 | 固定样本（均验证普通附着输入 `plain`） | 实际附着 `ui2` 与 `cmdheight = 0` |
 | --- | --- | --- |
-| A · 过渡 | `0.11.0`、`0.12.0`、`0.12.6`、`0.12.7`、`0.13.0` | 三个 `0.12` 版本及 `0.13.0` |
-| B · 有条件启动 | `0.12.0`、`0.12.7`、`0.13.0` | 全部三个版本 |
+| A · 已验收 | `0.11.0`、`0.12.0`、`0.12.6`、`0.12.7`、`0.13.0` | 三个 `0.12` 版本及 `0.13.0` |
+| B · 本修订 | `0.12.0`、`0.12.7`、`0.13.0` | 全部三个版本 |
 
-- **阶段 A** 保留原三版门槛，`0.13.0` 属于支持线外的附加验证。五版均须运行 [Base UI 验收](#v010-exit-criteria)与新增回归，`0.11.0` 也须执行普通附着下的按键和缩放检查。展示窗格默认使用 `q` 和 `g?`，借用代码窗格默认将两键留给编辑器。显式设置 `close_keys = { "q" }` 可恢复关闭快捷键，将 `close_keys` 设为 `false` 或 `{}` 可禁用关闭键。
-- **治理修订**须在 A 通过记录发布后单独提出。[宪法](../.specify/memory/constitution.md#governance)从 `1.0.2` 修订至 `2.0.0`，重新定义平台要求，取消随上游发布自动切换底线和退役 MRU 的规则。核实修订获批、在 `main` 生效且纳入 B 基点后才可启动 B。只退役 `0.11` 专用适配，保留 `0.12.0` 兼容行为和 `status.lua` 的第 1 级进度契约，包括最近更新优先、独立快照及按完整业务键和代次过期。
-- **阶段 B** 的目标底线为 `0.12.0`，覆盖 `0.12.x` 和 `0.13.x`。`0.12.6` 退出固定抽样后仍在支持线内。获授权维护者发布 B 最终提交的[验收通过记录](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后，正式支持线才切换。正式切换前，即使 B 已合入，仍以 A 的已验收提交为准。`0.11` 用户可固定到该提交或升级。
-- **两个阶段**各自提交[四层结果](../CONTRIBUTING.zh-CN.md#contributing-verification)，且合并请求和合入后的托管 CI 均须通过。逐次核对实际检出。每个阶段的本地干净检出与合入后 CI 均须对应同一个 `main` 最终提交。修订变化时重跑本地验收。每个适用版本均须在附着 `ui2` 下验证浮窗层级、提示框 `<CR>` 与几何尺寸。
+- **阶段 A** 从 `0.11.0` 起覆盖 `0.11.x` 和 `0.12.x`，在原三版基础上增加 `0.12.7` 和 `0.13.0`。其中仅 `0.13.0` 在 A 的目标线外。[已验收修订](#v010-exit-criteria)在五版上均通过 Base UI 验收与新增回归，包括 `0.11.0` 的普通附着输入与缩放检查。
+- **治理修订**通过 [PR #4](https://github.com/poryatlas/devon.nvim/pull/4) 合入 `main` 后生效，合入提交 [`13f2036deed0e46f2f28cc4a45df97d288326bbf`](https://github.com/poryatlas/devon.nvim/commit/13f2036deed0e46f2f28cc4a45df97d288326bbf) 已核实为 B 独立分支的基点。[宪法](../.specify/memory/constitution.md#governance)从 `1.0.2` 修订至 `2.0.0`，上游发版不再自动触发底线变更或第 1 级进度存储退役。
+- **阶段 B** 仅可退役已证实只服务于 `0.11` 的适配。保留 `0.12.0` 所需的 `buffer` 写法、分屏缩放、目标标签页测量和命名标记恢复。保留 `status.lua` 的第 1 级进度契约，包括最近更新优先、独立快照及按完整业务键和代次过期。
+- **验收**要求两个阶段分别提交[四层结果](../CONTRIBUTING.zh-CN.md#contributing-verification)。每个固定样本均须运行 Base UI 验收和新增回归，验证普通附着界面下的按键和缩放。每个适用版本还须在附着 `ui2` 下验证浮窗层级、提示框 `<CR>` 与几何尺寸。合并请求和合入后 CI 均须通过，逐次记录实际检出。本地干净检出的矩阵和合入后 CI 必须在同一个 `main` 最终提交上通过，修订变化时重跑本地验收。
+- **正式支持线**仅在获授权维护者于 B 合并请求讨论区发布最终提交的[验收通过记录](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后切换。此前，即使 B 已合入、检查失败、证据不全或修订不符，均以 A 的已验收提交为准。`0.11` 用户可固定到 A，或升级到目标线内的正式版后使用 B。
+- 展示窗格默认使用 `q` 和 `g?`，借用代码窗格默认将两键留给编辑器。显式设置 `close_keys = { "q" }` 可恢复关闭快捷键，将 `close_keys` 设为 `false` 或 `{}` 可禁用关闭键。
 - 保持 `vim.o.winborder` 只读，非空时在宿主 `setup({ border })` 与 `"rounded"` 之间作为回落值。原生 UI 演进时，仍由 Layer 1 `chrome` 统一管理标题、底栏、焦点提示与溢出计数。[产品需求](PRD.zh-CN.md)

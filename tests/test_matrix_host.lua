@@ -315,27 +315,24 @@ assert(colored, "rendered status text must carry the DevonOk highlight")
 local color = api.nvim_get_hl(0, { name = "DevonOk", link = false })
 assert(color.ctermfg or color.ctermbg, "DevonOk must resolve to a terminal color")
 
--- Headless Neovim 0.11.0 keeps its startup grid when we simulate resizes.
--- Restore its dimensions before :checkhealth opens a tab and redraws.
+-- Restore the startup grid before :checkhealth opens a tab and redraws.
 resize(initial_columns, initial_lines)
 vim.cmd("redraw!")
 vim.o.ambiwidth = "double"
 io.stdout:write(mode, " layout matrix + 16-color PASS\n")
 local function expected_health()
   local version, opts = vim.version(), ui.setup_opts
-  local samples = { "0.11.0", "0.12.0", "0.12.6", "0.12.7", "0.13.0" }
+  local samples = { "0.12.0", "0.12.7", "0.13.0" }
   local tuple = ("%d.%d.%d"):format(version.major, version.minor, version.patch)
   local member = not version.prerelease and vim.tbl_contains(samples, tuple)
-  local target = version.major == 0 and (version.minor == 11 or version.minor == 12)
+  local target = version.major == 0 and (version.minor == 12 or version.minor == 13)
   local line = target and "Within target lines" or "Outside target lines"
   if version.prerelease then
     line = version.prerelease:match("^dev") and "Development build" or "Pre-release build"
-  elseif tuple == "0.13.0" then
-    line = line .. " (transition sample)"
   end
   local expected = {
-    "Neovim " .. tostring(version) .. " (minimum 0.11.0)",
-    "Target lines: 0.11.x, 0.12.x",
+    "Neovim " .. tostring(version) .. " (minimum 0.12.0)",
+    "Target lines: 0.12.x, 0.13.x",
     "Qualification samples: " .. table.concat(samples, ", "),
     line .. ", fixed sample: " .. (member and "yes" or "no"),
     "See the delivery record for the tested revision and results.",

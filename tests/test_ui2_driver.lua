@@ -1,7 +1,7 @@
 local attached =
   dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua")
 
--- Exercise the shared transport without enabling ui2, including on 0.11.
+-- Exercise the shared transport without enabling ui2.
 if arg[1] == "plain" then
   local ok, err = pcall(attached.run, function(ui)
     ui.eventually("intentional timeout", "return {false}")
@@ -605,7 +605,7 @@ local function run(ui)
     })
     local id = assert(tiny:open(), "borderless fit rescue failed")
     local cfg = f.float(id)
-    assert(cfg.width == 20 and cfg.height == 1 and (cfg.border == nil or cfg.border == "none"), vim.inspect(cfg))
+    assert(cfg.width == 20 and cfg.height == 1 and cfg.border == "none", vim.inspect(cfg))
     assert(vim.wo[id].winbar == "", "a one-row borderless float cannot have a winbar")
     tiny:destroy()
     api.nvim_win_close(anchor, true)
