@@ -4350,6 +4350,79 @@ function cases.actions_insert_user_priority()
   end)
 end
 
+function cases.actions_input_priority_during_rebind()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      vim.o.timeout = false
+      host = api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      pane = api.nvim_get_current_win()
+      api.nvim_set_current_win(host)
+      vim.keymap.set("!", "<F4>", function()
+        api.nvim_exec_autocmds("User", {pattern="HostKeys"})
+      end, {buffer=true})
+      function prepare(mode, shared, action, order)
+        local native = shared and "!" or mode
+        local function bind(key, rhs, nowait)
+          vim.keymap.set(native, key, rhs, {buffer=true, nowait=nowait})
+        end
+        if order == "short" then bind("jk", "LONG") end
+        bind("j", "SHORT", true)
+        if order == "long" then bind("jk", "LONG") end
+        if action then
+          sub = require("devon").actions.attach(0, {{mode=mode,key=action,fn=error}},
+            {winid=pane,help_key=false})
+        end
+        local function replacement() return "USER" end
+        vim.api.nvim_create_autocmd("User", {pattern="HostKeys",once=true,callback=function()
+          if order == "new" then
+            vim.keymap.set(native, "jk", replacement, {buffer=true,expr=true,desc="Host"})
+          end
+        end})
+        function finish()
+          if sub then sub:detach(); sub=nil end
+          local function check(m)
+            local live = vim.fn.maparg("jk", m, false, true)
+            if order == "new" then
+              assert(live.callback == replacement and live.expr == 1 and live.desc == "Host")
+            else
+              assert(live.rhs == "LONG")
+            end
+          end
+          check(mode)
+          if shared then check(mode=="i" and "c" or "i") end
+          vim.keymap.del(native,"j",{buffer=true})
+          vim.keymap.del(native,"jk",{buffer=true})
+          api.nvim_set_current_line("")
+        end
+      end
+    ]])
+    for _, mode in ipairs({ "i", "c" }) do
+      for _, shared in ipairs({ false, true }) do
+        for _, pair in ipairs({ { "jl", "new" }, { "j", "long" }, { "jk", "short" } }) do
+          local baseline
+          for _, action in ipairs({ false, pair[1] }) do
+            ui.exec("prepare(...)", mode, shared, action, pair[2])
+            ui.input((mode == "i" and "i" or ":") .. "<F4>")
+            vim.wait(45)
+            ui.input("j")
+            vim.wait(45)
+            local blocked = ui.rpc("nvim_get_mode").blocking
+            ui.input("k")
+            local actual = { blocked, ui.exec("return vim.fn.getline(1) .. vim.fn.getcmdline()") }
+            ui.input("<Esc>")
+            ui.eventually("leave input", [[return {vim.fn.mode()=="n"}]])
+            ui.exec("finish()")
+            baseline = baseline or actual
+            expect(baseline, actual, mode .. " " .. pair[1] .. " " .. pair[2])
+          end
+        end
+      end
+    end
+  end)
+end
+
 function cases.actions_insert_prefix_isolation()
   with_input(function(ui)
     ui.exec([[

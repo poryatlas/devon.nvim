@@ -53,6 +53,7 @@ local M = {}
 ---@field nowait boolean
 ---@field ownership ActionOwnership
 ---@field saved_primary? table
+---@field before_split? table<string, boolean>
 ---@field alias? { key: string, saved?: table, primary?: table }
 ---@field mode string
 ---@field bufnr integer
@@ -255,6 +256,49 @@ local function restore_key(bufnr, mode, key, saved, paired)
   vim.fn.mapset(mode, false, restored)
 end
 
+-- mapset prepends the restored key. If that would reverse a <nowait>
+-- decision, put just the higher-priority part of that prefix back in
+-- order. Read the live definitions here, including keys added by the host
+-- while the guard was active. Never replay a saved peer or a sibling mode.
+local function input_priority(bufnr, mode, slot)
+  local saved = slot.ownership.saved
+  if not saved or (mode ~= "i" and mode ~= "c") or slot.ownership.alternate then
+    return
+  end
+  local key, prior = saved.lhsraw, slot.before_split
+  local higher, before, prefix = {}, true, nil
+  for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, mode)) do
+    local lhs = map.lhsraw
+    if lhs == key then
+      if not prior then
+        break
+      end
+      before = false
+    elseif (before or prior[lhs]) and lhs:sub(1, 1) == key:sub(1, 1) then
+      if map.nowait == 1 and key:sub(1, #lhs) == lhs and (not prefix or #lhs < #prefix) then
+        prefix = lhs
+      elseif not prefix and saved.nowait == 1 and lhs:sub(1, #key) == key then
+        prefix = key
+      end
+      higher[#higher + 1] = map
+    end
+  end
+  if prefix then
+    local restore = {}
+    for i = #higher, 1, -1 do
+      local map = higher[i]
+      if map.lhsraw:sub(1, #prefix) == prefix then
+        -- Paired control keys must remain individually owned.
+        if map.lhsrawalt or map.lhsraw:find("[%c\128]") then
+          return
+        end
+        restore[#restore + 1] = map
+      end
+    end
+    return restore
+  end
+end
+
 local function restore_mapping(bufnr, mode, slot)
   if not api.nvim_buf_is_valid(bufnr) then
     return
@@ -299,7 +343,13 @@ local function restore_mapping(bufnr, mode, slot)
         return
       end
     end
+    local priority = input_priority(bufnr, mode, slot)
     restore_key(bufnr, mode, slot.key, slot.ownership.saved)
+    if priority then
+      for _, map in ipairs(priority) do
+        vim.fn.mapset(mode, false, map)
+      end
+    end
   end)
 end
 
@@ -377,6 +427,24 @@ local function activate(bufnr, mode, slot)
     return
   end
 
+  -- Replacing one half of :map! puts it at the front. Remember which
+  -- keys preceded it before the split, without retaining their callbacks.
+  slot.before_split = nil
+  if
+    (mode == "i" or mode == "c")
+    and slot.ownership.saved
+    and local_mapping(slot.key, mode).mode == "!"
+  then
+    slot.before_split = {}
+    for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, mode)) do
+      if map.lhsraw == slot.lhs then
+        break
+      end
+      if map.lhsraw:sub(1, 1) == slot.lhs:sub(1, 1) then
+        slot.before_split[map.lhsraw] = true
+      end
+    end
+  end
   next_generation = next_generation + 1
   local generation = next_generation
   slot.generation = generation
@@ -569,10 +637,12 @@ local function prepare_input()
   for _, slot in pairs(groups[mode]) do
     if not slot.ownership.replaced then
       -- An existing longer binding may outrank our single-key guard.
-      if vim.fn.maparg(slot.key, mode, false, true).lhs then
+      local prefix = guard_prefix(bufnr, mode, slot.key)
+      local short = local_mapping(prefix, mode)
+      if (not short or short.nowait ~= 1) and vim.fn.maparg(slot.key, mode, false, true).lhs then
         arm(slot.key)
       end
-      arm(guard_prefix(bufnr, mode, slot.key))
+      arm(prefix)
     end
   end
   synced_win, synced_buf = nil, nil
