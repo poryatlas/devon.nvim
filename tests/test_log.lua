@@ -566,6 +566,67 @@ local function independent_readers()
   log:destroy()
 end
 
+local function mixed_readers()
+  local saved = vim.o.ambiwidth
+  vim.o.ambiwidth = "double"
+  for _, route in ipairs({ "close", "replace", "direct", "mounted", "detach", "hidden" }) do
+    local log = Log.new({ icons = "unicode", flush_ms = 0 })
+    log:set_state("loading", "abcdefgh")
+    local b = log:bufnr()
+    local wide, narrow = window(b, 0), window(b, 5)
+    api.nvim_win_set_config(wide, { width = 18, height = 3 })
+    api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+    if route == "mounted" then
+      log:mount(wide)
+    end
+    if route ~= "direct" then
+      log:mount(narrow)
+    end
+    local function check(text)
+      api.nvim_exec_autocmds("SafeState", {})
+      checkpoint()
+      expect({ text }, lines(b), route)
+    end
+    check("... abc>")
+    local token = assert(buf.record(b).writer_token)
+    if route == "hidden" then
+      api.nvim_win_set_config(wide, { hide = true })
+    end
+    if route == "replace" then
+      api.nvim_win_set_buf(narrow, caller_buffer({ "host" }))
+    elseif route == "detach" then
+      log:detach()
+    else
+      api.nvim_win_close(narrow, true)
+    end
+    if route == "hidden" then
+      checkpoint()
+      api.nvim_win_set_config(wide, { hide = false })
+    end
+    if route ~= "detach" then
+      check("... abcdefgh")
+      assert(rawequal(token, buf.record(b).writer_token), "keep the original writer")
+      log:set_state("loading", "ABCDEFGH")
+      check("... ABCDEFGH")
+      log:detach()
+    end
+    local tick = api.nvim_buf_get_changedtick(b)
+    log:set_state("loading", "late")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(b), "no writes after explicit detach")
+    log:destroy()
+    if route == "replace" then
+      expect({ "host" }, lines(api.nvim_win_get_buf(narrow)), "preserve replacement buffer")
+    end
+    for _, id in ipairs({ wide, narrow }) do
+      if api.nvim_win_is_valid(id) then
+        api.nvim_win_close(id, true)
+      end
+    end
+  end
+  vim.o.ambiwidth = saved
+end
+
 local function overlay_widths()
   local before = api.nvim_get_autocmds({ event = { "OptionSet", "SafeState" } })
   for _, mounted in ipairs({ false, true }) do
@@ -1205,6 +1266,7 @@ async_flush_waits_for_textlock()
 deferred_log_paint_respects_textlock()
 clear_resets_parser_and_preserves_overlay()
 independent_readers()
+mixed_readers()
 overlay_widths()
 lent_readers()
 first_lent_projection()

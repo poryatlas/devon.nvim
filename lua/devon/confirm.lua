@@ -113,16 +113,24 @@ local function geometry(opts, presentation, doc)
   return config, padding
 end
 
+local function visible(winid)
+  return api.nvim_win_is_valid(winid) and not api.nvim_win_get_config(winid).hide
+end
+
 function Confirm:_owns_buffer()
   return self.winid ~= nil
     and self.float:is_open()
     and api.nvim_win_get_buf(self.winid) == self.bufnr
 end
 
+function Confirm:_visible()
+  return self:_owns_buffer() and visible(self.winid) and visible(self.opts.owner_win)
+end
+
 function Confirm:is_open()
   return self.phase == "open"
     and not self.cancel_requested
-    and (vim.in_fast_event() or self:_owns_buffer())
+    and (vim.in_fast_event() or self:_visible())
 end
 
 -- An error in a query, event or cleanup must not prevent the remaining steps.
@@ -343,7 +351,7 @@ function Confirm:_settle(accepted)
     return
   end
   self.phase = "finishing"
-  local owns_buffer = self:_owns_buffer()
+  local owns_buffer = self:_visible()
   local focused = owns_buffer and api.nvim_get_current_win() == self.winid
   self:_dispose_ui()
   local origin = self.origin
@@ -363,7 +371,7 @@ function Confirm:_settle(accepted)
     and accepted == self.requested_presentation
     and accepted == self.presentation
     and self.choice == "confirm"
-    and api.nvim_win_is_valid(self.opts.owner_win)
+    and visible(self.opts.owner_win)
   self:_unregister()
   self:_attempt(self.events.finish, confirmed and "confirm" or "cancel", confirmed)
   self:_unsubscribe()
@@ -460,8 +468,12 @@ function Confirm:_bind_keys()
   local function map(keys, desc, action)
     for _, key in ipairs(keys) do
       vim.keymap.set("n", key, function()
-        if api.nvim_get_current_win() == self.winid and self:is_open() then
-          action()
+        if api.nvim_get_current_win() == self.winid and self.phase == "open" then
+          if not self:_visible() then
+            self:cancel()
+          elseif not self.cancel_requested then
+            action()
+          end
         end
       end, { buffer = self.bufnr, silent = true, desc = desc })
     end
@@ -486,6 +498,15 @@ end
 
 function Confirm:_watch()
   self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.bufnr, { clear = true })
+  -- Native hide leaves the handle valid and may leave keyboard focus on it.
+  api.nvim_create_autocmd("SafeState", {
+    group = self.augroup,
+    callback = function()
+      if self.phase == "open" and not self:_visible() then
+        self:cancel()
+      end
+    end,
+  })
   api.nvim_create_autocmd("BufWinLeave", {
     group = self.augroup,
     buffer = self.bufnr,
@@ -581,7 +602,7 @@ function M.open(opts, done)
     self:_focus_choice(#doc.lines, column + padding)
     self:_watch()
     self:_bind_keys()
-    if not self:_authorized() or not api.nvim_win_is_valid(win_opts.owner_win) then
+    if not self:_authorized() or not self:_visible() then
       self:cancel()
     end
   end)

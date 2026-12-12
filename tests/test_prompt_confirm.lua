@@ -1610,6 +1610,151 @@ end
 local attached =
   dofile(vim.fs.dirname(fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua").run
 
+function cases.prompt_title_across_relayout()
+  attached(function(ui)
+    local function resize(cols)
+      ui.resize(cols, cols == 132 and 42 or cols == 120 and 40 or 24)
+    end
+    for _, variant in ipairs({
+      "base",
+      "update",
+      "title",
+      "footer",
+      "clear_title",
+      "clear_footer",
+      "pane",
+    }) do
+      local first = variant == "update" and 80 or 120
+      resize(first)
+      ui.exec([[
+        local api, d = vim.api, require("devon")
+        form = d.layout.new({mode="float", orientation="auto", border="single",
+          panes={{name="entry",title="Base",footer="Bottom"},{name="detail"}}})
+        assert(form:open() and form:focus("entry"))
+        pane = form:pane("entry")
+        id, original, result = pane:winid(), pane:bufnr(), nil
+        input = d.prompt({pane=pane, title="Filter", default="draft"}, function(value)
+          assert(result == nil)
+          result = {value}
+        end)
+        function labels()
+          local cfg = api.nvim_win_get_config(id)
+          local function label(item)
+            return item and item[1] and item[1][1] or ""
+          end
+          return {label(cfg.title), label(cfg.footer)}
+        end
+      ]])
+      ui.eventually("embedded input", [[return {vim.fn.mode()=="i"}]])
+      expect({ "Filter", "Bottom" }, ui.exec("return labels()"), variant)
+      local active, base, footer = "Filter", "Base", "Bottom"
+      if variant == "update" then
+        active = "Updated"
+        ui.exec([[input:update({title="Updated"})]])
+      elseif variant == "pane" then
+        active, base = "New", "New"
+        ui.exec([[pane:set_chrome("left", {"New"})]])
+      elseif variant ~= "base" then
+        local side = variant:match("title$") and "title" or "footer"
+        local value = variant:match("^clear") and "" or "Host"
+        ui.exec(
+          [[local side, value = ...; vim.api.nvim_win_set_config(id, {[side]=value})]],
+          side,
+          value
+        )
+        if side == "title" then
+          active, base = value, value
+        else
+          footer = value
+        end
+      end
+      for _, cols in ipairs(first == 120 and { 132, 80, 120 } or { 120, 80 }) do
+        resize(cols)
+        ui.eventually(
+          "orientation at " .. cols,
+          [[
+          local cols = ...
+          return {vim.o.columns == cols and form:orientation() == (cols == 80 and "vertical" or "horizontal")}
+        ]],
+          cols
+        )
+        expect(
+          { active, footer },
+          ui.exec([[
+          assert(input:is_open() and pane:winid()==id and vim.api.nvim_get_current_win()==id)
+          return labels()
+        ]]),
+          variant .. " at " .. cols
+        )
+      end
+      local submit = variant == "base" or variant == "footer" or variant == "clear_title"
+      ui.input(submit and "<CR>" or "<Esc>")
+      ui.eventually("prompt released", [[return {result ~= nil}]])
+      expect(
+        { base, footer },
+        ui.exec(
+          [[
+        local submit = ...
+        assert(result[1] == (submit and "draft" or nil))
+        assert(pane:winid()==id and vim.api.nvim_get_current_win()==id and pane:bufnr()==original)
+        local final = labels()
+        form:destroy()
+        return final
+      ]],
+          submit
+        ),
+        variant .. " restored"
+      )
+    end
+  end)
+end
+
+function cases.prompt_enter_without_more_input()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      for _, later in ipairs({ false, true }) do
+        ui.exec(
+          [[
+          local api, d = vim.api, require("devon")
+          local pane
+          if ... then
+            form = d.layout.new({mode="float", panes={{name="entry"}}})
+            assert(form:open())
+            pane = form:pane("entry")
+          end
+          results, host = {}, api.nvim_get_current_win()
+          if not pane then
+            api.nvim_buf_set_lines(0, 0, -1, false, {"one","two"})
+            api.nvim_win_set_cursor(host,{1,0})
+          end
+          input = d.prompt({default="draft", pane=pane},function(value)
+            results[#results+1] = { value, api.nvim_get_current_win() == host }
+          end)
+        ]],
+          embedded
+        )
+        ui.eventually("ready for Enter", [[return {vim.fn.mode()=="i"}]])
+        ui.input("<CR>")
+        -- Polling the child itself can produce the missing SafeState.
+        vim.wait(300)
+        if later then
+          ui.input("j")
+          vim.wait(80)
+        end
+        expect({ { "draft", true } }, ui.exec("return results"), "Enter settles before later input")
+        ui.exec(
+          [[
+          assert(not input:is_open() and vim.api.nvim_get_current_win() == host)
+          if ... and not form then assert(vim.fn.line(".") == 2) end
+          if form then form:destroy(); form=nil end
+        ]],
+          later
+        )
+      end
+    end
+  end)
+end
+
 function cases.prompt_commit_lifetime()
   attached(function(ui)
     ui.exec([[
@@ -2288,6 +2433,59 @@ function cases.confirm_failed_construction_releases_early_subscriptions()
   expect(0, #rows.model_listeners, "model subscription released")
   expect(nil, next(rows.targets), "observation released")
   rows:destroy()
+end
+
+function cases.confirm_native_visibility()
+  attached(function(ui)
+    for _, route in ipairs({ "dialog", "selected", "owner", "query", "closed", "visible" }) do
+      ui.exec(
+        [[
+        local api, route = vim.api, ...
+        events = {}
+        local function report(value) events[#events + 1] = value end
+        local owner = api.nvim_open_win(0, true, {
+          relative="editor", row=0, col=0, width=24, height=6, border="none",
+        })
+        local function hide(id) api.nvim_win_set_config(id, {hide=true}) end
+        local token = {
+          on_cancel = function() return function() report("release") end end,
+          is_cancelled = function()
+            if route == "query" and dialog and dialog.phase == "finishing" then hide(owner) end
+            return false
+          end,
+        }
+        dialog = nil
+        dialog = require("devon").confirm({title="Approve?", owner_win=owner, cancel_on=token},
+          function(value) report("done " .. tostring(value)) end)
+        local id = api.nvim_get_current_win()
+        dialog:on("cancel", function() report("cancel") end)
+        dialog:on("confirm", function() report("confirm") end)
+        dialog:on("close", function(value) report("close " .. tostring(value)) end)
+        dialog:on("select", function() if route == "selected" then hide(id) end end)
+        if route == "dialog" then hide(id); assert(api.nvim_get_current_win() == id) end
+        if route == "owner" then hide(owner) end
+        if route == "closed" then api.nvim_win_close(owner, true) end
+        cleanup = function()
+          assert(not dialog:is_open() and not api.nvim_win_is_valid(id))
+          if api.nvim_win_is_valid(owner) then api.nvim_win_close(owner, true) end
+          return events
+        end
+      ]],
+        route
+      )
+      if route ~= "closed" then
+        ui.input("l<CR>")
+      end
+      ui.eventually("settle " .. route, "return { #events >= 4, events }")
+      local yes = route == "visible"
+      expect({
+        yes and "confirm" or "cancel",
+        "close " .. tostring(yes),
+        "done " .. tostring(yes),
+        "release",
+      }, ui.exec("return cleanup()"), route)
+    end
+  end)
 end
 
 function cases.confirm_keyboard_navigation_and_presentation()

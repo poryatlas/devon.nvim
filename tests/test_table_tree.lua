@@ -894,6 +894,64 @@ function cases.tree_500_node_noop_and_highlight_only()
   widget:destroy()
 end
 
+function cases.hidden_columns_preserve_views()
+  local rows = {}
+  for i = 1, 30 do
+    rows[i] = { id = tostring(i), cells = { a = "abc", b = "de" } }
+  end
+  for _, variant in ipairs({ "plain", "nowrap", "border", "host" }) do
+    local initial = caller_buffer()
+    local opts = variant == "border" and { border = "single" } or nil
+    local one, two = window(initial, 8, 0, opts), window(initial, 8, 10, opts)
+    local widget = table_widget.new({
+      padding = 0,
+      show_header = false,
+      columns = {
+        { id = "a", title = "a", min_width = 3 },
+        { id = "b", title = "b", min_width = 2 },
+      },
+    })
+    widget:mount(one)
+    widget:mount(two)
+    widget:render(rows)
+    drain(widget)
+    local b = api.nvim_win_get_buf(one)
+    expect(b, api.nvim_win_get_buf(two), "shared display")
+    if variant == "host" then
+      vim.wo[one].winbar = "Host"
+    end
+    vim.wo[one].wrap = variant ~= "nowrap"
+    view(one, 10, 8)
+    view(two, 20, 18)
+    api.nvim_buf_set_mark(b, "a", 12, 0, {})
+    for _, gutter in ipairs({ 7, 8, 9, 7, 0 }) do
+      vim.wo[one].number = gutter > 0
+      if gutter > 0 then
+        vim.wo[one].numberwidth = gutter
+      end
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      local label = variant .. " gutter " .. gutter
+      expect(gutter == 7 and 1 or 0, widget.projection.hidden_cols, label)
+      if variant == "host" then
+        expect("Host", vim.wo[one].winbar, label)
+      else
+        expect(gutter == 7 and variant ~= "border", vim.wo[one].winbar ~= "", label)
+      end
+      expect({ "10", "20" }, { widget:current_id(one), widget:current_id(two) }, label)
+      expect({ 8, 18 }, { view(one).topline, view(two).topline }, label)
+      expect({ 12, 0 }, api.nvim_buf_get_mark(b, "a"), label)
+      local unchanged = tick(b)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(b), label)
+    end
+    widget:destroy()
+    api.nvim_win_close(one, true)
+    api.nvim_win_close(two, true)
+  end
+end
+
 function cases.zero_text_columns()
   for _, kind in ipairs({ "table", "tree" }) do
     local b = caller_buffer()
@@ -925,7 +983,11 @@ function cases.zero_text_columns()
       expect(gutter < 8, fn.screenpos(one, 10, 1).col > 0, "first reader visibility")
       expect(gutter == 7 and ">" or full, lines(b)[10], kind .. " gutter " .. gutter)
       expect({ 12, 0 }, api.nvim_buf_get_mark(b, "a"), "mark stays on the same record")
-      expect({ 10, 22, 5 }, { view(one).lnum, view(two).lnum, offset(two) }, "independent readers")
+      expect(
+        { 10, 22, 3, 5 },
+        { view(one).lnum, view(two).lnum, offset(one), offset(two) },
+        "independent readers"
+      )
       local unchanged = tick(b)
       api.nvim_exec_autocmds("SafeState", {})
       drain(widget)

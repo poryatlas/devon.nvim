@@ -4148,6 +4148,208 @@ function cases.actions_insert_redirect_same_input()
   end)
 end
 
+function cases.actions_command_redirect()
+  with_input(function(ui)
+    ui.exec([[
+      local api=vim.api
+      vim.o.timeout=false
+      host=api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      pane=api.nvim_get_current_win()
+      vim.keymap.set("c","<F4>",function()
+        api.nvim_exec_autocmds("User",{pattern="CommandSwitch"})
+      end,{buffer=true})
+      api.nvim_create_autocmd("User",{pattern="CommandSwitch",callback=function()
+        api.nvim_set_current_win(api.nvim_get_current_win()==host and pane or host)
+      end})
+    ]])
+    for _, mode in ipairs({ "c", "!" }) do
+      for _, route in ipairs({ "control", "in", "out", "direct", "rebind", "detach" }) do
+        ui.exec(
+          [[
+          local mode,route = ...
+          vim.api.nvim_set_current_win((route=="out" or route=="direct") and pane or host)
+          hits,sub = 0,nil
+          if route~="control" then
+            sub=require("devon").actions.attach(0,{{mode=mode,key="jk",fn=function() hits=hits+1 end}},
+              {winid=pane,help_key=false})
+            if route=="detach" then sub:detach() end
+          end
+          if route=="rebind" then vim.keymap.set("c","jk","USER",{buffer=true}) end
+        ]],
+          mode,
+          route
+        )
+        local hit = route == "in" or route == "direct"
+        ui.input(
+          ":"
+            .. (route == "direct" and "" or "<F4>")
+            .. ((hit or route == "rebind") and "jk" or "j")
+        )
+        vim.wait(55)
+        local state = ui.rpc("nvim_get_mode")
+        if state.blocking then
+          ui.input("<Esc>")
+        end
+        expect({ "c", false }, { state.mode, state.blocking }, mode .. " " .. route)
+        expect(
+          { hit and 1 or 0, hit and "" or (route == "rebind" and "USER" or "j"), route ~= "out" },
+          ui.exec([[return {hits,vim.fn.getcmdline(),vim.api.nvim_get_current_win()==pane}]]),
+          mode .. " " .. route
+        )
+        ui.input("<Esc>")
+        ui.eventually("leave command line", [[return {vim.fn.mode()=="n"}]])
+        ui.exec(
+          [[
+          if sub then sub:detach() end
+          if ... == "rebind" then
+            assert(vim.fn.maparg("jk","c")=="USER")
+            vim.keymap.del("c","jk",{buffer=true})
+          end
+        ]],
+          route
+        )
+      end
+    end
+  end)
+end
+
+function cases.actions_insert_redirect_while_typing()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      host = api.nvim_get_current_win()
+      api.nvim_set_current_line("a")
+      vim.cmd.vsplit()
+      pane = api.nvim_get_current_win()
+      vim.o.timeout = false
+      function prepare(event, route)
+        local reverse = route == "reverse"
+        api.nvim_set_current_win(reverse and pane or host)
+        api.nvim_set_current_line("a")
+        api.nvim_win_set_cursor(0, {1,0})
+        local side = api.nvim_open_win(0,false,{relative="editor", row=0, col=0,
+          width=10, height=2, border="none"})
+        hits, captured = 0, nil
+        local sub = require("devon").actions.attach(0, {{mode="i",key="jk",
+          fn=function() hits=hits+1 end}}, {winid=pane,help_key=false})
+        if route == "detached" then sub:detach() end
+        vim.keymap.set("i","<F4>",function()
+          if event == "WinClosed" then api.nvim_win_close(side,true)
+          else api.nvim_create_buf(true,true) end
+        end,{buffer=true})
+        api.nvim_create_autocmd(event,{once=true, callback=function()
+          if route == "read" then captured = vim.fn.getcharstr() end
+          if route ~= "stay" then api.nvim_set_current_win(reverse and host or pane) end
+        end})
+        function finish()
+          sub:detach()
+          if api.nvim_win_is_valid(side) then api.nvim_win_close(side,true) end
+        end
+      end
+    ]])
+    for _, event in ipairs({ "WinClosed", "BufAdd" }) do
+      for _, route in ipairs({ "forward", "reverse", "stay", "read", "detached" }) do
+        ui.exec("prepare(...)", event, route)
+        ui.input("i")
+        ui.eventually("already inserting", [[return {vim.fn.mode()=="i"}]])
+        vim.wait(40)
+        local hit = route == "forward" or route == "read"
+        ui.input("<F4>" .. (route == "read" and "x" or "") .. (hit and "jk" or "j"))
+        vim.wait(55)
+        local blocked = ui.rpc("nvim_get_mode").blocking
+        if blocked then
+          ui.input("<Esc>")
+        end
+        expect(false, blocked, event .. " ordinary key")
+        expect(
+          {
+            hit and 1 or 0,
+            hit and "a" or "ja",
+            hit or route == "detached",
+            route == "read" and "x" or "",
+          },
+          ui.exec([[
+          return {hits,vim.fn.getline(1),vim.api.nvim_get_current_win()==pane,captured or ""}
+        ]]),
+          event .. " " .. route
+        )
+        ui.input("<Esc>")
+        ui.eventually("leave insert", [[return {vim.fn.mode()=="n"}]])
+        ui.exec("finish()")
+      end
+    end
+  end)
+end
+
+function cases.actions_insert_user_priority()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      host = api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      pane = api.nvim_get_current_win()
+      api.nvim_set_current_win(host)
+      vim.o.timeoutlen = 2000
+      function setup_keys(timeout, short_first, global, route)
+        vim.o.timeout = timeout
+        local function bind(key, rhs, nowait)
+          vim.keymap.set("i", key, rhs, { buffer = not global, nowait = nowait })
+        end
+        if short_first then bind("j", "SHORT", true) end
+        bind("jk", "LONG", false)
+        if not short_first then bind("j", "SHORT", true) end
+        if route ~= "control" then
+          sub = require("devon").actions.attach(0, {{mode="i",key="jl",fn=function() hits=hits+1 end}},
+            {winid=pane,help_key=false})
+        end
+        hits = 0
+      end
+    ]])
+    for _, timeout in ipairs({ false, true }) do
+      for _, short_first in ipairs({ true, false }) do
+        for _, global in ipairs({ false, true }) do
+          local baseline
+          for _, route in ipairs({ "control", "attached", "detach", "before" }) do
+            ui.exec("setup_keys(...)", timeout, short_first, global, route)
+            if route == "before" then
+              ui.exec("sub:detach()")
+            end
+            ui.input("i")
+            vim.wait(55)
+            if route == "detach" then
+              ui.exec("sub:detach()")
+            end
+            ui.input("j")
+            vim.wait(60)
+            local blocked = ui.rpc("nvim_get_mode").blocking
+            ui.input("k<Esc>")
+            ui.eventually("native prefix finished", [[return {vim.fn.mode()=="n"}]])
+            local actual = { blocked, ui.exec("return vim.fn.getline(1)") }
+            baseline = baseline or actual
+            expect(baseline, actual, "host prefix priority " .. route)
+            if route == "attached" then
+              ui.exec("vim.api.nvim_set_current_win(pane)")
+              ui.input("ijl<Esc>")
+              ui.eventually("subscriber still dispatches", "return {hits==1,hits}")
+              ui.exec("vim.api.nvim_set_current_win(host); sub:detach()")
+            end
+            ui.exec(
+              [[
+              local opts = {buffer=not ...}
+              vim.keymap.del("i","j",opts)
+              vim.keymap.del("i","jk",opts)
+              vim.api.nvim_set_current_line("")
+            ]],
+              global
+            )
+          end
+        end
+      end
+    end
+  end)
+end
+
 function cases.actions_insert_prefix_isolation()
   with_input(function(ui)
     ui.exec([[

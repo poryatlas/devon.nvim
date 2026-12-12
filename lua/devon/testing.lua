@@ -202,7 +202,13 @@ function testing.with_size(cols, lines, fn, opts)
   end)
   -- In a borrowed 0.12 context the first reading can belong to another
   -- page. Only the round trip above has loaded the entered page's value.
-  local borrowed = visit and vim.o.cmdheight ~= foreground_height
+  -- Equal heights hide the switch. In a win_call the alternate tab can
+  -- still name the entered tab, which cannot be the actual foreground.
+  local borrowed = visit
+    and (
+      vim.o.cmdheight ~= foreground_height
+      or (previous == entered and not require("devon.style")._can_sample_height())
+    )
   if borrowed then
     pages[entered].original = vim.o.cmdheight
   end
@@ -213,7 +219,11 @@ function testing.with_size(cols, lines, fn, opts)
     -- win_call restores the window, but leaves the shared option loaded.
     -- Reload the original height without writing it to the borrowed page.
     for _, tab in ipairs(tabs) do
-      if api.nvim_tabpage_is_valid(tab) and pages[tab].original == foreground_height then
+      if
+        tab ~= entered
+        and api.nvim_tabpage_is_valid(tab)
+        and pages[tab].original == foreground_height
+      then
         api.nvim_win_call(0, function()
           if previous and api.nvim_tabpage_is_valid(previous) then
             vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(previous))

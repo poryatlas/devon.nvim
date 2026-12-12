@@ -1697,18 +1697,20 @@ function RowEngine:_paint(visible, context, tabpage, retry)
   end
 
   self.projection = projected
-  for _, participant in ipairs(visible) do
-    if ready and is_visible(participant, api.nvim_get_current_tabpage()) then
-      restore_row(participant, views[participant], projected, dataset)
-      participant.saved_ready_view = nil
-    end
-  end
+  -- Adding or removing the hidden-column winbar can move the native topline.
+  -- Restore each reader only once its final text area is known.
   local errors = {}
   for _, participant in ipairs(visible) do
     if participant.set_right_chrome and is_visible(participant, api.nvim_get_current_tabpage()) then
       local count = projected.hidden_cols
       local fragments = count > 0 and { { ("+%d cols"):format(count), "DevonDim" } } or nil
       attempt(errors, participant.set_right_chrome, fragments)
+    end
+  end
+  for _, participant in ipairs(visible) do
+    if ready and is_visible(participant, api.nvim_get_current_tabpage()) then
+      restore_row(participant, views[participant], projected, dataset)
+      participant.saved_ready_view = nil
     end
   end
   raise_first(errors)

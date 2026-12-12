@@ -1183,7 +1183,17 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     if opening then
       handle:set_chrome("left", left_chrome(self, pane, orientation))
     elseif orientation ~= self.orientation_actual then
-      chrome._update_slot(handle, "left", left_chrome(self, pane, orientation))
+      local lease, left = pane.lease, left_chrome(self, pane, orientation)
+      if
+        lease
+        and lease.title_override
+        and rawequal(handle.chrome_slots.left, lease.title_override)
+      then
+        -- Keep the prompt title until release, including across changes to the pane hint.
+        lease.prior_title = left
+      else
+        chrome._update_slot(handle, "left", left)
+      end
     end
   end
 

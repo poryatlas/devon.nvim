@@ -547,46 +547,73 @@ end
 function cases.temporary_page_size()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)
-    for _, notify in ipairs({ false, true }) do
-      for _, route in ipairs({ "control", "clamp", "roomy", "throw", "write", "nested" }) do
-        ui.exec(
-          [[
-          local route, notify = ...
+    for _, foreground in ipairs({ 4, 6 }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({
+          "control",
+          "clamp",
+          "roomy",
+          "throw",
+          "write",
+          "nested",
+          "nested_write",
+          "write_throw",
+          "same_page",
+        }) do
+          ui.exec(
+            [[
+          local route, notify, foreground = ...
           local api, resize = vim.api, require("devon.testing").with_size
           vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 4
           local a = api.nvim_get_current_win()
           vim.cmd.tabnew()
           local b = api.nvim_get_current_win()
-          vim.o.cmdheight = 6
+          vim.o.cmdheight = foreground
+          local target = route == "same_page" and b or a
+          local throws = route == "throw" or route == "write_throw"
+          local wrote = false
+          local function write()
+            assert(vim.o.cmdheight == 1)
+            vim.o.cmdheight = 1
+            wrote = true
+          end
           local count = 0
           local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
           local before = watchers()
           local id = api.nvim_create_autocmd("VimResized", {callback=function() count=count+1 end})
-          api.nvim_win_call(a, function()
+          api.nvim_win_call(target, function()
             if route == "control" then return end
             local roomy = route == "roomy"
             local ok, err = pcall(resize, roomy and 50 or 40, roomy and 14 or 3, function()
-              assert(api.nvim_get_current_win() == a)
-              if route == "throw" then error("first error", 0) end
+              assert(api.nvim_get_current_win() == target)
               if route == "nested" then resize(44, 3, function() end, {notify=false}) end
-              if route == "write" then vim.o.cmdheight = 1 end
+              if route == "nested_write" then resize(44, 3, write, {notify=false}) end
+              if route == "write" or route == "write_throw" or route == "same_page" then write() end
+              if throws then error("first error", 0) end
             end, { notify = notify })
-            assert(ok == (route ~= "throw") and (ok or err == "first error"), err)
-            assert(api.nvim_get_current_win() == a)
+            assert(ok == not throws and (ok or err == "first error"), err)
+            assert(api.nvim_get_current_win() == target)
           end)
           api.nvim_del_autocmd(id)
           assert(count == (notify and route ~= "control" and 2 or 0) and watchers() == before, route)
           assert(vim.o.columns == 80 and vim.o.lines == 24 and api.nvim_get_current_win() == b)
-          assert(vim.o.cmdheight == 6, route .. " foreground " .. vim.o.cmdheight)
+          local expected = target == b and 1 or foreground
+          local float = require("devon").win.new("float", {height=23,width=15,enter=false,border="none"})
+          local height = api.nvim_win_get_config(assert(float:open())).height
+          float:destroy()
+          assert(vim.o.cmdheight == expected and height == 23 - expected,
+            route .. " foreground " .. vim.o.cmdheight .. " float " .. height)
           api.nvim_set_current_win(a)
-          assert(vim.o.cmdheight == (route == "write" and 1 or 4), route .. " target " .. vim.o.cmdheight)
+          assert(vim.o.cmdheight == (target == a and wrote and 1 or 4), route .. " target " .. vim.o.cmdheight)
           api.nvim_set_current_win(b)
-          assert(vim.o.cmdheight == 6, route .. " returned " .. vim.o.cmdheight)
+          assert(vim.o.cmdheight == expected, route .. " returned " .. vim.o.cmdheight)
           vim.cmd.tabclose()
         ]],
-          route,
-          notify
-        )
+            route,
+            notify,
+            foreground
+          )
+        end
       end
     end
   end, { width = 80, height = 24 })

@@ -441,17 +441,17 @@ local function current_buffer(bufnr)
   return api.nvim_buf_is_valid(bufnr) and vim.b[bufnr][wipeouts[bufnr].key] == true
 end
 
-local insert_guards = {}
+local input_guards = {}
 
 local function disarm(bufnr)
-  local pending = insert_guards[bufnr]
+  local pending = input_guards[bufnr]
   if not pending then
     return
   end
-  insert_guards[bufnr] = nil
-  for _, slot in pairs(pending) do
+  input_guards[bufnr] = nil
+  for _, slot in pairs(pending.guards) do
     if current_buffer(bufnr) then
-      suspend(bufnr, "i", slot)
+      suspend(bufnr, slot.mode, slot)
     else
       retire(slot)
     end
@@ -466,7 +466,7 @@ sync_current = function(check_focus)
   if check_focus and synced_win == winid and synced_buf == bufnr then
     return
   end
-  for target in pairs(insert_guards) do
+  for target in pairs(input_guards) do
     disarm(target)
   end
   for mode, group in pairs(slots[bufnr] or {}) do
@@ -484,39 +484,74 @@ end
 local function first_key(key)
   local name = key:match("^<[^>]+>")
   if name and name ~= api.nvim_replace_termcodes(name, true, true, true) then
-    return name
+    return name, key:sub(#name + 1)
   end
-  return literal_notation(vim.fn.strcharpart(key, 0, 1))
+  local char = vim.fn.strcharpart(key, 0, 1)
+  return literal_notation(char), key:sub(#char + 1)
+end
+
+-- mapset restores a local mapping at the front. Never promote a short
+-- <nowait> mapping past a longer host mapping that currently wins. In
+-- that case the native parser already waits for another key.
+local function guard_prefix(bufnr, mode, key)
+  local prefix, rest = first_key(key)
+  local maps
+  while rest ~= "" do
+    local short = local_mapping(prefix, mode)
+    if not short or short.nowait ~= 1 then
+      break
+    end
+    maps = maps or api.nvim_buf_get_keymap(bufnr, mode)
+    local raw = short.lhsraw
+    local longer = false
+    for _, map in ipairs(maps) do
+      if map.lhsraw:sub(1, #raw) == raw then
+        longer = #map.lhsraw > #raw
+        break
+      end
+    end
+    if not longer then
+      break
+    end
+    local following
+    following, rest = first_key(rest)
+    prefix = prefix .. following
+  end
+  return prefix
 end
 
 -- A subsequent non-nested autocmd can move the focus without WinEnter.
 -- Avoid reserving another window's multi-key mapping while the host may
 -- still read raw input. Resolve ownership only when a prefix is pressed.
-local function prepare_insert()
+local function prepare_input()
   local bufnr = api.nvim_get_current_buf()
   local groups = slots[bufnr]
-  if not groups or not groups.i or not current_buffer(bufnr) then
+  if not groups or not current_buffer(bufnr) then
     return
   end
   local mode = vim.fn.mode(1)
-  if mode ~= "i" and mode ~= "R" and mode ~= "Rv" then
+  if mode == "R" or mode == "Rv" then
+    mode = "i"
+  end
+  if (mode ~= "i" and mode ~= "c") or not groups[mode] then
     return
   end
   if #vim.fn.win_findbuf(bufnr) < 2 then
     return
   end
-  if insert_guards[bufnr] then
+  if input_guards[bufnr] and input_guards[bufnr].mode == mode then
     return true
   end
-  local pending = {}
-  insert_guards[bufnr] = pending
+  disarm(bufnr)
+  local pending = { mode = mode, guards = {} }
+  input_guards[bufnr] = pending
   local function arm(key)
     local lhs = api.nvim_replace_termcodes(key, true, true, true)
-    if pending[lhs] then
+    if pending.guards[lhs] then
       return
     end
     local gate = {
-      mode = "i",
+      mode = mode,
       key = key,
       lhs = lhs,
       bufnr = bufnr,
@@ -524,20 +559,20 @@ local function prepare_insert()
       subscribers = {},
       gate = true,
     }
-    pending[lhs] = gate
-    remember(gate, "i")
-    activate(bufnr, "i", gate)
+    pending.guards[lhs] = gate
+    remember(gate, mode)
+    activate(bufnr, mode, gate)
   end
-  for _, slot in pairs(groups.i) do
-    suspend(bufnr, "i", slot)
+  for _, slot in pairs(groups[mode]) do
+    suspend(bufnr, slot.mode, slot)
   end
-  for _, slot in pairs(groups.i) do
+  for _, slot in pairs(groups[mode]) do
     if not slot.ownership.replaced then
       -- An existing longer binding may outrank our single-key guard.
-      if vim.fn.maparg(slot.key, "i", false, true).lhs then
+      if vim.fn.maparg(slot.key, mode, false, true).lhs then
         arm(slot.key)
       end
-      arm(first_key(slot.key))
+      arm(guard_prefix(bufnr, mode, slot.key))
     end
   end
   synced_win, synced_buf = nil, nil
@@ -546,7 +581,7 @@ end
 
 local function rearm(bufnr)
   if api.nvim_get_current_buf() == bufnr and vim.fn.state("x") ~= "" then
-    prepare_insert()
+    prepare_input()
   end
 end
 
@@ -603,6 +638,7 @@ local function watch_focus()
   local events = {
     "WinEnter",
     "BufEnter",
+    "BufAdd",
     "WinClosed",
     "User",
     "OptionSet",
@@ -613,20 +649,24 @@ local function watch_focus()
   focus_watcher = api.nvim_create_autocmd(events, {
     desc = "Select Devon actions for the active window",
     callback = function(event)
-      if event.event == "User" or event.event == "OptionSet" or event.event == "ModeChanged" then
-        if not prepare_insert() and event.event ~= "User" then
+      local name = event.event
+      if name == "User" or name == "WinClosed" then
+        -- These events also require the deferred lifetime check below.
+        prepare_input()
+      elseif name == "OptionSet" or name == "ModeChanged" or name == "BufAdd" then
+        if not prepare_input() then
           return
         end
-      elseif event.event == "SafeState" then
+      elseif name == "SafeState" then
         prune_subscriptions()
       end
       -- A non-nested redirect may skip both enter events. CursorMoved also
       -- runs between a user mapping and the next key of the same input burst.
-      if event.event == "CursorMoved" or event.event == "SafeState" then
+      if name == "CursorMoved" or name == "SafeState" then
         sync_current(true)
         return
       end
-      if event.event == "WinEnter" or event.event == "BufEnter" then
+      if name == "WinEnter" or name == "BufEnter" then
         sync_current()
       end
       if pending then
@@ -639,7 +679,7 @@ local function watch_focus()
           return
         end
         -- A waiting handler can still redirect after this scheduled pass.
-        if vim.fn.state("x") ~= "" and next(insert_guards) then
+        if vim.fn.state("x") ~= "" and next(input_guards) then
           return
         end
         -- Later autocmds can redirect without a nested enter event.

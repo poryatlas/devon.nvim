@@ -210,6 +210,28 @@ do
   assert(vim.deep_equal(direct, warnings()))
   api.nvim_win_close(id, true)
   assert(#warnings() == 0, "last direct reader closed")
+  for _, route in ipairs({ "close", "replace" }) do
+    local mixed = loading()
+    mixed:set_state("loading", "abcdefgh")
+    local wide, narrow = reader(mixed), reader(mixed)
+    api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
+    mixed:mount(narrow)
+    assert(vim.deep_equal(direct, warnings()), "mixed readers")
+    if route == "close" then
+      api.nvim_win_close(narrow, true)
+    else
+      api.nvim_win_set_buf(narrow, api.nvim_create_buf(false, true))
+    end
+    api.nvim_exec_autocmds("SafeState", {})
+    assert(vim.deep_equal(direct, warnings()), "remaining direct reader after " .. route)
+    mixed:destroy()
+    assert(#warnings() == 0, "release mixed diagnostics")
+    for _, winid in ipairs({ wide, narrow }) do
+      if api.nvim_win_is_valid(winid) then
+        api.nvim_win_close(winid, true)
+      end
+    end
+  end
   id = reader(log)
   log:mount(id)
   assert(vim.deep_equal(direct, warnings()), "same diagnostics after explicit mount")

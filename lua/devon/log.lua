@@ -358,11 +358,17 @@ function Log:_attachment_for(info, releasing_writer)
   return mode, token
 end
 
-local function visible_log(self)
+-- Diagnostics count only visible readers. On window loss a hidden reader
+-- also keeps the standalone buffer live, and WinClosed still lists the exit.
+local function has_reader(self, departing)
   local bufnr = self.state.bufnr
   if live_grant(bufnr, self.ns, self.writer) then
     for _, id in ipairs(fn.win_findbuf(bufnr)) do
-      if shows(id, bufnr) and not api.nvim_win_get_config(id).hide then
+      if
+        id ~= departing
+        and shows(id, bufnr)
+        and (departing or not api.nvim_win_get_config(id).hide)
+      then
         return true
       end
     end
@@ -383,7 +389,7 @@ function Log:_claim(info)
   end
   state.bufnr, state.attachment, self.writer = info.bufnr, mode, token
   -- Direct readers and mounted readers share one projection and icon source.
-  theme._set_active_icons(self, self.opts.icons, visible_log)
+  theme._set_active_icons(self, self.opts.icons, has_reader)
   if previous_token and not rawequal(token, previous_token) then
     release_writer(previous, self.ns, previous_token)
   end
@@ -834,9 +840,22 @@ function Log:_detach(ctx, restore)
     end
   end
   if not next(self.contexts) then
-    self:_stop_paint()
-    self.writer = nil
-    attempt(errors, release_writer, self.state.bufnr, self.ns, token)
+    if
+      entry.raw
+      and not restore
+      and not self.state.destroyed
+      and ctx.bufnr == self.scratch
+      and has_reader(self, ctx.winid)
+    then
+      self.standalone = true
+      if self.reader_width and not self.painting then
+        self:_request_paint()
+      end
+    else
+      self:_stop_paint()
+      self.writer = nil
+      attempt(errors, release_writer, self.state.bufnr, self.ns, token)
+    end
   end
   if entry.unsubscribe then
     attempt(errors, entry.unsubscribe)

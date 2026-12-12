@@ -58,25 +58,20 @@ function Prompt:_set_title(title)
     if vim.deep_equal(surface.chrome_slots.left, next_title) then
       return
     end
-    if
-      not self.title_overridden or not rawequal(surface.chrome_slots.left, self.title_override)
-    then
-      self.prior_title = surface.chrome_slots.left
+    if not rawequal(surface.chrome_slots.left, self.lease.title_override) then
+      self.lease.prior_title = surface.chrome_slots.left
     end
-    self.title_override = next_title
-    self.title_overridden = true
-    chrome._update_slot(surface, "left", self.title_override)
+    self.lease.title_override = next_title
+    chrome._update_slot(surface, "left", next_title)
   else
     self.float:update({ title = title })
   end
 end
 
 function Prompt:_restore_title()
-  if self.title_overridden then
-    local surface = self.lease.window
-    if rawequal(surface.chrome_slots.left, self.title_override) then
-      chrome._update_slot(surface, "left", self.prior_title)
-    end
+  local lease = self.lease
+  if lease.title_override and rawequal(lease.window.chrome_slots.left, lease.title_override) then
+    chrome._update_slot(lease.window, "left", lease.prior_title)
   end
 end
 
@@ -359,6 +354,9 @@ function Prompt:_request_commit()
       end)
     end,
   })
+  -- An unchanged prompt can otherwise sleep until the next user key.
+  -- Wake the main loop once. SafeState still decides when input has drained.
+  vim.schedule(function() end)
   return ""
 end
 
