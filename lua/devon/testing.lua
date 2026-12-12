@@ -200,7 +200,7 @@ end
 -- cmdheight. Equal heights can make a cross-tab call indistinguishable
 -- from a same-tab call. Only the caller's real tab resolves that ambiguity.
 -- Observe the return before its first API read, including on a thrown error.
-local function reload_after_call(entered, pages, thread)
+local function reload_after_call(loaded, pages, thread)
   local can_sample = require("devon.style")._can_sample_height
   local hook, mask, count = debug.gethook()
   if hook and type(hook) ~= "function" then
@@ -217,7 +217,7 @@ local function reload_after_call(entered, pages, thread)
       debug.sethook(hook, mask, count)
       local actual = api.nvim_get_current_tabpage()
       local target = pages[actual] and pages[actual].target
-      if actual ~= entered and target and vim.o.cmdheight ~= target then
+      if actual ~= loaded and target and vim.o.cmdheight ~= target then
         -- # can now name the foreground itself. A tab round trip would
         -- either do nothing or change the caller's navigation history.
         vim.cmd("noautocmd set cmdheight=" .. target)
@@ -306,13 +306,27 @@ function testing.with_size(cols, lines, fn, opts)
     pages[entered].original = vim.o.cmdheight
   end
   local function restore_foreground()
-    if not visit or api.nvim_get_current_tabpage() ~= entered then
+    if not visit then
       return
     end
-    if not borrowed then
-      if (#tabs > 2 or not previous) and vim.o.cmdheight ~= foreground_height and in_call then
-        reload_after_call(entered, pages, thread)
+    local loaded = api.nvim_get_current_tabpage()
+    if in_call and (loaded ~= entered or (not borrowed and (#tabs > 2 or not previous))) then
+      -- The body can finish on a third page. A restore listener can also
+      -- choose a new height on the caller's page before returning here.
+      if notify then
+        each_page(function(tab, page)
+          page.target = height(tab)
+        end)
       end
+      for tab, page in pairs(pages) do
+        if tab ~= loaded and api.nvim_tabpage_is_valid(tab) and page.target ~= vim.o.cmdheight then
+          reload_after_call(loaded, pages, thread)
+          break
+        end
+      end
+      return
+    end
+    if not borrowed or loaded ~= entered then
       return
     end
     -- win_call restores the window, but leaves the shared option loaded.

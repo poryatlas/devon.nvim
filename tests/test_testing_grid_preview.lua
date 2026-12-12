@@ -728,6 +728,62 @@ function cases.ambiguous_page_size()
   end, { width = 80, height = 24 })
 end
 
+function cases.borrowed_size_changes_page()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, route in ipairs({ "leave", "throw", "restore" }) do
+      ui.exec(
+        [[
+        local route=...
+        local api,resize=vim.api,require("devon.testing").with_size
+        vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+        local host=api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        local target=api.nvim_get_current_win()
+        vim.o.cmdheight=4
+        vim.cmd.tabnew()
+        local other=api.nvim_get_current_win()
+        vim.o.cmdheight=4
+        api.nvim_set_current_win(host)
+        local hook=debug.gethook()
+        local id=api.nvim_create_autocmd("VimResized",{callback=function()
+          if route=="restore" and vim.o.lines==24 then
+            api.nvim_set_current_win(host)
+            vim.o.cmdheight=5
+            api.nvim_set_current_win(target)
+          end
+        end})
+        local ok,err=pcall(api.nvim_win_call,target,function()
+          resize(40,3,function()
+            vim.o.cmdheight=1
+            if route~="restore" then
+              api.nvim_set_current_win(other)
+              vim.o.cmdheight=0
+            end
+            if route=="throw" then error("leave failed",0) end
+          end)
+        end)
+        local height=vim.o.cmdheight
+        api.nvim_del_autocmd(id)
+        assert(ok==(route~="throw") and (ok or tostring(err):find("leave failed",1,true)),err)
+        local expected=route=="restore" and 5 or 4
+        assert(height==expected and api.nvim_win_get_height(host)==23-expected,route.." height "..height)
+        assert(api.nvim_get_current_win()==host and debug.gethook()==hook)
+        assert(vim.fn.tabpagenr("#")==(route=="restore" and 1 or 2))
+        api.nvim_set_current_win(target)
+        assert(vim.o.cmdheight==1)
+        api.nvim_set_current_win(other)
+        assert(vim.o.cmdheight==(route=="restore" and 4 or 0))
+        api.nvim_set_current_win(host)
+        assert(vim.o.cmdheight==expected)
+        vim.cmd.tabonly()
+      ]],
+        route
+      )
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.previous_page_after_size()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)
