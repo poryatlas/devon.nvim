@@ -454,16 +454,22 @@ local function save_view(pane, resizing)
   if valid_win(id) and api.nvim_win_get_buf(id) == pane.bufnr then
     local previous = pane.views[pane.bufnr]
     local view = api.nvim_win_call(id, fn.winsaveview)
-    -- The TUI can clamp an inactive float before VimResized. Preserve the
-    -- pre-clamp scroll offset when that same row no longer fits in the frame.
+    -- Native split resizing can scroll before VimResized. Inactive floats
+    -- can also be clamped far enough to push their old cursor off screen.
+    local height = api.nvim_win_get_height(id)
     if
       resizing
       and previous
       and previous.lnum == view.lnum
-      and id ~= api.nvim_get_current_win()
       and pane.last_height
-      and api.nvim_win_get_height(id) < pane.last_height
-      and previous.lnum - previous.topline >= api.nvim_win_get_height(id)
+      and (
+        (pane.split_axis and height ~= pane.last_height)
+        or (
+          id ~= api.nvim_get_current_win()
+          and height < pane.last_height
+          and previous.lnum - previous.topline >= height
+        )
+      )
     then
       view.topline = previous.topline
     end
@@ -501,7 +507,7 @@ local function right_chrome(pane)
     return extra
   end
   local fragments = vim.list_extend({}, base)
-  fragments[#fragments + 1] = { theme.resolve_icons(pane.opts.icons).hint_sep, "DevonDim" }
+  fragments[#fragments + 1] = { theme._measure_icons(pane.opts.icons).hint_sep, "DevonDim" }
   return vim.list_extend(fragments, extra)
 end
 
@@ -517,8 +523,13 @@ end
 local function update_right(pane, binding)
   if context_is_live(pane, binding.ctx) then
     binding.right_applied = binding.right ~= nil and #binding.right > 0
-    pane.right_dirty = nil
-    pane.win:set_chrome("right", right_chrome(pane))
+    local right = right_chrome(pane)
+    if pane.right_dirty then
+      pane.right_dirty = nil
+      pane.win:set_chrome("right", right)
+    else
+      chrome._update_right(pane.win, right)
+    end
   end
 end
 
@@ -530,7 +541,7 @@ local function detach(pane, errors, binding)
   pane.binding = nil
   if binding.right_applied and pane.win then
     if context_is_live(pane, binding.ctx) then
-      attempt(errors, pane.win.set_chrome, pane.win, "right", pane.slots.right)
+      attempt(errors, chrome._update_right, pane.win, pane.slots.right)
     else
       -- The next managed binding starts with base chrome. Leave the native
       -- successor's current chrome alone.
@@ -1445,7 +1456,11 @@ local function external_close(self, closed)
     local pane = self.panes[name]
     local lease, keep = take_close_snapshot(pane)
     local id, handle = pane.winid, pane.win
-    if id and id ~= closed and valid_win(id) then
+    if valid_win(id) and api.nvim_win_get_tabpage(id) ~= self.tabpage then
+      -- A moved window is now owned by the destination tab.
+      attempt(errors, hand_back, hand_back_entry(self, pane, id))
+      handles[#handles + 1] = handle
+    elseif id and id ~= closed and valid_win(id) then
       local entry = hand_back_entry(self, pane, id)
       entry.generation = closing_gen
       handle.retiring = true
@@ -1490,10 +1505,32 @@ local function external_close(self, closed)
   end
 end
 
+local function reconcile_close(self)
+  if self.state == "open" and self.plan_closed == nil then
+    for _, name in ipairs(self.pane_order) do
+      local id = self.panes[name].winid
+      if
+        id
+        and not self.expected_winids[id]
+        and (not valid_win(id) or api.nvim_win_get_tabpage(id) ~= self.tabpage)
+      then
+        external_close(self, id)
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function watch_layout(self)
   local group = api.nvim_create_augroup("DevonLayout_" .. self.registry_id, { clear = true })
   self.resize_augroup = group
   local generation = self.relayout_gen
+  win._watch_close(group, function()
+    if self.relayout_gen == generation then
+      reconcile_close(self)
+    end
+  end)
   self.resize_update = win._watch_geometry(group, self.tabpage, function(id)
     return member(self, id)
       or (
@@ -1503,7 +1540,7 @@ local function watch_layout(self)
         and api.nvim_win_get_tabpage(id) == self.tabpage
       )
   end, function(force, measure)
-    if self.state == "open" and self.relayout_gen == generation then
+    if self.state == "open" and self.relayout_gen == generation and not reconcile_close(self) then
       local rect = available_rect(self)
       if rect.height and (force or needs_resize(self, rect, measure)) then
         relayout(self, self.focused_pane, true, rect)
@@ -1535,6 +1572,27 @@ local function watch_layout(self)
       self.focus_update.trigger()
     end,
   })
+  if self.mode == "split" then
+    api.nvim_create_autocmd("WinScrolled", {
+      group = group,
+      callback = function()
+        if self.state ~= "open" or self.plan_closed ~= nil or self.relayout_gen ~= generation then
+          return
+        end
+        for _, name in ipairs(self.pane_order) do
+          local pane = self.panes[name]
+          local id = live_window(pane)
+          if
+            id
+            and vim.v.event[tostring(id)]
+            and api.nvim_win_get_height(id) == pane.last_height
+          then
+            save_view(pane)
+          end
+        end
+      end,
+    })
+  end
   api.nvim_create_autocmd("WinLeave", {
     group = group,
     callback = function()
@@ -1601,6 +1659,7 @@ local function close_layout(self, notify)
 end
 
 function Layout:open()
+  reconcile_close(self)
   assert(self.state ~= "destroyed", "cannot open destroyed DevonLayout")
   if self.destroying or self.destroy_requested then
     return false
@@ -1778,7 +1837,7 @@ function Layout:orientation()
 end
 
 function Layout:switch_pane(name)
-  if not self.panes[name] or self.state ~= "open" then
+  if not self.panes[name] or self.state ~= "open" or reconcile_close(self) then
     return false
   end
   if self.orientation_actual == "single" and not self.panes[name].is_visible then

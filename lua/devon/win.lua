@@ -2,6 +2,7 @@ local buf = require("devon.buf")
 local chrome = require("devon.chrome")
 local guard = require("devon.guard")
 local style = require("devon.style")
+local theme = require("devon.theme")
 
 local api = vim.api
 local M = {}
@@ -438,7 +439,36 @@ local function resume_options(self, winid)
   end
 end
 
+-- Refit inline content on either a window resize or a change to cell widths.
+-- The owner disposes the event group and cancels queued work on close.
+function M._watch_width(group, winid, refresh)
+  local width = api.nvim_win_get_width(winid)
+  local pending = guard.coalesce(function()
+    if valid_win(winid) then
+      width = api.nvim_win_get_width(winid)
+      refresh(width)
+    end
+  end)
+  api.nvim_create_autocmd({ "VimResized", "WinResized", "SafeState" }, {
+    group = group,
+    callback = function()
+      if valid_win(winid) and api.nvim_win_get_width(winid) ~= width then
+        pending.trigger()
+      end
+    end,
+  })
+  theme._watch_widths(pending, pending.trigger)
+  return function()
+    theme._watch_widths(pending, nil)
+    pending.cancel()
+  end
+end
+
 local function stop_watching(self)
+  if self.stop_reflow then
+    self.stop_reflow()
+    self.stop_reflow = nil
+  end
   if self.resize_update then
     self.resize_update.cancel()
     self.resize_update = nil
@@ -529,9 +559,8 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
   local pending = guard.coalesce(function()
     local full, recheck = force, measure
     force, measure = false, false
-    if api.nvim_tabpage_is_valid(tab) then
-      update(full, recheck)
-    end
+    -- Lost tabs still need the owner's external-close reconciliation.
+    update(full, recheck)
   end)
   -- A non-nested redirect can skip both tab events. On 0.12 remember the
   -- value at real foreground events, never inside a later nvim_win_call.
@@ -599,7 +628,13 @@ local function watch_float(self, id)
     return changed == id
       or (self.style.relative == "win" and changed == popup_anchor(self.style, self.origin))
   end, function(force, measure)
-    if self:winid() ~= id or not self:is_open() or self.closing or self.retiring then
+    if
+      self:winid() ~= id
+      or not self:is_open()
+      or self.closing
+      or self.retiring
+      or not api.nvim_tabpage_is_valid(tab)
+    then
       return
     end
     local old = self.editor_rect
@@ -630,8 +665,55 @@ local function watch_float(self, id)
   end, true)
 end
 
+-- A host callback can suppress WinClosed. Check again after later User
+-- handlers and at the next safe point without polling or forcing a redraw.
+function M._watch_close(group, check)
+  local pending = false
+  api.nvim_create_autocmd({ "User", "SafeState" }, {
+    group = group,
+    callback = function(ev)
+      if ev.event == "SafeState" then
+        check()
+      elseif not pending then
+        pending = true
+        vim.schedule(function()
+          pending = false
+          check()
+        end)
+      end
+    end,
+  })
+end
+
+local function reconcile_close(self, id)
+  if
+    id
+    and self._winid == id
+    and not valid_win(id)
+    and not (
+      self.layout_managed
+      or self.modal_close
+      or self.opening
+      or self.closing
+      or self.retiring
+    )
+  then
+    -- Focus has already moved. A late observation cannot claim it back.
+    finish_external_close(self, id, { focused = false })
+  end
+end
+
 local function watch_window(self, winid)
   self.augroup = api.nvim_create_augroup("DevonWin" .. winid, { clear = false })
+  if self.reflow_width then
+    self.stop_reflow = M._watch_width(self.augroup, winid, self.reflow_width)
+    self.reflow_width(api.nvim_win_get_width(winid))
+  end
+  if not self.layout_managed then
+    M._watch_close(self.augroup, function()
+      reconcile_close(self, winid)
+    end)
+  end
   if self.mode == "float" and not self.layout_managed then
     watch_float(self, winid)
   end
@@ -1321,6 +1403,7 @@ end
 
 ---@param cfg? { tabpage?: integer, enter?: boolean } Options for opening a closed float.
 function Win:open(cfg)
+  reconcile_close(self, self._winid)
   assert(self.state ~= "destroyed", "cannot open destroyed DevonWin")
   if self.opening or self.closing or self.destroying then
     return nil
@@ -1551,6 +1634,19 @@ function Win:close()
   end
 end
 
+local function movable_frame(frame, kind)
+  -- A further split along our axis has independent internal boundaries.
+  -- An orthogonal stack of leaves shares one movable edge.
+  if frame[1] ~= "leaf" then
+    for _, child in ipairs(frame[2]) do
+      if child[1] ~= "leaf" then
+        return false
+      end
+    end
+  end
+  return not fixed_frame(frame, kind)
+end
+
 local function resize_split(self, opts, changes, host)
   local winid = self._winid
   local tabpage = api.nvim_win_get_tabpage(winid)
@@ -1577,16 +1673,7 @@ local function resize_split(self, opts, changes, host)
     return geo
   end
   local kind = side and "row" or "col"
-  if frame[1] ~= "leaf" then
-    -- A further split along our axis has independent internal boundaries.
-    -- The legacy setter could change one of those instead of this pair.
-    for _, child in ipairs(frame[2]) do
-      if child[1] ~= "leaf" then
-        return geo
-      end
-    end
-  end
-  if fixed_frame(frame, kind) or vim.wo[winid][side and "winfixwidth" or "winfixheight"] then
+  if not movable_frame(frame, kind) or vim.wo[winid][side and "winfixwidth" or "winfixheight"] then
     return geo
   end
   local minimum = math.max(1, side and vim.o.winminwidth or vim.o.winminheight)
@@ -1633,15 +1720,51 @@ function M._resize_pair(host, axis, near, far, near_size, far_size)
   if not next_frame or next_frame[1] ~= "leaf" or next_frame[2] ~= b then
     return
   end
+  local frame = siblings[index - step]
   if contains_window(siblings[index + 2 * step], host) then
+    frame, step = siblings[index + 2 * step], -step
     near, far, a, b, near_size, far_size = far, near, b, a, far_size, near_size
-  elseif not contains_window(siblings[index - step], host) then
+  elseif not contains_window(frame, host) then
     return -- A user split separates us from the host.
   end
 
   local size = side and api.nvim_win_get_width or api.nvim_win_get_height
-  if vim.wo[b][side and "winfixwidth" or "winfixheight"] then
+  local fixed = side and "winfixwidth" or "winfixheight"
+  if vim.wo[b][fixed] then
     far_size = size(b)
+  end
+  if vim.wo[a][fixed] then
+    -- Both dividers must move together. Only transfer space between two
+    -- adjacent frames without borrowing from another split or a fixed host.
+    local minimum = math.max(1, side and vim.o.winminwidth or vim.o.winminheight)
+    if not movable_frame(frame, kind) then
+      return
+    end
+    local delta = math.min(far_size - size(b), size(host) - minimum)
+    if delta ~= 0 then
+      local function resize(id, value)
+        if api.nvim_win_resize then
+          api.nvim_win_resize(
+            id,
+            side and value or -1,
+            side and -1 or value,
+            { anchor = side and "left" or "top" }
+          )
+        else
+          local set_size = side and api.nvim_win_set_width or api.nvim_win_set_height
+          set_size(id, value)
+        end
+      end
+      local saved = size(a)
+      local first = step > 0 and host or b
+      resize(first, size(first) + (step > 0 and -delta or delta))
+      if size(a) ~= saved then
+        resize(a, saved)
+      end
+      apply_chrome(near)
+      apply_chrome(far)
+    end
+    return
   end
   local function adjust(handle, anchor, target)
     local opts = { [axis] = target }

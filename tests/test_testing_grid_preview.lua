@@ -544,6 +544,67 @@ function cases.all_clamped_pages()
   end
 end
 
+function cases.attached_clamped_pages()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({
+        "stay",
+        "switch",
+        "throw",
+        "close",
+        "write",
+        "nested",
+        "mixed",
+        "control",
+      }) do
+        ui.exec(
+          [[
+          local route, notify = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline = 2, 0
+          local first = api.nvim_get_current_tabpage()
+          local mixed = route == "mixed"
+          vim.o.cmdheight = mixed and 5 or 4
+          vim.cmd.tabnew()
+          local second = api.nvim_get_current_tabpage()
+          vim.o.cmdheight = mixed and 2 or 4
+          local count, focus, previous = 0
+          local id = api.nvim_create_autocmd("VimResized", { callback = function() count = count + 1 end })
+          local ok, err = pcall(resize, 40, mixed and 5 or (route == "control" and 20 or 3), function()
+            if route == "close" then
+              vim.cmd.tabclose()
+            elseif route ~= "stay" then
+              api.nvim_set_current_tabpage(first)
+              local function write() vim.o.cmdheight = vim.o.cmdheight end
+              if route == "write" then write() end
+              if route == "nested" then resize(44, 3, write, { notify = false }) end
+            end
+            focus, previous = api.nvim_get_current_win(), vim.fn.tabpagenr("#")
+            if route == "throw" then error("body error", 0) end
+          end, { notify = notify })
+          api.nvim_del_autocmd(id)
+          assert(ok or (route == "throw" and err == "body error"), err)
+          assert(ok == (route ~= "throw") and count == (notify and 2 or 0), route)
+          assert(vim.o.columns == 80 and vim.o.lines == 24)
+          assert(focus == api.nvim_get_current_win() and previous == vim.fn.tabpagenr("#"), route)
+          api.nvim_set_current_tabpage(first)
+          local expected = (route == "nested" or route == "write") and 1 or (mixed and 5 or 4)
+          assert(vim.o.cmdheight == expected, route .. " first height " .. vim.o.cmdheight)
+          if route ~= "close" then
+            api.nvim_set_current_tabpage(second)
+            assert(vim.o.cmdheight == (mixed and 2 or 4), route .. " second height " .. vim.o.cmdheight)
+            vim.cmd.tabclose()
+          end
+        ]],
+          route,
+          notify
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.size_tab_closed()
   local with_size = require("devon.testing").with_size
   local cols, rows = vim.o.columns, vim.o.lines

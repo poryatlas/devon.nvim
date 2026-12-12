@@ -1545,6 +1545,68 @@ function cases.prompt_commit_lifetime()
   end)
 end
 
+function cases.prompt_attached_prefix_width()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      ui.exec(
+        [[
+        local api, d = vim.api, require("devon")
+        p = { results = {} }
+        if ... then
+          p.layout = d.layout.new({ mode = "float", orientation = "single", width = 8, height = 6,
+            panes = { { name = "entry" } } })
+          assert(p.layout:open())
+        end
+        local h = d.prompt({ pane = p.layout and p.layout:pane("entry"), width = 8,
+          prompt = ("·"):rep(7), default = "x", padding = 0, icons = "ascii" },
+          function(value) table.insert(p.results, value or false) end)
+        p.win = h.float or h.lease.window
+        p.buf, p.id, p.mark = h.bufnr, h.winid, h.prefix_mark
+        p.tick = api.nvim_buf_get_changedtick(p.buf)
+        function p.read()
+          local mark = api.nvim_buf_get_extmark_by_id(p.buf, h.ns, p.mark, { details = true })
+          return { mark[3].virt_text[1][1], api.nvim_win_get_cursor(p.id), vim.fn.getline(1),
+            api.nvim_buf_get_changedtick(p.buf) == p.tick, vim.fn.pumvisible() }
+        end
+      ]],
+        embedded
+      )
+      ui.eventually("enter insert", "return { vim.fn.mode() == 'i' }")
+      local function check(cmd, expected, menu)
+        ui.exec(cmd)
+        ui.eventually(
+          cmd,
+          [[
+          local prefix, menu = ...
+          local value = p.read()
+          return { vim.deep_equal(value, { prefix, { 1, 1 }, "x", true, menu }), value }
+        ]],
+          expected,
+          menu or 0
+        )
+      end
+      local full = ("·"):rep(7)
+      check("vim.o.ambiwidth = 'double'", "···>")
+      check("vim.o.ambiwidth = 'single'", full)
+      check("vim.fn.setcellwidths({ { 183, 183, 2 } })", "···>")
+      check("vim.fn.setcellwidths({})", full)
+      check("p.win:update({ width = 5 })", "···>")
+      check("p.win:update({ width = 8 })", full)
+      ui.exec(
+        [[vim.o.completeopt = "menuone,noinsert,noselect"; vim.fn.complete(1, { "xaa", "xbb" })]]
+      )
+      check("vim.o.ambiwidth = 'double'", "···>", 1)
+      ui.input("<C-e><CR>")
+      ui.eventually("single submission", "return { #p.results > 0, p.results }")
+      ui.exec([[
+        vim.o.ambiwidth = "single"
+        if p.layout then p.layout:destroy() end
+        assert(vim.deep_equal(p.results, { "x" }))
+      ]])
+    end
+  end)
+end
+
 function cases.confirm_attached_lifetime()
   attached(function(ui)
     local expected, actual = {}, {}
@@ -1777,6 +1839,81 @@ function cases.confirm_external_loss_precedes_reentrant_replacement()
     assert(answers.new and not replacement:is_open())
     expect(0, #listeners, "external subscriptions released")
   end
+end
+
+function cases.confirm_batch_external_loss()
+  attached(function(ui)
+    for _, route in ipairs({
+      "both",
+      "reverse",
+      "only x",
+      "fold",
+      "hide",
+      "cancel",
+      "recursive",
+      "cross",
+      "cross first",
+      "failure",
+    }) do
+      ui.exec(
+        [[
+        local route = ...
+        local confirm, owner = require("devon").confirm, vim.api.nvim_get_current_win()
+        local model, listeners, rows = {}, {}, { x = true, y = true }
+        local result, handles = { releases = 0 }, {}
+        DevonBatch = result
+        function model:_membership(id)
+          if id == "x" and rows.x == nil and route == "cross first" then handles.y:cancel() end
+          if id == "y" and rows.y == nil and not self.queried then
+            self.queried = true
+            if route == "cancel" then handles.y:cancel() end
+            if route == "cross" then handles.x:cancel() end
+            if route == "failure" then error("query failed", 0) end
+            if route == "recursive" then listeners[2]() end
+          end
+          return rows[id] ~= nil, rows[id] == true
+        end
+        function model:_on_model_change(fn)
+          listeners[#listeners + 1] = fn
+          return function()
+            assert(result[fn == listeners[1] and "x" or "y"] ~= nil)
+            result.releases = result.releases + 1
+          end
+        end
+        local function open(id)
+          handles[id] = confirm({
+            title = id, owner_win = owner,
+            bind = { widget = model, id = id, cancel_on_hidden = route == "hide" },
+          }, function(ok)
+            assert(result[id] == nil)
+            result[id] = ok
+            if route == "failure" and id == "x" then error("listener failed", 0) end
+            rows = { x = true, y = true }
+          end)
+        end
+        open("x")
+        open("y")
+        rows = {}
+        if route == "only x" then rows.y = true end
+        if route == "fold" or route == "hide" then rows.y = false end
+        local first = route == "reverse" and 2 or 1
+        local ok, err = pcall(listeners[first])
+        if route == "failure" then assert(not ok and err == "query failed", err)
+        else assert(ok, err) end
+        listeners[3 - first]()
+      ]],
+        route
+      )
+      -- An old dialog may still be selected after the first callback restored both IDs.
+      ui.input("l<CR>")
+      ui.eventually(route, "return { DevonBatch.releases == 2, DevonBatch }")
+      expect(
+        { x = false, y = route == "fold" or route == "only x", releases = 2 },
+        ui.exec("return DevonBatch"),
+        route
+      )
+    end
+  end)
 end
 
 function cases.confirm_final_authorization()

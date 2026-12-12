@@ -566,6 +566,86 @@ local function independent_readers()
   log:destroy()
 end
 
+local function overlay_widths()
+  local before = api.nvim_get_autocmds({ event = { "OptionSet", "SafeState" } })
+  for _, mounted in ipairs({ false, true }) do
+    local log = Log.new({ flush_ms = 0, max_lines = 12, icons = { loading = "" } })
+    for row = 1, 12 do
+      log:append(("line %02d\n"):format(row))
+    end
+    local bufnr = log:bufnr()
+    wait_for(function()
+      return api.nvim_buf_line_count(bufnr) == 12
+    end, "initial log")
+    local reader, tail = window(bufnr, 0), window(bufnr, 6)
+    for _, id in ipairs({ reader, tail }) do
+      api.nvim_win_set_config(id, { width = 8 })
+      if mounted then
+        log:mount(id)
+      end
+    end
+    checkpoint()
+    move(reader, 7, 6, 2)
+    move(tail, 12, 9, 2)
+    local dots = ("·"):rep(8)
+    local function check(expected)
+      api.nvim_exec_autocmds("SafeState", {})
+      checkpoint()
+      expect({ expected }, lines(bufnr), "refit current overlay")
+    end
+    for _, kind in ipairs({ "loading", "empty", "error" }) do
+      log:set_state(kind, dots)
+      check(dots)
+      vim.o.ambiwidth = "double"
+      devon.theme.resolve_icons("nerd")
+      local diagnostics = devon.theme.diagnostics()
+      check("···>")
+      expect(diagnostics, devon.theme.diagnostics(), "overlay measurement is read-only")
+      local tick = api.nvim_buf_get_changedtick(bufnr)
+      check("···>")
+      expect(tick, api.nvim_buf_get_changedtick(bufnr), "no unchanged writes")
+      vim.o.ambiwidth = "single"
+      check(dots)
+      fn.setcellwidths({ { 183, 183, 2 } })
+      check("···>")
+      fn.setcellwidths({})
+      check(dots)
+    end
+    log:append("line 13\n")
+    log:set_state("ready")
+    expect("line 13", lines(bufnr)[12], "preserve real records")
+    expect({ 6, 2 }, api.nvim_win_get_cursor(reader), "reader keeps the same logical row")
+    expect(5, view(reader).topline, "preserve scroll offset")
+    expect({ 12, 0 }, api.nvim_win_get_cursor(tail), "tail keeps following")
+    log:set_state("error", dots)
+    vim.o.ambiwidth = "double"
+    api.nvim_exec_autocmds("SafeState", {})
+    log:detach()
+    local tick = api.nvim_buf_get_changedtick(bufnr)
+    vim.o.ambiwidth = "single"
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(bufnr), "no late writes on detach")
+    log:destroy()
+    for _, id in ipairs({ reader, tail }) do
+      if api.nvim_win_is_valid(id) then
+        api.nvim_win_close(id, true)
+      end
+    end
+  end
+  local log = Log.new()
+  log:set_state("error", "late")
+  local bufnr = log:bufnr()
+  log:detach()
+  checkpoint()
+  expect({ "" }, lines(bufnr), "detach before the first overlay paint")
+  log:destroy()
+  expect(
+    before,
+    api.nvim_get_autocmds({ event = { "OptionSet", "SafeState" } }),
+    "release width observers"
+  )
+end
+
 local function lent_readers()
   local history = {}
   for row = 1, 12 do
@@ -1076,6 +1156,7 @@ async_flush_waits_for_textlock()
 deferred_log_paint_respects_textlock()
 clear_resets_parser_and_preserves_overlay()
 independent_readers()
+overlay_widths()
 lent_readers()
 first_lent_projection()
 first_lent_projection_with_queue_evictions()

@@ -159,14 +159,45 @@ function testing.with_size(cols, lines, fn, opts)
     return vim.o.cmdheight
   end
 
-  -- A small screen can clamp every tab, including hidden ones. Older
-  -- versions expose only the current page's effective option reliably.
-  local pages = {}
-  local tabs = per_tab and api.nvim_list_tabpages() or { api.nvim_get_current_tabpage() }
-  for _, tab in ipairs(tabs) do
-    pages[tab] = { original = height(tab) }
+  -- 0.12 reports the foreground height even inside a background win_call.
+  -- Visit the original pages silently in an initialized editor. Lua script
+  -- mode has no initialized tab sizes and switching would change them.
+  local tabs, pages = api.nvim_list_tabpages(), {}
+  local script = #api.nvim_list_uis() == 0 and vim.tbl_contains(vim.v.argv, "-l")
+  local visit = not per_tab and not script
+  if not per_tab and script then
+    tabs = { api.nvim_get_current_tabpage() }
   end
-
+  local function each_page(visit_page)
+    local current, previous = api.nvim_get_current_tabpage(), vim.fn.tabpagenr("#")
+    local switched = false
+    local function select_tab(tab)
+      if visit and tab ~= api.nvim_get_current_tabpage() then
+        vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
+        switched = true
+      end
+    end
+    local ok, err = pcall(function()
+      for _, tab in ipairs(tabs) do
+        if api.nvim_tabpage_is_valid(tab) and (visit or per_tab or tab == current) then
+          select_tab(tab)
+          visit_page(tab, pages[tab])
+        end
+      end
+    end)
+    if switched then
+      if previous > 0 then
+        vim.cmd("noautocmd tabnext " .. previous)
+      end
+      select_tab(current)
+    end
+    if not ok then
+      error(err, 0)
+    end
+  end
+  each_page(function(tab)
+    pages[tab] = { original = height(tab) }
+  end)
   local function resize(width, rows)
     -- A native event between these assignments exposes a half-applied size.
     vim.cmd(("noautocmd set columns=%d lines=%d"):format(width, rows))
@@ -181,40 +212,44 @@ function testing.with_size(cols, lines, fn, opts)
 
   -- Each level observes explicit same-value writes, including in inner callbacks.
   -- The helper's own adjustments never emit OptionSet.
-  local watcher = api.nvim_create_autocmd("OptionSet", {
-    pattern = "cmdheight",
-    callback = function()
-      local page = pages[api.nvim_get_current_tabpage()]
-      if page then
-        page.written = true
+  local leaving
+  local watcher = api.nvim_create_autocmd({ "TabLeave", "WinEnter", "OptionSet" }, {
+    callback = function(ev)
+      local current = api.nvim_get_current_tabpage()
+      if ev.event == "TabLeave" then
+        leaving = current
+      elseif ev.event == "WinEnter" then
+        leaving = nil
+      elseif ev.match == "cmdheight" then
+        -- A tab switch can itself emit OptionSet before WinEnter.
+        local switch = leaving and leaving ~= current and vim.v.option_old ~= vim.v.option_new
+        if pages[current] and not switch then
+          pages[current].written = true
+        end
       end
     end,
   })
   local function restore(ok, ...)
     local removed, remove_err = pcall(api.nvim_del_autocmd, watcher)
     local restored, err = pcall(function()
-      local current = api.nvim_get_current_tabpage()
-      for tab, page in pairs(pages) do
-        if tab == current or (per_tab and api.nvim_tabpage_is_valid(tab)) then
-          local live = height(tab)
-          if page.clamped and (page.written or live ~= page.clamped) then
-            page.target = live
-          else
-            page.target = page.original
-          end
+      each_page(function(tab, page)
+        local live = height(tab)
+        if page.clamped and (page.written or live ~= page.clamped) then
+          page.target = live
+        else
+          page.target = page.original
         end
-      end
+      end)
       resize(orig_cols, orig_lines)
-      for tab, page in pairs(pages) do
-        if page.target and height(tab) ~= page.target then
-          if tab == current then
+      each_page(function(tab, page)
+        if height(tab) ~= page.target then
+          if tab == api.nvim_get_current_tabpage() then
             vim.cmd("noautocmd set cmdheight=" .. page.target)
           else
-            -- A background win_call can still have the old, clamped frame.
             api.nvim_set_option_value("cmdheight", page.target, { tab = tab })
           end
         end
-      end
+      end)
       resized()
     end)
     if not ok then
@@ -231,9 +266,9 @@ function testing.with_size(cols, lines, fn, opts)
 
   return restore(pcall(function()
     resize(cols, lines)
-    for tab, page in pairs(pages) do
+    each_page(function(tab, page)
       page.clamped = height(tab)
-    end
+    end)
     resized()
     return fn()
   end))

@@ -130,6 +130,9 @@ function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
   if not ok and not self.failure then
     self.failure = { err = value }
+    if self.batch and not self.batch.failure then
+      self.batch.failure = self.failure
+    end
   end
   return ok, value, extra
 end
@@ -150,7 +153,7 @@ local function invalidate_external(binding, through, hidden_only)
   end
 end
 
-function Confirm:_member()
+function Confirm:_member(through)
   local binding = self.binding
   if not binding then
     return true
@@ -165,7 +168,7 @@ function Confirm:_member()
     invalidate_external(binding, self.checking_member, false)
     return false -- Reentered before the previous query could establish membership.
   end
-  local through = external_serial
+  through = through or external_serial
   self.checking_member = through
   local ok, present, visible = self:_attempt(function()
     return binding.widget:_membership(binding.id)
@@ -194,12 +197,65 @@ function Confirm:_authorized()
     and not (self.target and self.target.invalid)
 end
 
+-- A single external notification can remove several IDs. Defer delivery
+-- for every old request from this source before invoking even the first
+-- query: one query can cancel another request whose done() restores the IDs.
+function Confirm:_model_changed(binding)
+  if self.batch then
+    self:_member(self.batch.through)
+    return
+  end
+  local batch = { through = external_serial }
+  local peers = {}
+  for request in pairs(external_bindings) do
+    if not request.batch and rawequal(request.binding.widget, binding.widget) then
+      request.batch = batch
+      peers[#peers + 1] = request
+    end
+  end
+  table.sort(peers, function(a, b)
+    return external_bindings[a] < external_bindings[b]
+  end)
+  local checked = {}
+  local function check(request)
+    local id = request.binding.id
+    if not checked[id] and not request.cancel_requested and not request.target_lost then
+      checked[id] = true
+      request:_member(batch.through)
+    end
+  end
+  check(self)
+  for _, request in ipairs(peers) do
+    check(request)
+  end
+  for _, request in ipairs(peers) do
+    request.batch = nil
+  end
+  -- A failed listener must not keep a sibling subscribed or hide a query error.
+  for _, request in ipairs(peers) do
+    if request.target_lost or request.cancel_requested then
+      local ok, err = pcall(request.cancel, request)
+      if not ok and not batch.failure then
+        batch.failure = { err = err }
+      end
+    end
+  end
+  if batch.failure then
+    error(batch.failure.err, 0)
+  end
+end
+
 function Confirm:_observe()
   local binding = self.binding
   if binding then
     local function changed()
       -- Never query the token here: its own query may notify the model.
-      if self.phase ~= "closed" and not self.cancel_requested and not self:_member() then
+      if self.phase == "closed" or self.cancel_requested then
+        return
+      end
+      if not self.target then
+        self:_model_changed(binding)
+      elseif not self:_member() then
         self:cancel()
       end
     end
@@ -259,6 +315,10 @@ function Confirm:_finish(accepted, external)
   if external then
     self.native_closed = true
     self.cancel_requested = true
+  end
+  if self.batch then
+    self.cancel_requested = true
+    return
   end
   self.finish_delivery.run(accepted)
 end

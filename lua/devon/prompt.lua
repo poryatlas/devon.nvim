@@ -35,14 +35,15 @@ function Prompt:_read()
   return table.concat(api.nvim_buf_get_lines(self.bufnr, 0, -1, true), self.join_newlines)
 end
 
-function Prompt:_render_prefix()
+function Prompt:_render_prefix(icons)
+  icons = icons or theme._measure_icons(self.icon_spec)
   local width = api.nvim_win_get_width(self.winid)
   local padding = math.min(self.padding, math.floor((width - 1) / 2))
-  local prefix = string.rep(" ", padding) .. self.prefix
-  local fitted = text.fit({ prefix }, width - 1, { icons = self.icons })
+  local prefix = string.rep(" ", padding) .. (self.prefix or icons.prompt)
+  local fitted = text.fit({ prefix }, width - 1, { icons = icons })
   self.prefix_mark = api.nvim_buf_set_extmark(self.bufnr, self.ns, 0, 0, {
     id = self.prefix_mark,
-    virt_text = { { fitted[1] or "", self.prefix_hl } },
+    virt_text = { { text.compile(fitted).text, self.prefix_hl } },
     virt_text_pos = "inline",
     right_gravity = false,
   })
@@ -94,6 +95,10 @@ function Prompt:update(patch)
 end
 
 function Prompt:_stop_work()
+  if self.stop_reflow then
+    self.stop_reflow()
+    self.stop_reflow = nil
+  end
   theme._set_active_icons(self, nil)
   self.updates.cancel()
   self.change_delivery.cancel()
@@ -354,6 +359,11 @@ end
 function Prompt:_watch()
   local group = api.nvim_create_augroup("DevonPrompt" .. self.bufnr, { clear = true })
   self.augroup = group
+  self.stop_reflow = win._watch_width(group, self.winid, function()
+    if self:is_open() then
+      self:_render_prefix()
+    end
+  end)
   if self.lease then
     self.pane_close_focus = win._close_focus_snapshot(self.winid)
     api.nvim_create_autocmd({ "WinEnter", "WinClosed", "SafeState" }, {
@@ -562,12 +572,12 @@ function M.open(opts, done)
       end)
     end
     theme.ensure_highlights()
-    self.icons = theme.resolve_icons(opts.icons)
-    self.prefix = text.normalize(opts.prompt or self.icons.prompt)
+    self.icon_spec = opts.icons
+    self.prefix = opts.prompt and text.normalize(opts.prompt)
     self.prefix_hl = theme.resolve_hl("DevonAccent", opts.highlights)
     self.padding = opts.padding or (api.nvim_win_get_config(self.winid).relative == "" and 0 or 1)
     self.ns = api.nvim_create_namespace("devon.prompt")
-    self:_render_prefix()
+    self:_render_prefix(theme.resolve_icons(opts.icons))
     theme._set_active_icons(self, opts.icons, Prompt._owns_buffer)
     self.last_change = self:_read()
     self:_watch()

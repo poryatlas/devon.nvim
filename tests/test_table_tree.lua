@@ -959,6 +959,102 @@ function cases.width_rules_reflow_mounted_rows()
   end
 end
 
+function cases.mounted_width_preserves_host_chrome()
+  local function label(chunks)
+    return table.concat(vim.tbl_map(function(chunk)
+      return chunk[1]
+    end, chunks or {}))
+  end
+  for _, surface in ipairs({ "title", "footer", "raw", "winbar", "unmodified" }) do
+    for gap = 7, 9 do
+      local layout, pane, id
+      if surface == "title" or surface == "footer" then
+        layout = devon.layout.new({
+          mode = "float",
+          orientation = "single",
+          width = 24,
+          height = 10,
+          border = "single",
+          panes = { { name = "t", title = "Devon", footer = "Base", icons = "ascii" } },
+        })
+        assert(layout:open())
+        pane = layout:pane("t")
+        id = pane:winid()
+      else
+        id = window(
+          caller_buffer(),
+          22,
+          2,
+          surface ~= "winbar" and { border = "single", footer = "Base" } or {}
+        )
+      end
+      local width = api.nvim_win_get_width(id)
+      local widget = table_widget.new({
+        show_header = false,
+        padding = 0,
+        bufnr = not layout and api.nvim_win_get_buf(id) or nil,
+        icons = { preset = "ascii", separator = "·" },
+        columns = {
+          { id = "a", title = "A", width = width - gap },
+          { id = "b", title = "B", width = 5 },
+        },
+      })
+      widget:render({ { id = "a", cells = { a = ("·"):rep(width - gap), b = "B" } } })
+      widget:mount(pane or id)
+      drain(widget)
+      if surface == "winbar" then
+        vim.wo[id].winbar = "Host"
+      elseif surface ~= "unmodified" then
+        api.nvim_win_set_config(id, { [surface == "title" and "title" or "footer"] = "Host" })
+      end
+      local diagnostics
+      local function check(wide)
+        api.nvim_exec_autocmds("SafeState", {})
+        drain(widget)
+        local hidden = gap == 7 or (gap == 8 and wide)
+        expect(hidden and 1 or 0, widget.projection.hidden_cols, surface)
+        assert(fn.strdisplaywidth(lines(api.nvim_win_get_buf(id))[1]) <= width)
+        local cfg = api.nvim_win_get_config(id)
+        if surface == "title" then
+          expect("Host", label(cfg.title), "host title")
+        end
+        if surface == "winbar" then
+          expect("Host", vim.wo[id].winbar, "host winbar")
+        elseif surface == "raw" or surface == "footer" then
+          expect("Host", label(cfg.footer), "host footer")
+        else
+          expect(hidden and "Base  +1 cols" or "Base", label(cfg.footer), "live column count")
+        end
+        expect(diagnostics, devon.theme.diagnostics(), "independent diagnostics")
+      end
+      vim.o.ambiwidth = "double"
+      devon.theme.resolve_icons("nerd")
+      diagnostics = devon.theme.diagnostics()
+      assert(#diagnostics > 0)
+      check(true)
+      vim.o.ambiwidth = "single"
+      check(false)
+      fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
+      check(true)
+      fn.setcellwidths({})
+      check(false)
+      widget:destroy()
+      local cfg = api.nvim_win_get_config(id)
+      if surface == "winbar" then
+        expect("Host", vim.wo[id].winbar, "keep the host bar on detach")
+      else
+        local host = surface == "footer" or surface == "raw"
+        expect(host and "Host" or "Base", label(cfg.footer), "withdraw only the column hint")
+      end
+      if layout then
+        layout:destroy()
+      else
+        api.nvim_win_close(id, true)
+      end
+    end
+  end
+end
+
 function cases.two_windows_preserve_independent_views_and_right_chrome()
   local bufnr = caller_buffer()
   local wide, narrow = window(bufnr, 120, 0), window(bufnr, 60, 10)

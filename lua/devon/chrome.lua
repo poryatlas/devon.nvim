@@ -50,7 +50,7 @@ local buffer_watches = {}
 ---@field title_pos? DevonPos
 ---@field footer_pos? DevonPos
 ---@field owner_token? any
----@field _right_only? boolean
+---@field _right_only? { footer: table, winbar: string }
 
 local function fragments(slot)
   return type(slot) == "string" and { slot } or slot or {}
@@ -519,8 +519,10 @@ end
 local function apply_right_footer(state, cfg, slots, opts, width)
   local live = footer_surface(cfg)
   local saved = state.right_footer
-  local still_owned = saved and vim.deep_equal(saved.written, live)
-  local prior = still_owned and saved.prior or live
+  local prior = opts._right_only.footer
+  if not vim.deep_equal(saved and saved.written or prior, live) then
+    return
+  end
   local right = join_regions(opts.icons.hint_sep, fragments(prior.chunks), fragments(slots.right))
   local chunks = footer_chunks(state.winid, state.line_count, { right = right }, opts, width)
   local update = {}
@@ -531,8 +533,6 @@ local function apply_right_footer(state, cfg, slots, opts, width)
       prior = prior,
       written = footer_surface(api.nvim_win_get_config(state.winid)),
     }
-  elseif not still_owned then
-    state.right_footer = nil
   end
 end
 
@@ -652,6 +652,7 @@ local function paint(state, handle, bufnr, slots, opts, refresh)
         apply_right_footer(state, cfg, slots, opts, width)
       end
       restore_option(state, "winbar")
+      state.last_bar = nil
     else
       local title_width = refresh ~= "content"
         and math.min(opts.border_title_width or handle.border_title_width or width, live_width)
@@ -667,7 +668,8 @@ local function paint(state, handle, bufnr, slots, opts, refresh)
       configure(winid, update)
     end
     local live = get_local(winid, "winbar")
-    if not refresh or live == state.last_bar then
+    local expected = state.last_bar or (opts._right_only and opts._right_only.winbar)
+    if not refresh or live == expected then
       state.last_bar = render_winbar(slots, total, width, opts)
       write_option(state, "winbar", state.last_bar, live)
     end
@@ -689,7 +691,8 @@ function M.apply(handle, slots, opts)
   local role = handle.role or win_style.role
   local overrides = opts or {}
   local icon_spec = overrides.icons or handle.icons or win_style.icons
-  local icons = theme.resolve_icons(icon_spec)
+  local icons = overrides._right_only and theme._measure_icons(icon_spec)
+    or theme.resolve_icons(icon_spec)
   opts = vim.tbl_extend("force", {
     highlights = handle.highlights or win_style.highlights,
     help_key = role ~= "code" and "g?",
@@ -719,13 +722,37 @@ function M.apply(handle, slots, opts)
     end
     paint(state, handle, bufnr, slots, opts, full and "width" or "content")
   end)
-  paint(state, handle, bufnr, slots, opts)
+  paint(state, handle, bufnr, slots, opts, opts._right_only and "width" or nil)
+end
+
+function M._update_right(handle, right)
+  if vim.deep_equal(handle.chrome_slots.right, right) then
+    return
+  end
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if not state or not state.refresh or handle.role == "code" then
+    handle:set_chrome("right", right)
+    return
+  end
+  handle.chrome_slots.right = right
+  if state.owner == handle.chrome_owner and displays_buffer(state) then
+    state.coalescer.cancel()
+    state.reflow = false
+    state.refresh(true)
+  end
 end
 
 -- Bind right chrome on a raw window without replacing managed window chrome.
 function M._bind_right(winid, bufnr, owner, opts)
+  local prior = {
+    footer = footer_surface(api.nvim_win_get_config(winid)),
+    winbar = get_local(winid, "winbar"),
+  }
+  local last_right, last_width, last_height
   return function(right)
     if not right then
+      last_right = nil
       M.restore(winid, owner)
       return
     end
@@ -736,13 +763,24 @@ function M._bind_right(winid, bufnr, owner, opts)
     if window and window.chrome and window.chrome.owner ~= owner then
       return
     end
+    local width, height = api.nvim_win_get_width(winid), api.nvim_win_get_height(winid)
+    if
+      window
+      and window.chrome
+      and last_width == width
+      and last_height == height
+      and vim.deep_equal(last_right, right)
+    then
+      return
+    end
     local setup = opts.setup_opts or {}
     M.apply({ winid = winid, chrome_owner = owner }, { right = right }, {
-      _right_only = true,
+      _right_only = prior,
       help_key = setup.help_key,
       icons = opts.icons,
       highlights = opts.highlights,
     })
+    last_right, last_width, last_height = right, width, height
   end
 end
 

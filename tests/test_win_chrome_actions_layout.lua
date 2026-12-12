@@ -1730,6 +1730,113 @@ function cases.layout_external_close()
   end
 end
 
+local function without_nested_events(work)
+  api.nvim_create_autocmd("User", { pattern = "SilentClose", once = true, callback = work })
+  api.nvim_exec_autocmds("User", { pattern = "SilentClose" })
+end
+
+function cases.window_missed_close()
+  devon.setup()
+  for _, mode in ipairs(modes) do
+    for _, route in ipairs({ "reopen", "idle", "normal" }) do
+      local before = api.nvim_get_autocmds({})
+      local closed = 0
+      local window = devon.win.new(mode, {
+        position = "right",
+        width = 20,
+        on_close = function()
+          closed = closed + 1
+        end,
+      })
+      local first = assert(window:open())
+      local function close()
+        api.nvim_win_close(first, true)
+      end
+      if route == "normal" then
+        close()
+      else
+        without_nested_events(close)
+      end
+      if route == "idle" then
+        api.nvim_exec_autocmds("SafeState", {})
+        scheduled_checkpoint()
+        expect(1, closed, "retire silent close without reopening")
+      end
+      local second = assert(window:open())
+      scheduled_checkpoint()
+      expect(1, closed, mode .. " old generation notified once")
+      assert(first ~= second and window:winid() == second)
+      window:destroy()
+      scheduled_checkpoint()
+      expect(2, closed, "new window closed once")
+      expect(before, api.nvim_get_autocmds({}), "no stale window observers")
+    end
+  end
+end
+
+function cases.layout_releases_moved_window()
+  new_grid(160, 40)
+  vim.cmd.tabnew()
+  local target = api.nvim_get_current_win()
+  vim.cmd.tabprevious()
+  local layout, closes = console("split", {
+    panes = { { name = "primary", role = "code", bufnr = 0 }, { name = "detail" } },
+  })
+  local id = open_pair(layout)
+  local user = code_buffer()
+  api.nvim_win_set_config(id, { split = "right", win = target })
+  api.nvim_win_set_buf(id, user)
+  api.nvim_exec_autocmds("SafeState", {})
+  scheduled_checkpoint()
+  layout:destroy()
+  expect(1, closes(), "retire old layout once")
+  expect(user, api.nvim_win_get_buf(id), "leave the new tab's window and buffer intact")
+end
+
+function cases.layout_missed_close()
+  for _, mode in ipairs(modes) do
+    for _, route in ipairs({ "resize", "tab", "idle", "reopen" }) do
+      new_grid(120, 40)
+      local host = api.nvim_get_current_win()
+      local layout, closes = console(mode)
+      local before = api.nvim_get_autocmds({ event = "OptionSet" })
+      if route == "tab" then
+        vim.cmd.tabnew()
+      end
+      local primary, detail = open_pair(layout)
+      without_nested_events(function()
+        if route == "tab" then
+          vim.cmd("tabclose!")
+        else
+          api.nvim_set_current_win(host)
+          api.nvim_win_close(detail, true)
+        end
+      end)
+      if route == "reopen" then
+        open_pair(layout)
+      elseif route == "idle" then
+        api.nvim_exec_autocmds("SafeState", {})
+      else
+        api.nvim_exec_autocmds("VimResized", {})
+      end
+      scheduled_checkpoint()
+      scheduled_checkpoint()
+      expect(1, closes(), mode .. " missed " .. route)
+      assert(not api.nvim_win_is_valid(primary) and not api.nvim_win_is_valid(detail))
+      if route == "reopen" then
+        assert(layout:is_open() and layout:winid("detail") ~= detail)
+      else
+        expect_closed_layout(layout)
+        expect(host, api.nvim_get_current_win(), "preserve foreground")
+        expect(before, api.nvim_get_autocmds({ event = "OptionSet" }), "release layout observers")
+        open_pair(layout)
+      end
+      layout:destroy()
+      expect(2, closes(), "new generation closes independently")
+    end
+  end
+end
+
 function cases.layout_external_close_reopen_race()
   for _, mode in ipairs(modes) do
     new_grid(120, 40)
@@ -2977,6 +3084,78 @@ function cases.split_pair_resize_roundtrip()
   end)
 end
 
+function cases.split_pair_fixed_near()
+  with_input(function(ui)
+    for _, route in ipairs({ "right", "left", "above", "below", "nested", "minimum" }) do
+      local position = ({ nested = "right", minimum = "above" })[route] or route
+      local horizontal = position == "right" or position == "left"
+      local function resize(small)
+        ui.resize(
+          horizontal and not small and 200 or 120,
+          not horizontal and not small and 80 or 40
+        )
+      end
+      resize(false)
+      ui.exec(
+        [[
+        local api, d = vim.api, require("devon")
+        local position, horizontal, route = ...
+        vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
+        vim.o.equalalways = position == "left" or position == "below"
+        local forward = position == "right" or position == "below"
+        local t = d.table.new({ show_header = false, columns = { { id = "label", title = "Label" } } })
+        local rows = {}
+        for i = 1, 120 do rows[i] = { id = tostring(i), cells = { label = "row " .. i } } end
+        t:render(rows)
+        local near, far = { name = "near" }, { name = "far", widget = t }
+        local l = d.layout.new({ mode = "split", position = position,
+          orientation = horizontal and "horizontal" or "vertical",
+          panes = forward and { near, far } or { far, near } })
+        local host = api.nvim_get_current_win()
+        assert(l:open() and l:focus("far"))
+        pair = { layout = l, widget = t, near = l:winid("near"), far = l:winid("far"),
+          size = horizontal and api.nvim_win_get_width or api.nvim_win_get_height }
+        vim.wo[pair.near][horizontal and "winfixwidth" or "winfixheight"] = true
+        if route == "minimum" then
+          vim.o.winheight = 6
+          vim.o.winminheight = 6
+        elseif route == "nested" then
+          pair.extra = api.nvim_open_win(api.nvim_win_get_buf(host), false, { split = "below", win = host })
+        end
+      ]],
+        position,
+        horizontal,
+        route
+      )
+      ui.eventually("mounted table", "return { pair.widget:current_id(pair.far) ~= nil }")
+      ui.exec([[
+        assert(pair.widget:select_by_id("65", pair.far))
+        vim.fn.winrestview({ lnum = 65, topline = 60 })
+      ]])
+      for _, small in ipairs({ false, true, false }) do
+        resize(small)
+        ui.eventually(
+          route,
+          [[
+          local n, f = ...
+          local p = pair
+          local state = { p.size(p.near), p.size(p.far), vim.fn.winsaveview().topline,
+            p.widget:current_id(p.far), vim.api.nvim_get_current_win() }
+          return { vim.deep_equal(state, { n, f, 60, "65", p.far }), state }
+        ]],
+          horizontal and 60 or 23,
+          horizontal and (small and 36 or 60) or (small and (route == "minimum" and 8 or 11) or 23)
+        )
+      end
+      ui.exec([[
+        pair.layout:destroy()
+        pair.widget:destroy()
+        if pair.extra then vim.api.nvim_win_close(pair.extra, true) end
+      ]])
+    end
+  end)
+end
+
 function cases.split_pair_fixed_height()
   with_input(function(ui)
     for _, position in ipairs({ "above", "below" }) do
@@ -3423,6 +3602,73 @@ function cases.actions_redirect_back_to_subscriber()
       r.layout:destroy()
       assert(r.recorded == 2 and vim.api.nvim_buf_get_changedtick(0) == r.tick)
       assert(vim.fn.maparg("q", "n") == "" and vim.fn.maparg("ZQ", "n", false, true).callback == r.redirect)
+    ]])
+  end)
+end
+
+function cases.actions_insert_redirect_same_input()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      r = { host = api.nvim_get_current_win(), hits = 0, listeners = vim.on_key() }
+      vim.keymap.set("i", "k", "OLD", { buffer = true })
+      r.layout = require("devon").layout.new({
+        mode = "split",
+        panes = { { name = "code", role = "code", bufnr = 0, actions = {
+          { mode = "i", key = "j", fn = function() r.hits = r.hits + 1 end },
+          { mode = "i", key = "k", fn = function() r.hits = r.hits + 1 end },
+        } } },
+      })
+      assert(r.layout:open() and r.layout:focus("code"))
+      r.pane = r.layout:winid("code")
+      assert(vim.fn.maparg("j", "i", false, true).callback)
+      api.nvim_set_current_win(r.host)
+      assert(vim.fn.maparg("j", "i") == "")
+      api.nvim_create_autocmd("User", { pattern = "Redirect", callback = function()
+        api.nvim_set_current_win(api.nvim_get_current_win() == r.host and r.pane or r.host)
+      end })
+      vim.keymap.set("i", "<F4>", function()
+        api.nvim_exec_autocmds("User", { pattern = "Redirect" })
+      end, { buffer = true })
+    ]])
+    local function check(keys, target, hits, line)
+      ui.input(keys)
+      ui.eventually(
+        keys,
+        [[return { vim.api.nvim_get_current_win() == r[...] and vim.fn.mode() == "n" }]],
+        target
+      )
+      expect({ hits, line }, ui.exec("return { r.hits, vim.fn.getline(1) }"), keys)
+    end
+    ui.exec([[
+      vim.keymap.set("i", "<F5>", function()
+        vim.api.nvim_create_autocmd("User", { pattern = "LateRedirect", once = true, callback = function()
+          vim.api.nvim_set_current_win(r.pane)
+        end })
+        vim.api.nvim_exec_autocmds("User", { pattern = "LateRedirect" })
+      end, { buffer = true })
+    ]])
+    check("i<F5>j<Esc>", "pane", 1, "")
+    ui.exec("vim.api.nvim_set_current_win(r.host); r.hits = 0")
+    check("i<F4>j<Esc>", "pane", 1, "")
+    check("i<F4>j<Esc>", "host", 1, "j")
+    check("i<F4>k<Esc>", "pane", 2, "j")
+    ui.exec("vim.api.nvim_set_current_win(r.host)")
+    ui.input("i<F4>")
+    ui.eventually(
+      "split input",
+      [[return { vim.fn.maparg("j", "i", false, true).callback ~= nil }]]
+    )
+    check("j<Esc>", "pane", 3, "j")
+    ui.exec([[
+      vim.api.nvim_set_current_win(r.host)
+      vim.keymap.set("i", "j", "x", { buffer = true })
+    ]])
+    check("i<F4>j<Esc>", "pane", 3, "xj")
+    ui.exec([[
+      r.layout:destroy()
+      assert(vim.fn.maparg("j", "i") == "x")
+      assert(vim.on_key() == r.listeners)
     ]])
   end)
 end
@@ -3982,6 +4228,51 @@ function cases.actions_shared_dispatch_and_context()
   layout:destroy()
 end
 
+function cases.actions_missed_close()
+  for _, route in ipairs({ "replace", "other", "user", "wipe" }) do
+    local bufnr = code_buffer()
+    local first, second = shared_windows(bufnr)
+    local before = api.nvim_get_autocmds({})
+    local function bind(id, nowait)
+      return devon.actions.attach(
+        bufnr,
+        { action("j", function() end, { nowait = nowait }) },
+        { winid = id, help_key = false }
+      )
+    end
+    local old = bind(second, false)
+    local current = route == "other" and bind(first, false)
+    api.nvim_set_current_win(second)
+    if route == "user" then
+      vim.keymap.set("n", "j", "gj", { buffer = bufnr })
+    end
+    without_nested_events(function()
+      if route == "wipe" then
+        api.nvim_buf_delete(bufnr, { force = true })
+      else
+        api.nvim_win_close(second, true)
+      end
+    end)
+    if route == "replace" then
+      current = bind(first, true)
+      old:detach()
+      expect(1, mapping(bufnr, "j").nowait, "late detach preserves replacement")
+    end
+    api.nvim_exec_autocmds("SafeState", {})
+    scheduled_checkpoint()
+    if current then
+      assert(mapping(bufnr, "j").callback, "keep surviving subscription")
+      current:detach()
+    elseif route == "user" then
+      expect("gj", mapping(bufnr, "j").rhs, "keep the user's edit")
+    else
+      assert(not api.nvim_buf_is_valid(bufnr))
+    end
+    expect(before, api.nvim_get_autocmds({}), "release observers after " .. route)
+    old:detach()
+  end
+end
+
 function cases.actions_atomic_duplicate_and_nowait_rejection()
   local bufnr = code_buffer()
   local first, second = shared_windows(bufnr)
@@ -4296,6 +4587,53 @@ function cases.actions_help_needs_space()
   expect(origin, api.nvim_get_current_win(), "help restores focus")
   expect(buffers, api.nvim_list_bufs(), "help releases its scratch buffer")
   expect(watchers, api.nvim_get_autocmds({}), "help releases its observers")
+end
+
+function cases.actions_help_refits_open_document()
+  devon.setup()
+  local before = api.nvim_get_autocmds({})
+  local origin = api.nvim_get_current_win()
+  local specs = { action("k", function() end, { desc = ("·"):rep(6) }) }
+  local opts = { padding = 0, width = 8, help_key = false, icons = "ascii" }
+  for _, direct in ipairs({ true, false }) do
+    local binding = not direct and devon.actions.attach(0, specs, opts)
+    local help = assert(direct and devon.help(specs, opts) or binding:open_help())
+    local id = help:winid()
+    local function check(expected)
+      api.nvim_exec_autocmds("SafeState", {})
+      scheduled_checkpoint()
+      expect(id, help:winid(), "preserve native help window")
+      expect(id, api.nvim_get_current_win(), "preserve help focus")
+      expect({ expected }, lines(help:bufnr()), "refit visible help")
+    end
+    local full = "k " .. specs[1].desc
+    check(full)
+    vim.o.ambiwidth = "double"
+    check("k ··>")
+    vim.o.ambiwidth = "single"
+    check(full)
+    fn.setcellwidths({ { 183, 183, 2 } })
+    check("k ··>")
+    help:update({ width = 14 })
+    check(full)
+    fn.setcellwidths({})
+    help:update({ width = 5 })
+    check("k ··>")
+    help:close()
+    id = assert(help:open())
+    help:update({ width = 8 })
+    check(full)
+    vim.o.ambiwidth = "double"
+    api.nvim_exec_autocmds("SafeState", {})
+    help:destroy()
+    vim.o.ambiwidth = "single"
+    if binding then
+      binding:detach()
+    end
+    scheduled_checkpoint()
+    expect(origin, api.nvim_get_current_win(), "restore original focus")
+    expect(before, api.nvim_get_autocmds({}), "release all help listeners")
+  end
 end
 
 function cases.actions_help_window_and_focus()

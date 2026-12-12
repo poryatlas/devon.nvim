@@ -425,7 +425,7 @@ local function overlay_line(kind, message, icons_spec, width)
   local label, highlight = unpack(overlays[kind])
   message = message or label
   local fragments = type(message) == "string" and { { message, highlight } } or message
-  local icons = theme.resolve_icons(icons_spec)
+  local icons = theme._measure_icons(icons_spec)
   if kind == "loading" and icons.loading ~= "" then
     fragments = vim.list_extend({ { icons.loading .. " ", highlight } }, fragments)
   end
@@ -517,6 +517,9 @@ function Log:_draw()
     return
   end
 
+  -- Only overlays contain fitted text. Their reflow must not replace the
+  -- saved views of readers who were following or reviewing the real log.
+  theme._watch_widths(self, not ready and Log._request_paint or nil)
   self.projection = { kind = kind, records = ready and records or nil, revision = revision }
   if not ready then
     if ready_source then
@@ -754,6 +757,12 @@ function Log:_restore_raw(raw, token)
   end
 end
 
+function Log:_stop_paint()
+  self.paint_pending, self.repaint = false, nil
+  self.paint_delivery.cancel()
+  theme._watch_widths(self, nil)
+end
+
 function Log:_detach(ctx, restore)
   local entry = self.contexts[ctx]
   if not entry then
@@ -770,8 +779,7 @@ function Log:_detach(ctx, restore)
     end
   end
   if not next(self.contexts) then
-    self.paint_pending = false
-    self.paint_delivery.cancel()
+    self:_stop_paint()
     theme._set_active_icons(self, nil)
     self.writer = nil
     attempt(errors, release_writer, self.state.bufnr, self.ns, token)
@@ -824,7 +832,8 @@ function Log:detach(ctx)
   for _, bound in ipairs(vim.tbl_keys(self.contexts)) do
     attempt(errors, self._detach, self, bound, true)
   end
-  if self.standalone and self.writer then
+  if self.standalone then
+    self:_stop_paint()
     local token = self.writer
     self.standalone, self.writer = false, nil
     attempt(errors, release_writer, self.state.bufnr, self.ns, token)
@@ -934,8 +943,7 @@ function Log:destroy()
   end
   self.destroying, state.destroyed = true, true
   local errors = {}
-  self.paint_pending = false
-  self.paint_delivery.cancel()
+  self:_stop_paint()
   attempt(errors, self._cancel_flush, self)
   empty_queue(state)
   state.ring_lines, state.record_numbers = {}, {}
