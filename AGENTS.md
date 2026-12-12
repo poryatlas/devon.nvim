@@ -21,9 +21,18 @@ making changes.
    `.acceptance/`, `.backups/`, `state/`, `cache/`, `*.shada`, `*.shada.tmp.*`,
    `Session.vim`, `*.sw[a-p]`, `*~`, and `.env`. Use generic examples and
    placeholder paths in repository content.
-3. Target native **Neovim >= 0.11.0** across `0.11.x` and `0.12.x` (rolling
-   two-minor floor; CI qualification targets: `0.11.0`, `0.12.0`, and `0.12.6`,
-   plus a `0.12` `ui2` + `cmdheight = 0` row) with **zero third-party runtime
+3. Apply the [constitutional support policy](.specify/memory/constitution.md#governance).
+   Stage A and governance keep **Neovim >= 0.11.0** across `0.11.x` and
+   `0.12.x`. Test `0.11.0`, `0.12.0`, `0.12.6`, `0.12.7` and `0.13.0`.
+   Begin B only after verifying the approved amendment is effective on
+   `main` and its merged commit is an ancestor of the separate B branch.
+   B targets **Neovim >= 0.12.0** across `0.12.x` and `0.13.x`. Test
+   `0.12.0`, `0.12.7` and `0.13.0`. Keep `0.12.6` in range. Retire only
+   proven `0.11`-specific adaptations. Preserve level-1 MRU order, independent
+   snapshots and expiry by full key and generation. The [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)
+   governs public support until an authorized maintainer publishes B's
+   passing record for the final revision in its PR discussion.
+   Use native Neovim APIs with **zero third-party runtime
    dependencies**, **no top-level `plugin/` directory**, **<= 20 public modules
    at `v1.0.0`**, and **21 canonical `Devon*` highlight tokens (hard cap 24
    until `v1.0.0`)**. Keep `require("devon")`, `has()`, and pure formatters
@@ -66,7 +75,9 @@ making changes.
    `docs/DESIGN`, `docs/ROADMAP`, and `CONTRIBUTING` together. Align sections,
    explicit anchors, counts, LuaCATS types, API contracts, and milestones.
    Verify relative links and anchors, UTF-8, trailing newlines, and
-   `git diff --check`. Report offline headless (`0.11` / `0.12`, including the
-   6-point multi-resolution matrix and `0.12` `ui2`), experimental grid
-   snapshots, PTY / SSH, and host / standalone client integration results
-   separately and identify unavailable checks and Neovim versions.
+   `git diff --check`. Report offline headless (including the six layout
+   bands and ordinary attached input on every sample, plus attached
+   `ui2` with `cmdheight = 0` on each `0.12` and `0.13` sample), experimental
+   grid snapshots, local PTY and real SSH, and host / standalone client
+   integration separately. Identify versions, revisions and unavailable
+   checks. Keep local, PR and post-merge results separate.

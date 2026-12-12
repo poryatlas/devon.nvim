@@ -94,7 +94,9 @@ local modal = devon.popup.new({
 
 阶段 A 维持 **Neovim >= 0.11.0**，支持 `0.11.x` 和 `0.12.x`。[验证矩阵](docs/PRD.zh-CN.md#verification)保留 `0.11.0`、`0.12.0`、`0.12.6`，增加 `0.12.7` 和过渡样本 `0.13.0`。四个 `0.12` 与 `0.13` 样本都要在附着界面验证 `ui2` 与 `cmdheight = 0`。缓冲区局部自动命令使用 `buffer`，不含 `0.10` 兼容层。
 
-运行 `:checkhealth devon` 可查看所安装修订的要求。核实交付时，按 `main` 上合入修订的完整提交号找到对应合并请求，在讨论区查阅维护者发布的[交付记录](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)。[Base UI 验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)仅覆盖早期修订。滚动至 `0.12.x` 和 `0.13.x` 仍是提案，须另行修订治理条款并通过阶段 B 交付验收。A 验收通过后，`0.11` 用户可固定到记录中的 A 提交。
+**阶段 A 已通过验收。** [验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)对应 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)。使用 `0.11` 时可固定到这一提交。使用阶段 B 前请升级到支持线内的 `0.12.0` 或更高版本，不能假定最新 `main` 始终兼容旧版。
+
+运行 `:checkhealth devon` 可查看所安装修订的要求。[治理修订](.specify/memory/constitution.md#governance)生效后才能实施 B。按 `main` 上 B 的完整合入提交号找到对应合并请求。获授权维护者在讨论区发布该提交的[验收通过记录](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后，正式支持线才切换为 `0.12.x` 和 `0.13.x`。此前以 A 的已验收提交为准。[Base UI 验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)仅覆盖早期修订。
 
 **客户端兼容性。** API 第 1 级保留全部 14 项稳定能力和 `testing`、`testing.grid` 两项实验能力。用 `devon.has()` 逐项查询。预览、缩放与树节点按需展开计划在第 2 级提供。
 
