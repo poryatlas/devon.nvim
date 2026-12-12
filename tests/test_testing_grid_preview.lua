@@ -278,6 +278,75 @@ function cases.grid_wide_combining_and_spaces()
   popup:destroy()
 end
 
+function cases.grid_one_cell()
+  local ui, testing = require("devon"), require("devon.testing")
+  local function frame()
+    local cells = testing.grid({ cells = true }).cells
+    local lines = {}
+    for row = 6, 8 do
+      lines[#lines + 1] = table.concat(cells[row], "", 11, 13)
+    end
+    return lines
+  end
+  local before, focus = frame(), api.nvim_get_current_win()
+  expect({ "   ", "   ", "   " }, before, "blank background")
+  local outer = { avail_row = 5, avail_col = 10, avail_width = 3, avail_height = 3 }
+  local inner = { avail_row = 6, avail_col = 11, avail_width = 1, avail_height = 1 }
+  local popup = ui.popup(
+    vim.tbl_extend("force", outer, { border = grid_border, width = 1, height = 1, enter = false })
+  )
+  local buf, ns = popup:bufnr(), api.nvim_create_namespace("")
+  local token = ui.buf.attach(buf, "owned_display", { ns = ns })
+  ui.render.apply(buf, ns, doc("X"))
+  local id = assert(popup:open())
+  for _, area in ipairs({ outer, inner, outer }) do
+    popup:update(area)
+    expect(
+      area == inner and { "   ", " X ", "   " } or { "+-+", "|X|", "+-+" },
+      frame(),
+      "one-cell frame"
+    )
+    expect({ id, 1, 1, focus }, {
+      popup:winid(),
+      api.nvim_win_get_width(id),
+      api.nvim_win_get_height(id),
+      api.nvim_get_current_win(),
+    }, "retained inner cell")
+  end
+  ui.buf.detach(buf, token)
+  popup:destroy()
+  expect(before, frame(), "restored background")
+  for _, size in ipairs({ { 0, 1 }, { 1, 0 } }) do
+    assert(not ui.style.popup_opts({ avail_width = size[1], avail_height = size[2] }).fits)
+  end
+end
+
+function cases.resize_notification_order()
+  local with_size = require("devon.testing").with_size
+  local cols, rows = vim.o.columns, vim.o.lines
+  local sizes = {}
+  local id = api.nvim_create_autocmd("VimResized", {
+    callback = function()
+      sizes[#sizes + 1] = { vim.o.columns, vim.o.lines }
+    end,
+  })
+  local function capture(...)
+    return { n = select("#", ...), ... }
+  end
+  local result = capture(with_size(90, 26, function()
+    with_size(80, 24, function()
+      expect({ 80, 24 }, { vim.o.columns, vim.o.lines }, "silent nested dimensions")
+    end, { notify = false })
+    return "one", nil, 3, nil
+  end))
+  expect({ n = 4, "one", nil, 3 }, result, "nil return values")
+  expect({ { 90, 26 }, { cols, rows } }, sizes, "only full outer sizes")
+  sizes = {}
+  with_size(90, 26, function() end, { notify = false })
+  expect({}, sizes, "silent size notifications")
+  api.nvim_del_autocmd(id)
+end
+
 function cases.with_size_restores_after_error()
   local testing = require("devon.testing")
   local orig_cols, orig_lines = vim.o.columns, vim.o.lines
@@ -333,6 +402,161 @@ function cases.with_size_propagates_resize_errors()
     )
     expect({ orig_cols, orig_lines }, { vim.o.columns, vim.o.lines }, "dimensions after failure")
   end
+end
+
+function cases.size_clamping()
+  local with_size = require("devon.testing").with_size
+  vim.o.laststatus = 2
+  local initial = { vim.o.columns, vim.o.lines }
+  local before = #api.nvim_get_autocmds({ event = "OptionSet" })
+  for _, case in ipairs({ { 40, 3, 4 }, { 40, 12, 12 }, { 40, 2, 4 }, { 3, 3, 4 } }) do
+    local cols, rows, height = unpack(case)
+    vim.o.cmdheight = height
+    local allowed = pcall(vim.cmd, ("noautocmd set columns=%d lines=%d"):format(cols, rows))
+    local actual = { vim.o.columns, vim.o.lines }
+    local clamped = vim.o.cmdheight
+    vim.cmd(
+      ("noautocmd set columns=%d lines=%d cmdheight=%d"):format(initial[1], initial[2], height)
+    )
+    local ran = false
+    local ok, err = pcall(with_size, cols, rows, function()
+      ran = true
+      expect(
+        { cols, rows, clamped },
+        { vim.o.columns, vim.o.lines, vim.o.cmdheight },
+        "native size and clamping"
+      )
+    end, { notify = false })
+    expect(allowed and vim.deep_equal({ cols, rows }, actual), ok, tostring(err))
+    expect(ok, ran, "no callback at rejected sizes")
+    expect(
+      { initial[1], initial[2], height },
+      { vim.o.columns, vim.o.lines, vim.o.cmdheight },
+      "restore partial writes and clamping"
+    )
+  end
+  for _, mode in ipairs({
+    "unchanged",
+    "same",
+    "silent",
+    "nested",
+    "entry",
+    "restore",
+    "throw",
+    "different",
+  }) do
+    vim.o.cmdheight = 4
+    local desired = 4
+    local rows = mode == "different" and 5 or 3
+    local id = api.nvim_create_autocmd("VimResized", {
+      -- Opt in to nested OptionSet for this observable same-value write.
+      nested = true,
+      callback = function()
+        if mode == "entry" and vim.o.columns == 40 then
+          vim.o.cmdheight = vim.o.cmdheight
+          desired = vim.o.cmdheight
+        elseif mode == "restore" and vim.o.columns == initial[1] then
+          vim.o.cmdheight = 2
+          desired = 2
+        end
+      end,
+    })
+    local ok, err = pcall(with_size, 40, rows, function()
+      local function write()
+        vim.o.cmdheight = vim.o.cmdheight
+        desired = vim.o.cmdheight
+      end
+      if mode == "same" then
+        write()
+      elseif mode == "silent" then
+        local clamped = vim.o.cmdheight
+        vim.cmd("noautocmd set cmdheight=" .. clamped)
+        if vim.o.cmdheight ~= clamped then
+          desired = vim.o.cmdheight
+        end
+      elseif mode == "nested" then
+        with_size(42, rows, write, { notify = false })
+      elseif mode == "throw" then
+        error("clamped callback")
+      elseif mode == "different" then
+        vim.cmd("noautocmd set cmdheight=2")
+        desired = 2
+      end
+    end)
+    api.nvim_del_autocmd(id)
+    if mode == "throw" then
+      assert(not ok and tostring(err):find("clamped callback", 1, true))
+    else
+      assert(ok, err)
+    end
+    expect(desired, vim.o.cmdheight, "restore " .. mode)
+    expect(before, #api.nvim_get_autocmds({ event = "OptionSet" }), "temporary watcher removed")
+  end
+end
+
+function cases.all_clamped_pages()
+  if api.nvim_get_option_info2("cmdheight", {}).scope ~= "tab" then
+    return
+  end
+  local resize = require("devon.testing").with_size
+  vim.o.laststatus = 2
+  local first = api.nvim_get_current_tabpage()
+  for _, route in ipairs({ "stay", "switch", "changed", "background", "close" }) do
+    vim.o.cmdheight = 5
+    vim.cmd.tabnew()
+    local second = api.nvim_get_current_tabpage()
+    vim.o.cmdheight = 4
+    local function height(tab)
+      return api.nvim_get_option_value("cmdheight", { tab = tab })
+    end
+    resize(40, 3, function()
+      expect({ 1, 1 }, { height(first), height(second) }, "both pages clamped")
+      if route == "close" then
+        vim.cmd.tabclose()
+      elseif route == "switch" then
+        api.nvim_set_current_tabpage(first)
+      elseif route == "changed" then
+        api.nvim_set_current_tabpage(first)
+        vim.o.cmdheight = 1
+      elseif route == "background" then
+        api.nvim_set_current_tabpage(first)
+        resize(44, 3, function()
+          vim.o.cmdheight = 1
+        end, { notify = false })
+      end
+    end, { notify = false })
+    expect(
+      route == "stay" and second or first,
+      api.nvim_get_current_tabpage(),
+      "preserve final focus"
+    )
+    expect(
+      (route == "changed" or route == "background") and 1 or 5,
+      height(first),
+      route .. " surviving page"
+    )
+    if route ~= "close" then
+      expect(4, height(second), route .. " origin")
+      api.nvim_set_current_tabpage(second)
+      expect(4, vim.o.cmdheight, "real height on return")
+      vim.cmd.tabclose()
+    end
+  end
+end
+
+function cases.size_tab_closed()
+  local with_size = require("devon.testing").with_size
+  local cols, rows = vim.o.columns, vim.o.lines
+  vim.o.cmdheight = 2
+  local kept = api.nvim_get_current_tabpage()
+  vim.cmd.tabnew()
+  vim.o.cmdheight = 4
+  with_size(60, 12, function()
+    vim.cmd.tabclose()
+    assert(api.nvim_get_current_tabpage() == kept)
+    vim.o.cmdheight = 3
+  end, { notify = false })
+  expect({ cols, rows, 3 }, { vim.o.columns, vim.o.lines, vim.o.cmdheight }, "surviving page")
 end
 
 function cases.buffer_extmarks_and_autocmd_snapshots()
@@ -444,20 +668,35 @@ function cases.buffer_extmarks_and_autocmd_snapshots()
   api.nvim_buf_delete(bufnr, { force = true })
 end
 
-function cases.fast_event_delivery_and_cleanup()
-  local guard, testing = require("devon").guard, require("devon.testing")
-  local handles_before = live_handle_count()
-  local function expect_cleanup(stage)
-    assert(
-      vim.wait(2000, function()
-        return live_handle_count() == handles_before
-      end, 1),
-      stage .. " left a live libuv handle"
-    )
+-- vim.wait may create unrelated handles. Inspect the lifetime of each handle
+-- acquired by this call even when the callback throws or delivery times out.
+local function checked_fast_event(callback, opts)
+  local uv = vim.uv
+  local new_async, new_check = uv.new_async, uv.new_check
+  local handles = {}
+  local function track(new)
+    return function(...)
+      local handle = assert(new(...))
+      handles[#handles + 1] = handle
+      return handle
+    end
   end
+  uv.new_async, uv.new_check = track(new_async), track(new_check)
+  local ok, err = pcall(require("devon.testing").run_fast_event, callback, opts)
+  uv.new_async, uv.new_check = new_async, new_check
+  assert(#handles > 0, "no fast event observed")
+  for _, h in ipairs(handles) do
+    assert(h:is_closing(), "fast event left an owned handle open")
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
 
+function cases.fast_event_delivery_and_cleanup()
+  local guard = require("devon").guard
   local deliveries = {}
-  testing.run_fast_event(function()
+  checked_fast_event(function()
     expect(true, vim.in_fast_event(), "run_fast_event enters a genuine fast event")
     guard.schedule(function()
       deliveries[#deliveries + 1] = vim.in_fast_event()
@@ -471,19 +710,15 @@ function cases.fast_event_delivery_and_cleanup()
     "fast event did not reach the main loop"
   )
   expect({ false }, deliveries, "main-loop delivery runs once outside fast events")
-  expect_cleanup("successful callback")
 
-  local ok, err = pcall(testing.run_fast_event, function()
+  local ok, err = pcall(checked_fast_event, function()
     error("fast-boom")
   end)
   expect(false, ok, "run_fast_event propagates callback errors")
   contains(tostring(err), "fast-boom", "run_fast_event error")
-  expect_cleanup("throwing callback")
 end
 
 function cases.fast_event_timeout_cleanup()
-  local testing = require("devon.testing")
-  local handles_before = live_handle_count()
   local new_async = vim.uv.new_async
   local reached_late_send = false
   vim.uv.new_async = function(callback)
@@ -508,7 +743,7 @@ function cases.fast_event_timeout_cleanup()
     }
   end
   local deliveries = 0
-  local ok, err = pcall(testing.run_fast_event, function()
+  local ok, err = pcall(checked_fast_event, function()
     deliveries = deliveries + 1
   end, { timeout_ms = 5 })
   vim.uv.new_async = new_async
@@ -517,10 +752,13 @@ function cases.fast_event_timeout_cleanup()
   contains(tostring(err), "timed out waiting for a fast event", "run_fast_event timeout")
   assert(
     vim.wait(2000, function()
-      return reached_late_send and live_handle_count() == handles_before
+      return reached_late_send
     end, 1),
-    "timed-out call left a live libuv handle or a pending send"
+    "timed-out call left a pending send"
   )
+  vim.wait(20, function()
+    return deliveries > 0
+  end, 1)
   expect(0, deliveries, "timed-out callback has no late deliveries")
 end
 

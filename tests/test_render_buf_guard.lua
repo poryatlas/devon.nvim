@@ -478,6 +478,21 @@ local function expect_unchanged_row_marks(before, after, changed_row)
   end
 end
 
+function cases.mixed_script_byte_spans()
+  local prefix, chunk = "EN\t漢\1", "ไทย ｶﾞ e\u{0301}"
+  local line = devon.text.compile({ prefix, { chunk, "DevonAccent" } })
+  expect("EN 漢 " .. chunk, line.text, "normalized multilingual text")
+  expect({ { #"EN 漢 ", #line.text, hl = "DevonAccent" } }, line.spans, "UTF-8 byte offsets")
+  for _, ambi in ipairs({ "single", "double" }) do
+    vim.o.ambiwidth = ambi
+    for width = 0, vim.fn.strdisplaywidth(line.text) do
+      local fitted = devon.text.compile(devon.text.fit({ line.text }, width)).text
+      assert(vim.fn.strdisplaywidth(fitted) <= width, vim.inspect({ width, fitted }))
+      assert(vim.fn.strtrans(fitted) == fitted)
+    end
+  end
+end
+
 function cases.large_noop_and_span_diff()
   local bufnr, ns, doc = large_lent_fixture()
   local tick = api.nvim_buf_get_changedtick(bufnr)
@@ -491,6 +506,7 @@ function cases.large_noop_and_span_diff()
   )
   expect(before, extmarks(bufnr, ns), "500-row identical render preserves all extmarks")
 
+  api.nvim_buf_set_mark(bufnr, "a", 400, 1, {})
   local changed_row = 251
   update.lines[changed_row].spans[1].hl = "DevonWarn"
   expect(0, render.apply(bufnr, ns, update).writes, "500-row single-span edit")
@@ -498,6 +514,11 @@ function cases.large_noop_and_span_diff()
   local after = extmarks(bufnr, ns)
   expect("DevonWarn", after[changed_row][4].hl_group, "single changed span")
   expect_unchanged_row_marks(before, after, changed_row)
+  expect({ 400, 1 }, api.nvim_buf_get_mark(bufnr, "a"), "mark after span edit")
+  update.lines[changed_row].text = update.lines[changed_row].text .. " ภาษาไทย"
+  expect(1, render.apply(bufnr, ns, update).writes, "one row changes")
+  expect({ 400, 1 }, api.nvim_buf_get_mark(bufnr, "a"), "mark after text edit")
+  expect_unchanged_row_marks(after, extmarks(bufnr, ns), changed_row)
 end
 
 function cases.large_span_diff_after_external_edit()
@@ -1226,6 +1247,53 @@ function cases.row_engine_accepted_membership_and_committed_selection()
   engine:destroy()
   expect({ false, false }, { engine:_membership("one") }, "destroy clears accepted membership")
   assert(api.nvim_buf_is_valid(bufnr) and not buf.record(bufnr), "destroy releases the lent grant")
+end
+
+function cases.row_engine_marks_every_active_target_before_reentrant_notifications()
+  local engine = table_engine()
+  local winid = api.nvim_get_current_win()
+  local bufnr = caller_buffer()
+  api.nvim_win_set_buf(winid, bufnr)
+  engine:attach(display_context(bufnr, winid))
+  local dataset = { fixture_row("a", "original", "old") }
+  engine:render(dataset)
+  drain_row_engine(engine)
+  local source = engine:selection_source()
+  local first = render._observe_target(engine, "a")
+  local released = render._observe_target(engine, "a")
+  released.release()
+  released.release()
+  local second, snapshot
+  engine:_on_model_change(function()
+    if not engine:get("a") and not engine.destroyed then
+      snapshot = { first.invalid, second.invalid, released.invalid, source.item_at(2) }
+      engine:render(dataset)
+    end
+  end)
+  second = render._observe_target(engine, "a")
+  engine:render({ fixture_row("a", "updated", "new") })
+  expect(false, first.invalid or second.invalid, "content updates keep both targets")
+  engine:render({})
+  expect({ true, true, false, "old" }, snapshot, "both targets invalid before the first callback")
+  expect({ true, true }, { engine:_membership("a") }, "the same ID was recreated")
+  expect(
+    { true, true },
+    { first.invalid, second.invalid },
+    "recreation cannot authorize old targets"
+  )
+  first.release()
+  second.release()
+  expect(nil, next(engine.targets), "all observations were released")
+  local fresh = render._observe_target(engine, "a")
+  expect(false, fresh.invalid, "a newly registered target sees current data")
+  local destroyed
+  engine:_on_model_change(function()
+    destroyed = fresh.invalid
+  end)
+  engine:destroy()
+  expect(true, destroyed, "destruction invalidates the target before listeners run")
+  fresh.release()
+  expect(nil, next(engine.targets), "no retained target IDs after destruction")
 end
 
 function cases.row_engine_single_recovery_after_intervening_write()

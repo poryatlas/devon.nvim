@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。本分支在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。`v0.1.0` 发布标签仍待创建。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。`v0.1.0` 标签尚未发布。
 
 本路线图遵循三条治理规则：
 
@@ -19,9 +19,9 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 | 版本 | 成果 | 下游里程碑对齐 |
 | --- | --- | --- |
 | [v0.0.x](#v00x) | 预发布底座验证（`api_level = 0`）：Layer 0 `render` 补丁器、三元缓冲所有权、`win`/双窗格 `layout`/`DevonWidget` 挂载、`chrome`/`actions` 及实验性无头 `testing.grid()` 验证。 | 面向写入 `lazy-lock.json` 前的 `azalea.nvim` 未锁定集成分支。 |
-| [v0.1.0](#v010) | **本分支已实现。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | 发布后，`poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
+| [v0.1.0](#v010) | **已合入，未发布。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | 发布后，`poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
 | [v0.2.0](#v020) | **后续承诺项。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）。** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 面向 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端。 |
-| [候选 Profile](#candidate-profile) | 按需拉动的**评审 / 审批 Profile**：浮窗 + 嵌入式 `composer`（`on_persist`、`VimLeavePre`）、extmark `decor` 锚点 + `m'` 导航、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 以文档配方提供）。 | 仅在有具名评审/审批消费方承诺接入时启动。 |
+| [候选 Profile](#candidate-profile) | **评审 / 审批 Profile** 包含浮窗 + 嵌入式 `composer`（`on_persist`、`VimLeavePre`）、extmark `decor` 锚点 + `m'` 导航、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 以文档配方提供）。 | 仅在有具名评审/审批消费方提交议题并承诺接入时启动。 |
 | [v1.0.0](#v100) | 稳定 `v1` Lua/LuaCATS 契约、废弃策略、验证 `<= 20` 公共模块上限、校准 Linux 耗时基线（附报告 macOS 与 PTY SSH 字节指标）、真实 `azalea.nvim` 锁定与 `>= 2` 独立外部消费方验证。 | 对齐 `azalea.nvim` `v1.0` Base UI 契约冻结。 |
 | [Future](#future) | 在[红线边界](#stop-lines)与[协同演进策略](#co-evolution)约束下，按需采纳上游 Neovim 新稳定窗口、extmark、`ui2` 与无障碍能力。 | 以隔离性、模块预算与 SSH 字节开销为准。 |
 
@@ -53,7 +53,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 ### 交付项
 
-Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与实验性 `testing.lua`。
+Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与实验性 `testing.lua`。 第 1 级拒绝布局的 `root` 以及确认框的 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 与 `reason`。类型中的可选 `toggle_zoom`、`mark_stale` 与 `has_children` 均属[第 2 级计划](#v020)。
 
 - 交付 [`:help devon`](../doc/devon.txt)（包含 `vim.g.have_nerd_font` 接线、文件图标 `DevonFragment` 组合、`blend()` 与 `:tabnew` + split 标签页工作区配方）、完整 `lua/devon/types.lua` 以及标注为 `experimental` 的 `devon.testing` 无头快照/网格/fast-event 辅助。
 - 冻结 **Layer 0**（`theme`、`style`、`text`、`render`、`buf`、`guard`）：
@@ -79,7 +79,7 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 
 ### 验收条件
 
-本地验收在网络隔离环境（`unshare -rn`）下使用 Neovim `0.11.0`、`0.12.0` 与 `0.12.6`。
+Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neovim `0.11.0`、`0.12.0` 与 `0.12.6`。
 
 | 本地检查 | 结果 |
 | --- | --- |
@@ -88,9 +88,9 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 | PTY / SSH | 真实本地 Neovim TUI 在每个版本上均通过 `tests/run_pty.py` 的全部 22 个用例。真实 SSH 会话与 SSH 字节指标仍待验证。 |
 | 宿主 / 独立客户端 | 三个版本的 level-1 控制台夹具（`tests/test_matrix_host.lua`）均通过独立模式和模拟宿主分别在客户端加载前后调用 `setup()` 的两种模式。真实宿主与外部客户端集成仍待验证。 |
 
-托管 CI 结果仍待确认。
+[托管 CI](https://github.com/poryatlas/devon.nvim/actions/runs/48902305405) 已在 `78bba658f044a5e92e723da65f62178da1071ff2` 上通过上述三版验证。[五版过渡阶段](#co-evolution)仍待单独取得托管结果。
 
-- 在网络隔离 CI 中通过 Neovim `0.11.0`、`0.12.0`、`0.12.6`，并在**两个 `0.12` 版本上通过 `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0`**。验证模块加载、能力查询、`text.compile`、`text.fit` 与状态读取零副作用、无顶层 `plugin/`、单次惰性高亮与 ColorScheme 初始化、先独立客户端后宿主 `setup()` 覆盖 3 种高亮形态的优先级、StyLua 格式及全套离线契约。
+- 运行全套离线契约与 StyLua 检查。验证模块加载、能力查询、`text.compile`、`text.fit` 与状态读取零副作用，无顶层 `plugin/`，高亮与 `ColorScheme` 仅惰性初始化一次，并验证迟到的宿主 `setup()` 对三种高亮形态的优先级。
 - 通过 **6 点多分辨率与终端能力矩阵**：`40×12`（普通单窗格夹紧为正内径并保留已配置边框、零崩溃；配套受限矩形夹具使带边框内径归零以验收 fit rescue `border -> "none"` + L4/L5 chrome）、`60×20`（单窗格 + 删列 `+N cols`）、`80×24`（经典 SSH 基线）、`70×55`（竖屏 tmux 分屏 -> 竖排方向）、`120×40`（标准双窗格横排）、`220×65` / `320×80`（4K 超宽屏 -> 浮窗夹紧 `max = 180` 居中），叠加 `notermguicolors`（16 色可读）与 `ambiwidth=double` 下的 `"unicode"`（自动回落 ASCII）与 `"nerd"`（运行时等宽组对齐 + `:checkhealth` 提示）。
 - 通过**确定性渲染开销与状态保护门禁**：500 行无变更渲染执行 **0** 次文本写入；单行单元格或仅高亮更新不触碰无关行、extmark 与命名标记；有界 `log` 同时约束行数、待刷字节与未换行半行。
 - 通过**多窗口、焦点与 PTY 门禁**，覆盖双窗口同缓冲独立视口与乱序 `detach(ctx)`、后台关闭不抢焦点、自定义 `DevonWidget` 详情窗格经历隐藏/显示/缩放/方向切换无损恢复，以及真实本地 PTY 的同批括号粘贴 + `<CR>`、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、`mouse = ""` 与无隐式剪贴板查询的 `yank()`。
@@ -115,7 +115,7 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 - 交付轻量可选内置 **Neovim `0.12+` `progress_sink` 适配器**，将 `devon.notify` 单向镜像至原生 `nvim_echo({ kind = "progress" })` 并抑制重复显示。
 - 增量升级 `api_level` 至 `2`，并通过 `devon.has(...)` / `devon.features` 暴露全部承诺能力。
 
-**候选池（按需拉动：须由具名消费方提交议题承诺接入后方启动，并遵守 `<= 20` 模块预算）：**
+**候选池**仅在具名消费方提交议题并承诺接入后启动，遵守 `<= 20` 个公共模块预算。
 
 - 绑定窗格并接入 `chrome` `left` 槽位的 **`tabs`**。
 - 多选（`toggle_mark`、`marked_ids`、`ids_in_range`、实时 Visual `line("v")`/`line(".")` `ctx.ids`）、`ctx.col_id` 单元格级动作、`table` `sticky_header`、可折叠 `section = true` 区块头、单元格 `match?: integer[]`（`DevonMatch`）与控制台局部 **`select`**。
@@ -124,16 +124,35 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 
 ### 验收条件
 
-- 验证 `confirm` 在 `漂移 A -> 刷新 A -> 漂移 B -> 迟到成功 A` 序列下的请求令牌隔离：确认项必须保持禁用直至刷新 B 成功，且执行期权威状态复核由后端保证。
-- 验证 `preview.follow` 丢弃过期光标渲染、绝不改动借入文件缓冲的 `modifiable`/`filetype`、支持源窗格远程滚动；验证 `tree:update_node`、右对齐附加列与缩进收窄在 `WinResized`/`VimResized` 及 6 点分辨率矩阵下保持光标稳定与真实文本搜索复制有效。
-- 验证 `layout:toggle_zoom()` 无损恢复原方向、`log` `pause()`/`resume()` 在暂停期内存有界、`0.12+` `progress_sink` 适配器无重复展示，以及 `v0.1.0` 夹具零回归。
-- 任何从候选池晋升至 `v0.2.x` 的能力均须附带与其契约匹配的离线无头与 PTY 测试。
+原样跑通 `v0.1.0` 夹具，验证第 2 级只在新能力实际可用时声明该能力。
+
+| 承诺项 | 验收操作与预期结果 |
+| --- | --- |
+| `preview.follow` | 首次订阅与窗格重挂时主动读取当前选择。模型更新时即作废旧请求，覆盖同 ID 内容变化和画面尚未提交的情况。画面提交后核对内容、请求令牌与挂载代次，无需再次移动光标即可显示当前选择。A → B → A、重绘失败、删除重建、焦点重定向与迟到响应均不得交付旧内容。从源窗格远程滚动时保留借用文件的文本、`modifiable` 与 `filetype`。 |
+| `confirm` | 开始刷新 A，再触发漂移 B 并启动刷新 B，随后收到 A 的迟到成功。刷新期间持续禁用确认，直至 B 成功且可选延迟结束。重置为取消，执行时由后端复核。 |
+| `tree` | 展开两个节点，将其中一个折叠后删除重建。迟到的 `on_expand` 结果不能重开已折叠节点、填充重建节点或使另一节点失效。在 `WinResized`、`VimResized` 与六档分辨率下，`tree:update_node` 按 ID 保留选择。缩进超过可用宽度 40% 时缩至一格并隐藏引导线，右对齐列仍为可搜索复制的真实文本。 |
+| 缩放与嵌套 | 调用 `layout:toggle_zoom()` 后调整所属标签页尺寸，验证嵌套三窗格在竖屏下翻转为竖排。还原时按最新可用空间布局，仍能容纳时恢复原方向，保留焦点窗格、选中 ID 和各窗口视口。 |
+| `log` | 在 `pause()` 期间逐项触发溢出。显示行数、排队字节及未换行片段均有界。`resume()` 报告未读与截断情况。 |
+| `kv.format` | 分别在两种 `ambiwidth` 设置下用宽字符和组合字符验证窄屏排版。保留 UTF-8 边界和带颜色的可读徽标文字，确认零副作用。 |
+
+**Neovim `0.12+` 原生进度**
+
+- 仅宿主显式启用后，才从 `progress_sink` 单向传至原生显示。明确 `source` 和 `status` 的显示默认值。对照字段缺省与显式传入默认值，覆盖 `done = true`，不改写第 1 级快照。
+- 区分 `percent` 缺省（未知）与显式 `0`。进度达到 100% 的 `running` 任务仍处于活动状态。原生取消请求也不改变该状态，直到任务方报告 `cancel` 等终态。
+- 同一任务连续更新复用消息 ID，新任务复用业务键时换用新 ID。分别验证适配器未启用、显示失败与返回无效 ID 三种情况。`status()` 与 `status_items()` 仍遵守第 1 级顺序与过期规则。验证默认状态栏不重复显示同一进度，每条终态 `WARN+` 通知只送达一次。
+
+**候选池**
+
+每项晋升的能力均须通过离线无头与 PTY 测试。
+
+- 切换 `tabs` 并换绑窗口，当前标签及动作跟随窗格。多选须与原生多光标共存。排序过滤后，标记和 Visual 操作按业务 ID 定位，跳过固定表头与分区标题。
+- 在不同实际字宽下，`ctx.col_id` 命中显示列，`DevonMatch` 范围仅覆盖目标 UTF-8 字节。控制台局部 `select` 跳过禁用项，只完成一次，保留 `vim.ui.select` 和全局映射。
 
 <a name="candidate-profile"></a>
 
 ## 候选 Profile — 评审 / 审批工作台（按需拉动）
 
-本 Profile 取代原预测性的 `v0.3.0` 版本，仅在有具名代码评审或审批工作台消费方承诺接入时启动，且保持在 `<= 20` 公共模块预算之内。独立标签页工作区通过文档配方（`:tabnew` + `mode = "split"`）组合，不再单设 `mode = "tab"` 布局模式。
+具名评审或审批消费方须提交议题并承诺接入，方可启动本候选方案。该方案未排入 `v0.3.0`，受 `<= 20` 个公共模块预算约束。独立标签页使用文档中的 `:tabnew` + `mode = "split"` 配方。
 
 <a name="candidate-profile-deliverables"></a>
 
@@ -148,8 +167,9 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 
 ### 验收条件
 
-- 验证 `composer` 在切换窗格和 `VimLeavePre` 时同步调用 `on_persist` 且不触发 `done`，准确区分空提交（`{ status = "submitted", text = "" }`）、主动取消与未提交关闭，并在嵌入式与浮窗模式下行为一致。
-- 验证两个差异窗口同时展示同一借入 `role = "code"` 代码缓冲时，经历 `decor` 挂载/卸载与 `layout:set_root()` 变体切换后完整保留 `diff`、`scrollbind`、用户折叠、诊断与原有映射，默认不绑定 `g?`，且不触碰焦点 `winhighlight`。
+- 分别以浮窗和嵌入窗格运行 `composer`。检查原生撤销，切换窗格及 `VimLeavePre` 时须同步调用 `on_persist`，不提交也不触发 `done`。空提交（`{ status = "submitted", text = "" }`）、主动取消与关闭须返回不同结果。
+- 在 `DiffUpdated` 结束后先复核请求、标签页、窗口与缓冲区，再调用 `layout:set_root()`。过期请求不改变布局，有效切换保留已挂载控件状态。在共享借用 `role = "code"` 缓冲区的两个差异窗口中验证 `decor` 锚点与 `m'` 导航。挂载、切换及卸载须保留文本、撤销、`diff`、`scrollbind`、折叠、诊断、映射和 `winhighlight`。默认保留 `q` 和 `g?`。
+- 宿主在保存会话前清理该客户端。重启 Neovim 并重新加载会话，验证用户文件重新打开，临时窗格不会作为文件恢复，已保存草稿仍可读取且未提交。
 
 <a name="v100"></a>
 
@@ -167,8 +187,9 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 
 ### 验收条件
 
-- 记录可复现的耗时与 PTY SSH 字节测量结果，附带确切 Neovim 版本（`0.11.x` / `0.12.x`）、操作系统、运行环境与终端场景。
-- 通过离线无头（含 6 点分辨率矩阵）、PTY / SSH 及真实宿主 + 多消费方集成套件，对历史 `v0.1.0`–`v0.2.0` 夹具零回归。
+- 使用发布时生效的支持矩阵，通过含六档分辨率的离线无头检查、本地 PTY 测试与真实 SSH 测试，单列实验性网格快照结果。在下一 API 等级原样跑通 `v0.1.0` 与 `v0.2.0` 客户端夹具，核对能力查询、移除前至少一个完整 API 等级的废弃通告及模块与高亮数量。
+- 发布五类负载可复现的 Linux 基线和 macOS 校准结果。真实 SSH 上下行字节与本地 PTY 输出分别记录，附确切 Neovim 版本、操作系统、运行环境、终端设置与命令。
+- `hoopa-ring.nvim` 与至少另一个独立外部客户端均须在独立运行和接入真实锁定版 `azalea.nvim` 两种模式下通过集成测试。逐模式记录修订、加载顺序、配色方案、补全和状态栏交互结果。
 
 <a name="future"></a>
 
@@ -200,8 +221,15 @@ Devon.nvim 拒绝破坏 SSH 字节克制、16 色可读性或内核体积纪律�
 
 ## Neovim 协同演进与退场策略
 
-- **滚动两小版本底线：** 从 **Neovim >= 0.11.0**（`0.11.x` 与 `0.12.x`）起步；当 Neovim `0.13` 发布后，最低版本顺延至 `0.12` 并清理 `0.11` 兼容层。
-- **`status` 兼容层退场：** Devon 内部 MRU 进度表（`status.lua`）用于在缺少原生 `Progress` 的 Neovim `0.11` 上提供桥接；当底线升至 `0.12+` 且原生 `nvim_echo({ kind = "progress" })` 与 `Progress` autocmd 覆盖宿主需求后，`0.11` 兼容层进入退场路径。
-- **只读尊重 `'winborder'`：** 永不修改 `vim.o.winborder`，自动将用户非空 `vim.o.winborder` 作为宿主 `setup({ border })` 与 `"rounded"` 之间的回落值。
-- **Neovim `0.12` `ui2`（`vim._core.ui2`）与 `cmdheight = 0` 就绪：** 自 `v0.1.0` 起在 CI 中保留 `0.12` `ui2`（附着本地 stdio UI）+ `cmdheight = 0` 检查行，确保浮窗层级、提示框 `<CR>` 与动态高度几何持续适配 Neovim 新消息 UI。
-- **单一 `chrome` 归属：** 将标题、底栏、焦点提示与溢出计数统一收口至 Layer 1 `chrome`，使未来上游原生浮窗表面演进可在 Layer 1 内部平滑替换而不破坏调用方。[产品需求](PRD.zh-CN.md)
+正式支持 **Neovim `0.11.0`** 起的 `0.11.x` 与 `0.12.x`。[迁移说明](../README.zh-CN.md#readme-platforms)介绍如何核对已安装修订。矩阵列出固定验证目标，实测结论仅适用于受验修订。
+
+| 阶段 | Neovim 验证目标 | 实际附着 `ui2` 与 `cmdheight = 0` |
+| --- | --- | --- |
+| A · 过渡 | `0.11.0`、`0.12.0`、`0.12.6`、`0.12.7`、`0.13.0` | 三个 `0.12` 版本及 `0.13.0` |
+| B · 提案 | `0.12.0`、`0.12.7`、`0.13.0` | 全部三个版本 |
+
+- **阶段 A** 保留原三版门槛，`0.13.0` 属于支持线外的附加验证。五版均须运行 [Base UI 验收](#v010-exit-criteria)与新增回归，`0.11.0` 也须执行普通附着下的按键和缩放检查。展示窗格默认使用 `q` 和 `g?`，借用代码窗格默认将两键留给编辑器。显式设置 `close_keys = { "q" }` 可恢复关闭快捷键，将 `close_keys` 设为 `false` 或 `{}` 可禁用关闭键。
+- **治理提案**要求先发布 A 的通过记录，再单独[修订治理条款](../.specify/memory/constitution.md#governance)，解决现行 MRU 退场条款的冲突。修订须在 `main` 生效且纳入 B 的基点，方可启动 B。拟仅退役 `0.11` 专用适配，保留 `0.12.0` 兼容行为和 `status.lua` 的第 1 级进度契约，包括最近更新优先、独立快照及按业务键和代次过期。
+- **阶段 B 提案**拟将底线提高至 `0.12.0`，支持 `0.12.x` 和 `0.13.x`。`0.12.6` 退出固定抽样后仍在支持线内。获授权维护者发布 B 最终提交的[验收通过记录](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后，正式支持线才切换。A 通过后至正式切换前，即使 B 已合入，仍以 A 的已验收提交为准。届时 `0.11` 用户可固定到该提交或升级。
+- **两个阶段**各自提交[四层结果](../CONTRIBUTING.zh-CN.md#contributing-verification)，且合并请求和合入后的托管 CI 均须通过。逐次核对实际检出。每个阶段的本地干净检出与合入后 CI 均须对应同一个 `main` 最终提交。修订变化时重跑本地验收。每个适用版本均须在附着 `ui2` 下验证浮窗层级、提示框 `<CR>` 与几何尺寸。
+- 保持 `vim.o.winborder` 只读，非空时在宿主 `setup({ border })` 与 `"rounded"` 之间作为回落值。原生 UI 演进时，仍由 Layer 1 `chrome` 统一管理标题、底栏、焦点提示与溢出计数。[产品需求](PRD.zh-CN.md)

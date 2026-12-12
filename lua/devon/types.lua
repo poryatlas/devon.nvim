@@ -214,7 +214,7 @@
 ---@field label string            -- Primary display text
 ---@field section? boolean        -- Renders as a collapsible section header (Candidate)
 ---@field children? DevonTreeNode[]
----@field has_children? boolean   -- Enables lazy loading via on_expand
+---@field has_children? boolean   -- Future level 2 lazy loading via on_expand
 ---@field expanded? boolean       -- Initial expansion state on first appearance (default false)
 ---@field columns? table<string, DevonCellSpec> -- Optional right-aligned real-text columns (v0.2.0 Committed)
 ---@field hl? DevonHl
@@ -239,7 +239,7 @@
 ---@field layout? DevonLayout
 
 ---@class DevonActionSpec
----@field key string
+---@field key string              -- No <leader>, <SID> or reverse-search prefix in n/x/o
 ---@field mode? string | string[] -- Default "n"; batch actions may declare "x"
 ---@field desc string
 ---@field fn fun(ctx: DevonActionCtx)
@@ -300,6 +300,7 @@
 ---@field attachment? DevonAttachmentMode
 ---@field widget? DevonWidget     -- Optional widget auto-mounted into this pane
 ---@field actions? DevonActionSpec[]
+---@field help_key? string | false -- Display defaults to g?, code requires an explicit key
 
 ---@class DevonLayout
 ---@field open fun(self: DevonLayout): boolean
@@ -312,7 +313,7 @@
 ---@field orientation fun(self: DevonLayout): "horizontal" | "vertical" | "single"
 ---@field switch_pane fun(self: DevonLayout, name: string)
 ---@field cycle_pane fun(self: DevonLayout, step?: integer)
----@field toggle_zoom fun(self: DevonLayout, name?: string) -- v0.2.0 Committed
+---@field toggle_zoom? fun(self: DevonLayout, name?: string) -- v0.2.0 Committed
 ---@field on fun(self: DevonLayout, event: string, fn: fun(...)): fun()
 
 ---@class DevonLayoutSpec: DevonStyle
@@ -324,7 +325,7 @@
 ---@field orientation? "auto" | "horizontal" | "vertical" | "single" -- Default "auto"
 ---@field breakpoints? { horizontal?: { cols?: integer, lines?: integer }, vertical?: { cols?: integer, lines?: integer } }
 ---@field hysteresis? integer     -- Default 4 cells (prevents drag-resize thrashing)
----@field close_keys? string[]    -- Default { "q" }
+---@field close_keys? string[] | false -- Display defaults to { "q" }, code to none. Disable with false or {}.
 ---@field on_pane_rebind? fun(pane: string, winid: integer | nil)
 ---@field on_close? fun()
 
@@ -356,17 +357,17 @@
 ---@field owner? DevonPaneRef     -- Alias for anchor
 ---@field owner_win? integer      -- Alias for anchor
 ---@field cancel_on? DevonCancelToken
----@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Optional sugar over widget events
+---@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Track each loss synchronously, even before paint
 ---@field preview? DevonPreviewSpec    -- Reserved for v0.2.0
 ---@field arm_delay_ms? integer   -- Reserved for v0.2.0
 ---@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer) -- Reserved for v0.2.0
 ---@field client? string
 
 ---@class DevonNotifyOpts
----@field key? string
+---@field key? string            -- Process-wide progress key, include a client prefix
 ---@field done? boolean
 ---@field status? "running" | "success" | "failed" | "cancel"
----@field percent? integer
+---@field percent? integer       -- nil unknown, 0..100 does not determine completion
 ---@field title? string
 ---@field source? string
 ---@field clear_after_ms? integer
@@ -380,7 +381,7 @@
 ---@field text string
 ---@field level integer
 ---@field done boolean
----@field updated_at integer      -- Monotonic timestamp (ms)
+---@field updated_at integer      -- Publication time in monotonic integer milliseconds
 ---@field status? "running" | "success" | "failed" | "cancel" -- Neovim 0.12-aligned
 ---@field percent? integer        -- 0..100 when determinate
 ---@field title? string

@@ -70,14 +70,78 @@ local function clipboard_case()
   }
   expect("devon-pty", fn["provider#clipboard#Executable"](), "counting clipboard provider")
   vim.o.clipboard = "unnamed,unnamedplus"
-  report("ready")
   local text = " 中\n接続 "
-  devon.yank(text)
-  expect("unnamed,unnamedplus", vim.o.clipboard, "yank preserves clipboard settings")
-  vim.o.clipboard = ""
-  expect(text, fn.getreg('"'), "yank writes the unnamed register")
-  expect(0, calls, "yank bypasses both clipboard providers")
-  pass()
+  local function copy_text()
+    devon.yank(text)
+    expect("unnamed,unnamedplus", vim.o.clipboard, "yank preserves clipboard settings")
+    vim.o.clipboard = ""
+    expect(text, fn.getreg('"'), "yank writes the unnamed register")
+    expect(0, calls, "yank bypasses both clipboard providers")
+    pass()
+  end
+  if case.action == "copy-key" then
+    vim.keymap.set("n", "]y", checked(copy_text), { buffer = 0 })
+    report("ready")
+  else
+    report("ready")
+    copy_text()
+  end
+end
+
+local function keyboard_case()
+  local explicit = case.action == "close-code"
+  api.nvim_buf_set_lines(0, 0, -1, false, { "first", "a x b", "last" })
+  local code, host = api.nvim_get_current_buf(), api.nvim_get_current_win()
+  local tick = api.nvim_buf_get_changedtick(code)
+  local closed, insertions, recordings = 0, 0, 0
+  local layout = devon.layout.new({
+    mode = "split",
+    close_keys = (explicit or case.action == "sibling") and { "q" } or nil,
+    panes = { { name = "code", role = "code", bufnr = code } },
+    on_close = function()
+      closed = closed + 1
+    end,
+  })
+  assert(layout:open() and layout:focus("code"))
+  if case.action == "sibling" then
+    api.nvim_set_current_win(host)
+  end
+  api.nvim_create_autocmd("RecordingEnter", {
+    callback = function()
+      recordings = recordings + 1
+    end,
+  })
+  api.nvim_create_autocmd("InsertEnter", {
+    callback = function()
+      insertions = insertions + 1
+    end,
+  })
+  local follow = fn.exists("+follow") == 1
+  local initial = follow and vim.bo.follow
+  -- Finish only after all keystrokes, including a possible mode change, have drained.
+  at_safe_state(function()
+    return closed > 0
+      or insertions > 0
+      or (recordings > 0 and fn.reg_recording() == "" and fn.line(".") == 2)
+  end, function()
+    expect(0, insertions, "no accidental Insert mode")
+    expect(tick, api.nvim_buf_get_changedtick(code), "source remains unchanged")
+    expect("n", fn.mode(1), "not waiting for an operator")
+    expect(false, api.nvim_get_mode().blocking, "no pending input")
+    expect(explicit and 1 or 0, closed, "layout closes only in the explicit pane")
+    expect(not explicit, layout:is_open(), "layout visibility")
+    expect(explicit and 0 or 1, recordings, "native RecordingEnter")
+    if not explicit then
+      expect("l", fn.getreg("a"), "native macro contents")
+      expect({ 2, 2 }, api.nvim_win_get_cursor(0), "reverse search")
+      if follow then
+        expect(not initial, vim.bo.follow, "q= toggles follow")
+      end
+    end
+    layout:destroy()
+    pass()
+  end)
+  report("ready")
 end
 
 local function resize_case()
@@ -138,6 +202,65 @@ local function resize_case()
     end)
   )
   report("ready")
+end
+
+local function restore_rows_case()
+  local rows = devon.table.new({ show_header = false, columns = { { id = "v", title = "Job" } } })
+  local items = {}
+  for i = 1, 90 do
+    items[i] = { id = "job-" .. i, cells = { v = "Job " .. i } }
+  end
+  rows:render(items)
+  local layout, saved
+  local function action(key, target)
+    return {
+      key = key,
+      desc = target,
+      fn = checked(function()
+        if target == "other" then
+          expect("job-45", rows:current_id(api.nvim_get_current_win()), "keyboard row")
+          saved = fn.winsaveview()
+          assert(saved.topline > 1 and saved.topline < saved.lnum, "fixture must scroll")
+        end
+        assert(layout:switch_pane(target))
+        report(target)
+      end),
+    }
+  end
+  layout = devon.layout.new({
+    mode = "float",
+    panes = {
+      { name = "jobs", widget = rows, actions = { action("]o", "other") } },
+      { name = "other", actions = { action("]j", "jobs") } },
+    },
+  })
+  assert(layout:open() and layout:focus("jobs"))
+  layout:on(
+    "orientation",
+    checked(function(orientation)
+      assert(layout:winid("other") == api.nvim_get_current_win(), "focused pane survives")
+      if orientation == "single" then
+        assert(not layout:winid("jobs"), "jobs hidden at 40 columns")
+      else
+        assert(orientation == "horizontal" and layout:winid("jobs"), "jobs restored at 120 columns")
+      end
+      report(orientation)
+    end)
+  )
+  at_safe_state(function()
+    return api.nvim_buf_line_count(0) == 90
+  end, function()
+    report("ready")
+    at_safe_state(function()
+      return saved and layout:winid("jobs") == api.nvim_get_current_win()
+    end, function()
+      local actual = fn.winsaveview()
+      expect("job-45", rows:current_id(api.nvim_get_current_win()), "restored business row")
+      expect(saved.lnum - saved.topline, actual.lnum - actual.topline, "restored viewport offset")
+      layout:destroy()
+      pass()
+    end)
+  end)
 end
 
 local function embedded_pane()
@@ -328,10 +451,18 @@ api.nvim_create_autocmd("VimEnter", {
     vim.o.mouse, vim.o.laststatus, vim.o.showtabline = "", 0, 0
     vim.o.ttimeoutlen = 100
     devon = require("devon")
-    if case.action == "yank" then
+    if case.action == "yank" or case.action == "copy-key" then
       clipboard_case()
+    elseif
+      case.action == "native-code"
+      or case.action == "sibling"
+      or case.action == "close-code"
+    then
+      keyboard_case()
     elseif case.action == "resize" then
       resize_case()
+    elseif case.action == "restore-rows" then
+      restore_rows_case()
     else
       prompt_case()
     end

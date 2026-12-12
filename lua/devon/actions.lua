@@ -37,21 +37,35 @@ local M = {}
 ---@field widget? DevonWidget
 ---@field layout? DevonLayout
 ---@field specs DevonActionBindingSpec[]
+---@field detach fun()
 ---@field spec_by_slot table<ActionSlot, DevonActionBindingSpec>
+
+---@class ActionOwnership
+---@field key string
+---@field saved? table
+---@field alternate? { key: string, saved?: table, primary?: table }
+---@field replaced? boolean
 
 ---@class ActionSlot
 ---@field key string
 ---@field lhs string
 ---@field nowait boolean
----@field saved? table
+---@field ownership ActionOwnership
 ---@field saved_primary? table
 ---@field alias? { key: string, saved?: table, primary?: table }
----@field dispatcher fun()
+---@field mode string
+---@field bufnr integer
+---@field desc? string
+---@field dispatcher? fun(): string
+---@field generation? integer
+---@field pending? { winid: integer, entry: DevonActionEntry }
 ---@field subscribers table<integer, DevonActionEntry>
 
 ---@type table<integer, table<string, table<string, ActionSlot>>>
 local slots = {}
 local wipeouts = {}
+local focus_watcher
+local dispatchers, next_generation = {}, 0
 
 -- Expand combined native modes so overlapping bindings share the same slots.
 local combined_modes = { [""] = { "n", "x", "s", "o" }, v = { "x", "s" }, ["!"] = { "i", "c" } }
@@ -102,10 +116,7 @@ local function resolve_help_key(bufnr, opts)
     return opts.help_key
   end
   local record = buf.record(bufnr)
-  if
-    opts.role == "code"
-    or (record and record.mode == "borrowed_readonly" and vim.bo[bufnr].modifiable)
-  then
+  if opts.role == "code" or (record and record.mode == "borrowed_readonly") then
     return false
   end
   local default = opts.setup_opts and opts.setup_opts.help_key
@@ -115,11 +126,11 @@ local function resolve_help_key(bufnr, opts)
   return "g?"
 end
 
-local function normalize_bindings(specs, help_key, show_help)
+local function normalize_bindings(specs, help_key, show_help, explicit_help)
   local bindings, seen = {}, {}
   local function add(spec, mode, lhs, key)
     assert(
-      lhs ~= "?" or (mode ~= "n" and mode ~= "x" and mode ~= "o"),
+      lhs:sub(1, 1) ~= "?" or (mode ~= "n" and mode ~= "x" and mode ~= "o"),
       "? is reserved for reverse search"
     )
     seen[mode] = seen[mode] or {}
@@ -150,7 +161,7 @@ local function normalize_bindings(specs, help_key, show_help)
 
   if help_key ~= false and help_key ~= "" then
     local lhs, key = normalize_lhs(help_key)
-    if not (seen.n and seen.n[lhs]) then
+    if explicit_help or not (seen.n and seen.n[lhs]) then
       add({ key = help_key, desc = "Show action help", run = show_help }, "n", lhs, key)
     end
   end
@@ -211,6 +222,15 @@ local function snapshot_mapping(key, mode)
   return saved, primary
 end
 
+-- Restoring one mode of a :map, :vmap or :map! splits the native entry.
+-- Compare the binding visible in the requested mode, not its former siblings.
+local function same_mapping(current, saved)
+  if current and saved then
+    current.mode, current.mode_bits = saved.mode, saved.mode_bits
+  end
+  return vim.deep_equal(current, saved)
+end
+
 local function restore_key(bufnr, mode, key, saved, paired)
   if not saved then
     pcall(api.nvim_buf_del_keymap, bufnr, mode, key)
@@ -231,16 +251,22 @@ local function restore_mapping(bufnr, mode, slot)
   api.nvim_buf_call(bufnr, function()
     local live = local_mapping(slot.key, mode)
     local owns_key = live and live.callback == slot.dispatcher
+    if not owns_key then
+      slot.ownership.replaced = true
+    end
     local alias = slot.alias
     if alias then
       local live_alias = local_mapping(alias.key, mode)
       local owns_alias = live_alias and live_alias.callback == slot.dispatcher
+      if not owns_alias then
+        slot.ownership.replaced = true
+      end
       if owns_key then
         local paired = owns_alias
-          and slot.saved
+          and slot.ownership.saved
           and alias.primary
-          and alias.primary.lhsraw == slot.saved.lhsraw
-        restore_key(bufnr, mode, slot.key, slot.saved, paired)
+          and alias.primary.lhsraw == slot.ownership.saved.lhsraw
+        restore_key(bufnr, mode, slot.key, slot.ownership.saved, paired)
         if paired then
           return
         end
@@ -256,20 +282,214 @@ local function restore_mapping(bufnr, mode, slot)
     local primary = slot.saved_primary
     if primary then
       local key = key_notation(primary.lhsraw)
-      if vim.deep_equal(local_mapping(key, mode), primary) then
+      if same_mapping(local_mapping(key, mode), primary) then
         restore_key(bufnr, mode, slot.key)
         restore_key(bufnr, mode, key, primary, true)
         return
       end
     end
-    restore_key(bufnr, mode, slot.key, slot.saved)
+    restore_key(bufnr, mode, slot.key, slot.ownership.saved)
   end)
 end
 
+-- A slot can have many subscribers, but only the current window (or an
+-- explicit buffer-wide subscription) may displace a native mapping. Keep
+-- the original dictionary across temporary suspensions to detect user edits.
+local function remember(slot, mode)
+  -- Keep only mapping identity across rebinds. A hidden pane must not
+  -- retain other windows' subscribers, widgets or action callbacks.
+  slot.ownership = { key = slot.key }
+  slot.ownership.saved, slot.saved_primary = snapshot_mapping(slot.key, mode)
+  if slot.lhs:find("[%c\128]") then
+    local name = slot.lhs:find("\128", 1, true) and key_notation(slot.lhs)
+      or literal_notation(slot.lhs)
+    local saved, primary = snapshot_mapping(name, mode)
+    slot.ownership.alternate = { key = name, saved = saved, primary = primary }
+  end
+end
+
+local function unchanged(ownership, mode)
+  local alternate = ownership.alternate
+  return same_mapping(local_mapping(ownership.key, mode), ownership.saved)
+    and (not alternate or same_mapping(local_mapping(alternate.key, mode), alternate.saved))
+end
+
+local function retire(slot)
+  if slot.generation then
+    dispatchers[slot.generation] = nil
+    slot.generation, slot.dispatcher, slot.pending = nil, nil, nil
+  end
+end
+
+local function suspend(bufnr, mode, slot)
+  if not slot.generation then
+    return
+  end
+  restore_mapping(bufnr, mode, slot)
+  retire(slot)
+end
+
+-- <expr> runs under textlock. Return a command for a live subscription
+-- and re-check ownership outside textlock before any user code can run.
+function M._dispatch(generation)
+  local slot = dispatchers[generation]
+  if not slot then
+    return
+  end
+  local pending = slot.pending
+  slot.pending = nil
+  local winid = api.nvim_get_current_win()
+  if
+    pending
+    and pending.winid == winid
+    and api.nvim_get_current_buf() == slot.bufnr
+    and (slot.subscribers[winid] or slot.subscribers[0]) == pending.entry
+    and (local_mapping(slot.key, slot.mode) or {}).callback == slot.dispatcher
+  then
+    dispatch(slot.bufnr, slot)
+  end
+end
+
+local ignore = api.nvim_replace_termcodes("<Ignore>", true, true, true)
+
+local function activate(bufnr, mode, slot)
+  if slot.generation or slot.ownership.replaced then
+    return
+  end
+  if not unchanged(slot.ownership, mode) then
+    slot.ownership.replaced = true
+    return
+  end
+
+  next_generation = next_generation + 1
+  local generation = next_generation
+  slot.generation = generation
+  dispatchers[generation] = slot
+  local command = api.nvim_replace_termcodes(
+    ("<Cmd>lua require('devon.actions')._dispatch(%d)<CR>"):format(generation),
+    true,
+    true,
+    true
+  )
+  slot.dispatcher = function()
+    local winid = api.nvim_get_current_win()
+    local entry = slot.subscribers[winid] or slot.subscribers[0]
+    if generation ~= slot.generation or api.nvim_get_current_buf() ~= bufnr then
+      return ignore
+    end
+    if not entry then
+      -- Non-nested redirects can skip WinEnter entirely. Release first, then
+      -- let Neovim remap this very key (including count and register). The
+      -- leading Ignore prevents the recursive-map same-prefix exception.
+      -- When a user binds the simplified key independently, e.g. <Tab>,
+      -- a raw <C-I> reaching us must go back to the raw mapping.
+      local replay = slot.lhs
+      if slot.ownership.alternate then
+        local alias = local_mapping(slot.ownership.alternate.key, mode)
+        if not alias or alias.callback ~= slot.dispatcher then
+          replay = local_mapping(slot.key, mode).lhsraw
+        end
+      end
+      suspend(bufnr, mode, slot)
+      return ignore .. replay
+    end
+    slot.pending = { winid = winid, entry = entry }
+    return command
+  end
+  vim.keymap.set(mode, slot.key, slot.dispatcher, {
+    buffer = bufnr,
+    expr = true,
+    remap = true,
+    replace_keycodes = false,
+    silent = true,
+    nowait = slot.nowait,
+    desc = slot.desc,
+  })
+  -- A separately mapped <Tab> may coexist with <C-I> on newer versions.
+  if
+    slot.ownership.alternate
+    and local_mapping(slot.key, mode).lhsrawalt
+    and (local_mapping(slot.ownership.alternate.key, mode) or {}).callback == slot.dispatcher
+  then
+    slot.alias = slot.ownership.alternate
+  end
+end
+
+local function sync_current()
+  local bufnr, winid = api.nvim_get_current_buf(), api.nvim_get_current_win()
+  for mode, group in pairs(slots[bufnr] or {}) do
+    for _, slot in pairs(group) do
+      if slot.subscribers[winid] or slot.subscribers[0] then
+        activate(bufnr, mode, slot)
+      else
+        suspend(bufnr, mode, slot)
+      end
+    end
+  end
+end
+
+local function watch_focus()
+  if focus_watcher then
+    return
+  end
+  local pending, closed = false, {}
+  focus_watcher = api.nvim_create_autocmd({ "WinEnter", "BufEnter", "WinClosed" }, {
+    desc = "Select Devon actions for the active window",
+    callback = function(event)
+      local id = event.event == "WinClosed" and tonumber(event.match)
+      if id then
+        closed[id] = true
+      else
+        sync_current()
+      end
+      if pending then
+        return
+      end
+      pending = true
+      vim.schedule(function()
+        pending = false
+        if focus_watcher ~= event.id then
+          return
+        end
+        -- Later autocmds can redirect without a nested enter event.
+        for id in pairs(closed) do
+          closed[id] = nil
+          if not api.nvim_win_is_valid(id) then
+            local stale = {}
+            for _, buffer_slots in pairs(slots) do
+              for _, group in pairs(buffer_slots) do
+                for _, slot in pairs(group) do
+                  local entry = slot.subscribers[id]
+                  if entry then
+                    stale[entry] = true
+                  end
+                end
+              end
+            end
+            for entry in pairs(stale) do
+              entry.detach()
+            end
+          end
+        end
+        sync_current()
+      end)
+    end,
+  })
+end
+
 local function clear_slots(bufnr)
+  for _, group in pairs(slots[bufnr]) do
+    for _, slot in pairs(group) do
+      retire(slot)
+    end
+  end
   local autocmd = wipeouts[bufnr]
   slots[bufnr], wipeouts[bufnr] = nil, nil
   pcall(api.nvim_del_autocmd, autocmd)
+  if not next(slots) and focus_watcher then
+    api.nvim_del_autocmd(focus_watcher)
+    focus_watcher = nil
+  end
 end
 
 local function watch_wipeout(bufnr, buffer_slots)
@@ -471,7 +691,7 @@ function M.attach(bufnr, specs, opts)
   local help_opts = vim.tbl_extend("force", {}, opts)
   local bindings = normalize_bindings(specs, resolve_help_key(bufnr, opts), function()
     open_help(specs, help_opts, true)
-  end)
+  end, opts.help_key ~= nil)
   local buffer_slots = slots[bufnr] or {}
   for _, binding in ipairs(bindings) do
     local mode_slots = buffer_slots[binding.mode]
@@ -493,88 +713,100 @@ function M.attach(bufnr, specs, opts)
     spec_by_slot = {},
   }
   local installed = {}
-  local ok, err = pcall(function()
-    for _, binding in ipairs(bindings) do
-      if not binding.slot then
-        local key, mode = binding.key, binding.mode
-        local slot = {
-          key = key,
-          lhs = binding.lhs,
-          nowait = binding.nowait,
-          subscribers = {},
-        }
-        slot.dispatcher = function()
-          dispatch(bufnr, slot)
+  local function detach()
+    if slots[bufnr] ~= buffer_slots then
+      return
+    end
+    for _, binding in ipairs(installed) do
+      local slot, mode = binding.slot, binding.mode
+      if slot.subscribers[sub_key] == entry then
+        slot.subscribers[sub_key] = nil
+        entry.spec_by_slot[slot] = nil
+        if next(slot.subscribers) == nil then
+          suspend(bufnr, mode, slot)
+          buffer_slots[mode][binding.lhs] = nil
+          if next(buffer_slots[mode]) == nil then
+            buffer_slots[mode] = nil
+          end
+        elseif
+          api.nvim_get_current_buf() == bufnr
+          and not (slot.subscribers[0] or slot.subscribers[api.nvim_get_current_win()])
+        then
+          suspend(bufnr, mode, slot)
         end
-        binding.slot = slot
-        installed[#installed + 1] = binding
-        api.nvim_buf_call(bufnr, function()
-          slot.saved, slot.saved_primary = snapshot_mapping(key, mode)
-          local alias
-          if slot.lhs:find("[%c\128]") then
-            local lhs = slot.lhs
-            local alias_key = lhs:find("\128", 1, true) and key_notation(lhs)
-              or literal_notation(lhs)
-            local saved, primary = snapshot_mapping(alias_key, mode)
-            alias = { key = alias_key, saved = saved, primary = primary }
-          end
-          -- Keep control-key notation so Neovim creates its native aliases.
-          vim.keymap.set(mode, key, slot.dispatcher, {
-            buffer = bufnr,
-            silent = true,
-            nowait = slot.nowait,
-            desc = binding.spec.desc,
-          })
-          if alias and vim.fn.maparg(key, mode, false, true).lhsrawalt then
-            slot.alias = alias
-          end
-        end)
       end
     end
-    if #bindings > 0 and not slots[bufnr] then
+    if next(buffer_slots) == nil then
+      clear_slots(bufnr)
+    end
+  end
+  entry.detach = detach
+  local ok, err = pcall(function()
+    if #bindings == 0 then
+      return
+    end
+    if not slots[bufnr] then
       watch_wipeout(bufnr, buffer_slots)
       slots[bufnr] = buffer_slots
+      watch_focus()
     end
+    local winid = api.nvim_get_current_win()
+    local here = api.nvim_get_current_buf() == bufnr
+    -- An inactive, single-view display can be prepared during a prompt
+    -- hand-back, even if the user has moved to another buffer.
+    local visible = not here and vim.fn.win_findbuf(bufnr)
+    api.nvim_buf_call(bufnr, function()
+      for _, binding in ipairs(bindings) do
+        local slot, mode = binding.slot, binding.mode
+        if not slot then
+          slot = {
+            key = binding.key,
+            mode = mode,
+            bufnr = bufnr,
+            lhs = binding.lhs,
+            nowait = binding.nowait,
+            desc = binding.spec.desc,
+            subscribers = {},
+          }
+          remember(slot, mode)
+          binding.slot = slot
+          buffer_slots[mode] = buffer_slots[mode] or {}
+          buffer_slots[mode][binding.lhs] = slot
+        end
+        local prior = opts._mapping_state
+        if prior then
+          local id = mode .. slot.lhs
+          local old = prior[id]
+          if
+            old
+            and old ~= slot.ownership
+            and not slot.generation
+            and (old.replaced or not unchanged(old, mode))
+          then
+            slot.ownership.replaced = true
+          end
+          prior[id] = slot.ownership
+        end
+        slot.subscribers[sub_key] = entry
+        entry.spec_by_slot[slot] = binding.spec
+        installed[#installed + 1] = binding
+        if
+          sub_key == 0
+          or (here and winid == sub_key)
+          or (visible and #visible == 1 and visible[1] == sub_key)
+        then
+          activate(bufnr, mode, slot)
+        end
+      end
+    end)
   end)
   if not ok then
-    for i = #installed, 1, -1 do
-      local binding = installed[i]
-      pcall(restore_mapping, bufnr, binding.mode, binding.slot)
-    end
+    pcall(detach)
     error(err, 0)
   end
 
-  for _, binding in ipairs(bindings) do
-    local slot, mode = binding.slot, binding.mode
-    buffer_slots[mode] = buffer_slots[mode] or {}
-    buffer_slots[mode][binding.lhs] = slot
-    slot.subscribers[entry.winid] = entry
-    entry.spec_by_slot[slot] = binding.spec
-  end
-
   return {
-    detach = function()
-      if slots[bufnr] ~= buffer_slots then
-        return
-      end
-      for _, binding in ipairs(bindings) do
-        local slot, mode = binding.slot, binding.mode
-        if slot.subscribers[sub_key] == entry then
-          if next(slot.subscribers) == sub_key and next(slot.subscribers, sub_key) == nil then
-            restore_mapping(bufnr, mode, slot)
-            buffer_slots[mode][binding.lhs] = nil
-            if next(buffer_slots[mode]) == nil then
-              buffer_slots[mode] = nil
-            end
-          end
-          slot.subscribers[sub_key] = nil
-          entry.spec_by_slot[slot] = nil
-        end
-      end
-      if next(buffer_slots) == nil then
-        clear_slots(bufnr)
-      end
-    end,
+    detach = detach,
     open_help = function()
       return M.open_help(entry.specs, help_opts)
     end,

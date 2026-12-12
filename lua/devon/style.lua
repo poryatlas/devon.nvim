@@ -271,23 +271,64 @@ local function target_window(opts)
   end
 end
 
+-- Older releases expose the foreground cmdheight even inside a background
+-- nvim_win_call. Retain only its last trustworthy sample, never the screen size.
+function M._editor_rect(tab, previous)
+  local api = vim.api
+  local current = api.nvim_get_current_tabpage()
+  tab = tab or current
+  local cmdheight
+  if api.nvim_get_option_info2("cmdheight", {}).scope == "tab" then
+    cmdheight = api.nvim_get_option_value("cmdheight", { tab = tab })
+  elseif current == tab then
+    cmdheight = vim.o.cmdheight
+  elseif previous and previous.tab == tab then
+    cmdheight = previous.cmdheight
+  end
+  local tabs = vim.o.showtabline
+  local row = (tabs == 2 or (tabs == 1 and #api.nvim_list_tabpages() > 1)) and 1 or 0
+  local status = vim.o.laststatus >= 2
+  local leaf_status = false
+  if vim.o.laststatus == 1 then
+    local tree = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
+    status = tree[1] ~= "leaf"
+    if not status and current == tab then
+      -- A parked split can still reserve a statusline on 0.11. Only the
+      -- foreground frame can tell us about this extra row.
+      local id = tree[2]
+      local bottom = api.nvim_win_get_position(id)[1]
+        + api.nvim_win_get_height(id)
+        + (vim.wo[id].winbar ~= "" and 1 or 0)
+      status = bottom == vim.o.lines - cmdheight - 1
+    elseif not status and previous and previous.tab == tab and previous.leaf_status then
+      status = true
+    end
+    leaf_status = status and tree[1] == "leaf"
+  end
+  local reserved = cmdheight and cmdheight + row + (status and 1 or 0)
+  return {
+    tab = tab,
+    cmdheight = cmdheight,
+    reserved = reserved,
+    row = row,
+    width = vim.o.columns,
+    height = reserved and math.max(0, vim.o.lines - reserved),
+    leaf_status = leaf_status,
+  }
+end
+
 local function available_area(opts, win)
   local width, height = opts.avail_width, opts.avail_height
   local row = opts.avail_row
   if win and win >= 0 then
-    width = width or vim.fn.winwidth(win)
-    height = height or vim.fn.winheight(win)
+    width = width or (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 0)
+    height = height or (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_height(win) or 0)
   else
-    local showtabline = vim.o.showtabline
-    local has_tabline = showtabline == 2 or (showtabline == 1 and #vim.api.nvim_list_tabpages() > 1)
-    local tabline = has_tabline and 1 or 0
-    row = row or tabline
     width = width or vim.o.columns
-    if height == nil then
-      local laststatus = vim.o.laststatus
-      local has_statusline = laststatus >= 2
-        or (laststatus == 1 and vim.fn.winlayout()[1] ~= "leaf")
-      height = vim.o.lines - vim.o.cmdheight - (has_statusline and 1 or 0) - tabline
+    if not row or not height then
+      local rect = M._editor_rect(opts.tabpage)
+      row = row or rect.row
+      height = height or rect.height or 0
     end
   end
   return math.max(0, math.floor(width)),

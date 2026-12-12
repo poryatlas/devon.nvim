@@ -406,6 +406,52 @@ function cases.table_highlight_order_and_normalized_byte_spans()
   widget:destroy()
 end
 
+function cases.actions_follow_shared_rows_and_window_priority()
+  local bufnr = caller_buffer()
+  local widget = table_widget.new({
+    bufnr = bufnr,
+    attachment = "lent_display",
+    show_header = false,
+    columns = { { id = "label", title = "Label", width = 16 } },
+  })
+  local first, second = window(bufnr, 40, 1), window(bufnr, 40, 12)
+  widget:attach(context(bufnr, first))
+  widget:attach(context(bufnr, second))
+  widget:render({ row("a", "First"), row("b", "Second") })
+  drain(widget)
+  local seen = {}
+  local function attach(name, winid)
+    return devon.actions.attach(bufnr, {
+      {
+        key = "zI",
+        fn = function(ctx)
+          seen[#seen + 1] = { name, ctx.winid, ctx.id }
+        end,
+      },
+    }, { winid = winid, source = widget:selection_source(), help_key = false })
+  end
+  local fallback, left, right = attach("fallback"), attach("left", first), attach("right", second)
+  local function inspect(winid, name, id)
+    api.nvim_set_current_win(winid)
+    local before = #seen
+    api.nvim_feedkeys("zI", "mx", false)
+    expect(before + 1, #seen, "one action per key")
+    expect({ name, winid, id }, seen[#seen], "action uses the active window's painted row")
+  end
+  api.nvim_win_set_cursor(first, { 1, 0 })
+  api.nvim_win_set_cursor(second, { 2, 0 })
+  inspect(first, "left", "a")
+  inspect(second, "right", "b")
+  inspect(first, "left", "a")
+  left:detach()
+  inspect(first, "fallback", "a")
+  fallback:detach()
+  inspect(second, "right", "b")
+  right:detach()
+  expect({}, fn.maparg("zI", "n", false, true), "last subscriber withdrawn")
+  widget:destroy()
+end
+
 function cases.pane_chrome_and_actions_follow_the_committed_projection()
   vim.o.columns, vim.o.lines = 60, 20
   local bufnr = caller_buffer({ "lent sentinel" })
@@ -488,7 +534,7 @@ function cases.pane_chrome_and_actions_follow_the_committed_projection()
 
   assert(pane:focus() and widget:select_by_id("a"))
   local function inspect_row()
-    fn.maparg("zI", "n", false, true).callback()
+    api.nvim_feedkeys("zI", "mx", false)
     return actions[#actions]
   end
   local source = widget:selection_source()
@@ -738,6 +784,88 @@ function cases.tree_reorder_expansion_formatting_and_hidden_datasets()
   widget:destroy()
 end
 
+function cases.confirm_uses_the_accepted_target_until_teardown_completes()
+  local actual, expected = {}, {}
+  for _, kind in ipairs({ "table", "tree" }) do
+    local widget = kind == "table" and small_table() or tree_widget.new()
+    local winid = api.nvim_get_current_win()
+    local bufnr = caller_buffer()
+    api.nvim_win_set_buf(winid, bufnr)
+    widget:attach(context(bufnr, winid))
+    local function dataset(value)
+      if kind == "table" then
+        return { row("item", value) }
+      end
+      return {
+        {
+          id = "root",
+          label = "Root",
+          expanded = true,
+          children = { { id = "item", label = value } },
+        },
+      }
+    end
+    local routes = { "refresh", "filter" }
+    if kind == "tree" then
+      vim.list_extend(routes, { "collapse", "cancel_on_hidden" })
+    end
+    vim.list_extend(routes, { "replace", "destroy" })
+    local answers = {}
+    for _, route in ipairs(routes) do
+      widget:render(dataset("Original"))
+      drain(widget)
+      assert(widget:select_by_id("item", winid))
+      local opts = { title = "Approve?", cancel_on = devon.guard.token() }
+      if route ~= "filter" then
+        opts.bind = { widget = widget, id = "item", cancel_on_hidden = route == "cancel_on_hidden" }
+      end
+      local results, membership, selection = {}
+      local handle = devon.confirm(opts, function(value)
+        results[#results + 1] = value
+      end)
+      api.nvim_create_autocmd("WinClosed", {
+        once = true,
+        pattern = tostring(api.nvim_get_current_win()),
+        callback = function()
+          if route == "refresh" then
+            widget:render(dataset("Changed"))
+          elseif route == "collapse" or route == "cancel_on_hidden" then
+            widget:collapse("root")
+          elseif route == "destroy" then
+            widget:destroy()
+          else
+            widget:render({})
+          end
+          membership = { widget:_membership("item") }
+          selection = widget:current_id(winid)
+          if route == "replace" then
+            widget:render(dataset("Recreated"))
+          elseif route == "collapse" or route == "cancel_on_hidden" then
+            widget:expand("root")
+          end
+        end,
+      })
+      api.nvim_feedkeys(api.nvim_replace_termcodes("l<CR>", true, true, true), "mx", false)
+      assert(not handle:is_open() and #results == 1, route)
+      local visible = route == "refresh"
+      local present = visible or route == "collapse" or route == "cancel_on_hidden"
+      expect({ present, visible }, membership, route .. " accepted target")
+      if route ~= "destroy" then
+        expect("item", selection, route .. " still has the previous selection until paint")
+      end
+      answers[route] = results[1]
+      opts.cancel_on:cancel()
+      expect(1, #results, "late revocation cannot redeliver " .. route)
+    end
+    actual[kind] = answers
+    expected[kind] = { refresh = true, filter = true, replace = false, destroy = false }
+    if kind == "tree" then
+      expected.tree.collapse, expected.tree.cancel_on_hidden = true, false
+    end
+  end
+  expect(expected, actual, "target lifetime through confirmation cleanup")
+end
+
 function cases.tree_500_node_noop_and_highlight_only()
   local widget = tree_widget.new()
   local nodes = { { id = "root", label = "Root", expanded = true, children = {} } }
@@ -812,6 +940,15 @@ function cases.two_windows_preserve_independent_views_and_right_chrome()
   view(wide, 10, 7)
   view(narrow, 17, 13)
   drain(widget)
+  -- Native search and yank see the actual projected cells, including in
+  -- the narrower view. Restore the view before checking per-window selection.
+  local saved = api.nvim_win_call(narrow, fn.winsaveview)
+  api.nvim_win_call(narrow, function()
+    assert(fn.search("row 19", "W") > 0)
+    vim.cmd("normal! yy")
+    assert(fn.getreg("0"):find("row 19", 1, true))
+    fn.winrestview(saved)
+  end)
   local offsets = { offset(wide), offset(narrow) }
   expect({ 3, 4 }, offsets, "fixture starts with independent view offsets")
   local before_tick = tick(bufnr)
@@ -876,12 +1013,12 @@ function cases.two_windows_preserve_independent_views_and_right_chrome()
     "ready paint shows the cached cell edit"
   )
 
-  api.nvim_win_set_width(narrow, 90)
+  api.nvim_win_set_config(narrow, { width = 90 })
   widget:on_resize(narrow_ctx)
   drain(widget)
   expect({}, hints, "widening restores columns and withdraws both contributions")
   assert(lines(bufnr)[1]:find("wide column", 1, true), "widened allocation restores column text")
-  api.nvim_win_set_width(narrow, 60)
+  api.nvim_win_set_config(narrow, { width = 60 })
   widget:on_resize(narrow_ctx)
   drain(widget)
   expect({ { "+1 cols", "DevonDim" } }, hints[wide], "narrowing drops the column again")
@@ -1321,7 +1458,7 @@ function cases.raw_mount_restores_view_and_owned_chrome()
     footer:find("Caller hint", 1, true) and footer:find("+1 cols", 1, true),
     "raw footer composes the caller hint and hidden-column contribution"
   )
-  api.nvim_win_set_width(winid, 100)
+  api.nvim_win_set_config(winid, { width = 100 })
   widget:on_resize()
   drain(widget)
   config = api.nvim_win_get_config(winid)
@@ -1335,7 +1472,7 @@ function cases.raw_mount_restores_view_and_owned_chrome()
     config.footer_pos,
     "withdrawal restores the caller footer position"
   )
-  api.nvim_win_set_width(winid, 60)
+  api.nvim_win_set_config(winid, { width = 60 })
   widget:on_resize()
   drain(widget)
   widget:detach()

@@ -18,6 +18,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Record event and checkout
+        shell: sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          printf 'event=%s base/before=%s head/after=%s checkout=%s\n' "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" "$actual"
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          test "$actual" = "$GITHUB_SHA"
+          test "$GITHUB_EVENT_NAME" != push || test "$actual" = "$HEAD"
+
       - name: Scan tracked files for secrets
         run: .githooks/pre-commit --check-tracked-secrets
 
@@ -482,14 +495,44 @@ jobs:
           version: v2.1.0
           args: --check .
 
-      - name: Note pre-implementation Lua skip (docs-only scaffold)
-        if: hashFiles('**/*.lua') == ''
+  qualification:
+    name: Neovim ${{ matrix.version }} (offline)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '0.11.0'
+            digest: 'fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6'
+          - version: '0.12.0'
+            digest: '160b69125defb16e60b283b69be112fd4850d67ac8f9a752328c20ad43ec34af'
+          - version: '0.12.6'
+            digest: '474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'
+          - version: '0.12.7'
+            digest: 'bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12'
+          - version: '0.13.0'
+            digest: 'c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record event and checkout
         shell: sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: |
-          printf '%s\n' 'devon.nvim: No tracked *.lua files yet (pre-v0.1.0 specification phase); Neovim runtime smoke tests activate once Lua sources land.'
+          set -eu
+          actual=$(git rev-parse HEAD)
+          printf 'event=%s base/before=%s head/after=%s checkout=%s\n' "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" "$actual"
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          test "$actual" = "$GITHUB_SHA"
+          test "$GITHUB_EVENT_NAME" != push || test "$actual" = "$HEAD"
 
-      - name: Smoke-test Lua and offline contracts on Neovim 0.11.0, 0.12.0, and 0.12.6
-        if: hashFiles('**/*.lua') != ''
+      - name: Run offline contracts, attached UI and terminal tests
+        env:
+          version: ${{ matrix.version }}
+          expected_sha: ${{ matrix.digest }}
         shell: sh
         run: |
           set -eu
@@ -525,7 +568,9 @@ jobs:
               sudo-netns)
                 sudo -n unshare -n -- setpriv \
                   --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- \
-                  env "HOME=$HOME" "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-C.UTF-8}" \
+                  env "HOME=$HOME" "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME" \
+                  "XDG_STATE_HOME=$XDG_STATE_HOME" "XDG_CACHE_HOME=$XDG_CACHE_HOME" "NVIM_LOG_FILE=$NVIM_LOG_FILE" \
+                  "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-C.UTF-8}" \
                   timeout -k 5 "$limit_sec" "$@"
                 ;;
             esac
@@ -535,27 +580,24 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           PYTHONPYCACHEPREFIX="$scratch/pycache" python3 -m py_compile tests/run_pty.py
 
-          # Pinned official release SHA-256 digests for nvim-linux-x86_64.tar.gz.
-          for spec in \
-            '0.11.0:fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6' \
-            '0.12.0:160b69125defb16e60b283b69be112fd4850d67ac8f9a752328c20ad43ec34af' \
-            '0.12.6:474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'; do
-            version=${spec%%:*}
-            expected_sha=${spec#*:}
-            tarball="nvim-linux-x86_64.tar.gz"
-            url="https://github.com/neovim/neovim/releases/download/v${version}/${tarball}"
-            curl -fsSL "$url" -o "$scratch/${tarball}"
-            printf '%s  %s\n' "$expected_sha" "$scratch/${tarball}" | sha256sum -c -
-            rm -rf "$scratch/nvim-${version}"
-            mkdir -p "$scratch/nvim-${version}"
-            tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-${version}" --strip-components=1
-            nvim_bin="$scratch/nvim-${version}/bin/nvim"
+          # Neovim's official Linux x86_64 archives, pinned per version above.
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache" NVIM_LOG_FILE="$scratch/editor.log"
+          mkdir -p "$HOME"
+          tarball="nvim-linux-x86_64.tar.gz"
+          url="https://github.com/neovim/neovim/releases/download/v${version}/${tarball}"
+          curl -fsSL "$url" -o "$scratch/${tarball}"
+          printf '%s  %s\n' "$expected_sha" "$scratch/${tarball}" | sha256sum -c -
+          mkdir -p "$scratch/nvim-${version}"
+          tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-${version}" --strip-components=1
+          nvim_bin="$scratch/nvim-${version}/bin/nvim"
 
-            "$nvim_bin" --version | head -n 1
+          "$nvim_bin" --version | head -n 1
+          test "$("$nvim_bin" --version | head -n 1)" = "NVIM v$version"
 
-            # 1. Syntax-check every tracked Lua file across the entire repository (NUL-delimited for UTF-8 paths).
-            git ls-files -z -- '*.lua' >"$scratch/lua-files.bin"
-            cat >"$scratch/syntax.lua" <<'LUA'
+          # 1. Syntax-check every tracked Lua file across the entire repository (NUL-delimited for UTF-8 paths).
+          git ls-files -z -- '*.lua' >"$scratch/lua-files.bin"
+          cat >"$scratch/syntax.lua" <<'LUA'
           local list_path = assert(arg[1])
           local fh = assert(io.open(list_path, "rb"))
           local data = fh:read("*a")
@@ -565,10 +607,10 @@ jobs:
             assert(loadfile(path))
           end
           LUA
-            "$nvim_bin" --headless -u NONE -i NONE --noplugin -l "$scratch/syntax.lua" "$scratch/lua-files.bin"
+          run_offline 30 "$nvim_bin" --headless -u NONE -i NONE --noplugin -l "$scratch/syntax.lua" "$scratch/lua-files.bin"
 
-            # 2. Verify zero-side-effect require("devon"), lazy highlight/ColorScheme init, and test runner under network isolation.
-            cat >"$scratch/smoke_require.lua" <<'LUA'
+          # 2. Verify zero-side-effect require("devon"), lazy highlight/ColorScheme init, and test runner under network isolation.
+          cat >"$scratch/smoke_require.lua" <<'LUA'
           vim.opt.rtp:prepend(vim.fn.getcwd())
 
           local canonical_hl = {
@@ -677,14 +719,15 @@ jobs:
           vim.api.nvim_buf_delete(buf, { force = true })
           LUA
 
-            run_offline 30 "$nvim_bin" --headless -u NONE -i NONE --noplugin \
-              -l "$scratch/smoke_require.lua"
-            run_offline 120 env "NVIM_BIN=$nvim_bin" sh tests/run.sh
-            case "$version" in
-              0.12.*)
-                run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
-                  --noplugin -l tests/test_ui2_driver.lua
-                ;;
-            esac
-            run_offline 120 python3 tests/run_pty.py --nvim "$nvim_bin"
-          done
+          run_offline 30 "$nvim_bin" --headless -u NONE -i NONE --noplugin \
+            -l "$scratch/smoke_require.lua"
+          run_offline 120 env "NVIM_BIN=$nvim_bin" sh tests/run.sh
+          run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
+            --noplugin -l tests/test_ui2_driver.lua plain
+          case "$version" in
+            0.12.*|0.13.*)
+              run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
+                --noplugin -l tests/test_ui2_driver.lua
+              ;;
+          esac
+          run_offline 120 python3 tests/run_pty.py --nvim "$nvim_bin"

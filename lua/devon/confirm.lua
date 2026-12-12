@@ -124,43 +124,105 @@ function Confirm:is_open()
     and (vim.in_fast_event() or self:_owns_buffer())
 end
 
-function Confirm:_authorized()
-  if self.cancel_requested or (self.token and self.token:is_cancelled()) then
-    return false
+-- An error in a query, event or cleanup must not prevent the remaining steps.
+function Confirm:_attempt(callback, ...)
+  local ok, value, extra = pcall(callback, ...)
+  if not ok and not self.failure then
+    self.failure = { err = value }
   end
-  if not self.binding then
-    return true
-  end
-  local binding = self.binding
-  local present, visible = binding.widget:_membership(binding.id)
-  return present and (visible or not binding.cancel_on_hidden)
+  return ok, value, extra
 end
 
-function Confirm:_dispose()
+function Confirm:_member()
+  local binding = self.binding
+  if not binding then
+    return true
+  end
+  if self.target then
+    return not self.target.invalid
+  end
+  if self.checking_member then
+    return false -- Reentered before the previous query could establish membership.
+  end
+  self.checking_member = true
+  local ok, present, visible = self:_attempt(function()
+    return binding.widget:_membership(binding.id)
+  end)
+  self.checking_member = nil
+  return ok
+    and present == true
+    and (not binding.cancel_on_hidden or visible == true)
+    and not self.cancel_requested
+end
+
+function Confirm:_authorized()
+  if self.cancel_requested or not self:_member() then
+    return false
+  end
+  if self.token then
+    local ok, cancelled = self:_attempt(function()
+      return self.token:is_cancelled()
+    end)
+    if not ok or cancelled ~= false then
+      return false
+    end
+  end
+  return not self.cancel_requested and not (self.target and self.target.invalid)
+end
+
+function Confirm:_observe()
+  local binding = self.binding
+  if binding then
+    local function changed()
+      -- Never query the token here: its own query may notify the model.
+      if self.phase ~= "closed" and not self.cancel_requested and not self:_member() then
+        self:cancel()
+      end
+    end
+    self.target =
+      render._observe_target(binding.widget, binding.id, binding.cancel_on_hidden, changed)
+    if not self.target then
+      self.unsubs[#self.unsubs + 1] = binding.widget:_on_model_change(changed)
+    end
+  end
+  if self.token then
+    self.unsubs[#self.unsubs + 1] = self.token:on_cancel(function()
+      self:cancel()
+    end)
+  end
+end
+
+function Confirm:_dispose_ui()
   self.finish_delivery.cancel()
   self.updates.cancel()
-  guard.unregister_instance(self.registry)
-  self.registry = nil
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
     self.augroup = nil
   end
-  local failure
-  for _, unsubscribe in ipairs(self.unsubs) do
-    local ok, err = pcall(unsubscribe)
-    if not ok and not failure then
-      failure = { err = err }
-    end
-  end
-  self.unsubs = {}
   if self.float then
-    self.float:destroy()
+    self:_attempt(self.float.destroy, self.float)
+    self.float = nil
   end
   if self.bufnr then
-    buf.destroy(self.bufnr)
+    self:_attempt(buf.destroy, self.bufnr)
   end
-  self.binding, self.token, self.float = nil, nil, nil
-  return failure
+end
+
+function Confirm:_unregister()
+  self.phase = "closed"
+  guard.unregister_instance(self.registry)
+  self.registry = nil
+  if self.target then
+    self.target.release()
+    self.target = nil
+  end
+  self.binding, self.token = nil, nil
+end
+
+function Confirm:_unsubscribe()
+  while #self.unsubs > 0 do
+    self:_attempt(table.remove(self.unsubs))
+  end
 end
 
 function Confirm:_finish(accepted, external)
@@ -182,37 +244,42 @@ function Confirm:_settle(accepted)
   end
   self.phase = "finishing"
   local owns_buffer = self:_owns_buffer()
-  local confirmed = accepted ~= nil
-    and accepted == self.requested_presentation
-    and accepted == self.presentation
-    and self.choice == "confirm"
-    and not self.cancel_requested
-    and owns_buffer
   local focused = owns_buffer and api.nvim_get_current_win() == self.winid
-  local failure = self:_dispose()
-  -- Owner closure can suppress WinClosed or occur during modal teardown.
-  confirmed = confirmed and api.nvim_win_is_valid(self.opts.owner_win)
+  self:_dispose_ui()
   local origin = self.origin
   if
     origin.insert
     and api.nvim_get_current_win() == origin.winid
     and (focused or (external and self.native_focus))
   then
-    vim.cmd.startinsert()
+    self:_attempt(vim.cmd.startinsert)
   end
-  self.phase = "closed"
-  self.events.finish(confirmed and "confirm" or "cancel", confirmed)
-  if failure then
-    error(failure.err, 0)
+  -- Both sources remain subscribed through the last reentrant query. Only
+  -- internal operations may run between this decision and the first event.
+  local confirmed = accepted ~= nil
+    and owns_buffer
+    and self:_authorized()
+    and not self.failure
+    and accepted == self.requested_presentation
+    and accepted == self.presentation
+    and self.choice == "confirm"
+    and api.nvim_win_is_valid(self.opts.owner_win)
+  self:_unregister()
+  self:_attempt(self.events.finish, confirmed and "confirm" or "cancel", confirmed)
+  self:_unsubscribe()
+  if self.failure then
+    error(self.failure.err, 0)
   end
 end
 
 function Confirm:cancel()
-  if self.phase ~= "open" and self.phase ~= "opening" then
+  if self.phase == "closed" then
     return
   end
   self.cancel_requested = true
-  self:_finish()
+  if not self.checking_member then
+    self:_finish()
+  end
 end
 
 Confirm.close = Confirm.cancel
@@ -273,7 +340,7 @@ end
 function Confirm:update(patch)
   vim.validate("confirm update", patch, "table")
   validate_presentation(patch, true)
-  if self.phase ~= "open" or self.cancel_requested then
+  if (self.phase ~= "open" and self.phase ~= "finishing") or self.cancel_requested then
     return
   end
   local presentation = vim.tbl_extend("force", self.requested_presentation, {
@@ -310,12 +377,7 @@ function Confirm:_bind_keys()
   end)
   map({ "<CR>" }, "Accept confirmation choice", function()
     local accepted = self.choice == "confirm" and self.presentation or nil
-    if accepted ~= self.requested_presentation or not self:_authorized() then
-      accepted = nil
-    end
-    if self:is_open() then
-      self:_finish(accepted)
-    end
+    self:_finish(accepted)
   end)
   map({ "<Esc>", "q" }, "Cancel confirmation", function()
     self:cancel()
@@ -380,15 +442,6 @@ function M.open(opts, done)
   self.finish_delivery = guard._outside_textlock(function(accepted)
     self:_settle(accepted)
   end)
-  if not self:_authorized() then
-    self.phase = "open"
-    self:_finish()
-    return self
-  end
-  local doc, column = document(self.presentation, self.choice)
-  local config, padding = geometry(win_opts, self.presentation, doc)
-  self.padding = padding
-
   local ok, err = pcall(function()
     self.registry = guard.register_instance({
       client = opts.client,
@@ -397,6 +450,14 @@ function M.open(opts, done)
         self:cancel()
       end,
     })
+    self:_observe()
+    if not self:_authorized() then
+      self:cancel()
+      return
+    end
+    local doc, column = document(self.presentation, self.choice)
+    local config, padding = geometry(win_opts, self.presentation, doc)
+    self.padding = padding
     self.bufnr =
       buf.create_scratch({ role = "confirm", attachment = "owned_display", client = opts.client })
     self.ns = api.nvim_create_namespace("devon.confirm")
@@ -420,26 +481,21 @@ function M.open(opts, done)
     self:_focus_choice(#doc.lines, column + padding)
     self:_watch()
     self:_bind_keys()
-    if self.token then
-      self.unsubs[#self.unsubs + 1] = self.token:on_cancel(function()
-        self:cancel()
-      end)
-    end
-    if self.binding then
-      self.unsubs[#self.unsubs + 1] = self.binding.widget:_on_model_change(function()
-        if (self.phase == "opening" or self.phase == "open") and not self:_authorized() then
-          self:cancel()
-        end
-      end)
+    if not self:_authorized() or not api.nvim_win_is_valid(win_opts.owner_win) then
+      self:cancel()
     end
   end)
-  if not ok then
-    self.phase = "closed"
-    pcall(self._dispose, self)
-    error(err, 0)
+  if not ok or self.failure then
+    self:_unregister()
+    self:_dispose_ui()
+    self:_unsubscribe()
+    if not ok then
+      error(err, 0)
+    end
+    error(self.failure.err, 0)
   end
   self.phase = "open"
-  if not self:_authorized() then
+  if self.cancel_requested then
     self:_finish()
   end
   return self

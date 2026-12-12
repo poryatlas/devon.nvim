@@ -209,6 +209,13 @@ local function queue_and_partial_caps()
   log:append({ "old\n", "bb\n", "\n", "new\n" })
   expect(8, log.state.queued_bytes, "the queue counts delimiters, including an empty line")
   expect_lines(log, { "", "new" })
+  log:append("1234567\nabcdefghi")
+  expect(6, log.state.queued_bytes, "clamped complete record plus delimiter")
+  expect("abcde", log.state.parser.partial, "fragment has its own bound")
+  expect_lines(log, { "new", "12345" })
+  log:clear()
+  log:append("new\n")
+  expect_lines(log, { "new" })
   expect(0, log.state.queued_bytes, "drain clears the ingress charge")
 
   log:append("界界")
@@ -1000,6 +1007,10 @@ local function one_shot_and_late_append()
   local timers = {}
   patch(vim.uv, "new_timer", function(original)
     return function()
+      -- vim.wait can allocate its own timer on the same loop iteration.
+      if not debug.getinfo(2, "S").source:match("devon/log%.lua$") then
+        return original()
+      end
       assert(not vim.in_fast_event(), "flush timer is allocated on the main loop")
       local timer = assert(original())
       timers[#timers + 1] = timer
@@ -1007,12 +1018,22 @@ local function one_shot_and_late_append()
     end
   end, function()
     local log = Log.new({ flush_ms = 20 })
+    local flushes, merge = 0, log._merge_queue
+    function log:_merge_queue()
+      flushes = flushes + 1
+      return merge(self)
+    end
     log:append("one\n")
     log:append("two\n")
     expect_lines(log, { "one", "two" })
+    expect(1, flushes, "one delivery for a burst")
     expect(1, #timers, "one burst creates one timer")
     assert(timers[1]:is_closing(), "the one-shot timer closes after the flush")
     checkpoint()
+    vim.wait(45, function()
+      return #timers > 1 or flushes > 1
+    end, 1)
+    expect(1, flushes, "idle log does not flush")
     expect(1, #timers, "the log schedules no idle flush")
     log:destroy()
 
@@ -1022,6 +1043,7 @@ local function one_shot_and_late_append()
     wait_for(function()
       return #timers == 2
     end, "the pending one-shot timer was not armed")
+    assert(log.timer == timers[2], "tracked the pending log timer")
     assert(timers[2]:is_active(), "the long timer is active before destroy")
     log:destroy()
     assert(timers[2]:is_closing(), "destroy closes the active timer")
