@@ -274,11 +274,11 @@ end
 -- With multiple tabs, 0.12 cannot distinguish a same-tab win_call from a
 -- borrowed context. Even a correctly configured float can be clamped to
 -- the foreground height. Defer an unsampled open until outside that call.
-function M._can_sample_height()
-  if vim.fn.tabpagenr("$") == 1 then
+function M._can_sample_height(skip)
+  if not skip and vim.fn.tabpagenr("$") == 1 then
     return true
   end
-  local level = 2
+  local level = 2 + (skip or 0)
   while true do
     local frame = debug.getinfo(level, "f")
     if not frame then

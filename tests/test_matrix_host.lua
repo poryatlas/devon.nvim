@@ -649,6 +649,49 @@ if mode == "standalone" then
   second_title:destroy()
   assert(not ui._setup_called)
 end
+-- A table may take over a standalone log's detached scratch.
+do
+  local log = ui.log.new({ client = "before" })
+  local b = log:bufnr()
+  log:detach()
+  local host = api.nvim_get_current_buf()
+  local w = api.nvim_open_win(
+    host,
+    false,
+    { relative = "editor", row = 0, col = 0, width = 24, height = 5, border = "none" }
+  )
+  local rows =
+    ui.table.new({ client = "after", bufnr = b, columns = { { id = "name", title = "Name" } } })
+  rows:mount(w)
+  ui.close_all({ client = "before" })
+  assert(api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == b)
+  ui.close_all({ client = "after" })
+  assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
+  api.nvim_win_close(w, true)
+end
+-- An implicit pane writer can be detached while its layout is closed.
+do
+  local log = ui.log.new({ client = "producer" })
+  local b = log:bufnr()
+  log:detach()
+  local panel = ui.layout.new({
+    client = "reader",
+    panes = {
+      {
+        name = "data",
+        bufnr = b,
+        widget = ui.tree.new({ client = "reader" }),
+      },
+    },
+  })
+  assert(panel:open())
+  panel:close()
+  ui.close_all({ client = "producer" })
+  assert(api.nvim_buf_is_valid(b) and panel:open())
+  assert(panel:pane("data"):bufnr() == b)
+  ui.close_all({ client = "reader" })
+  assert(not api.nvim_buf_is_valid(b))
+end
 client.destroy()
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then

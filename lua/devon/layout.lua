@@ -1815,6 +1815,14 @@ function Layout:destroy()
   local deletion_error, remaining
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
+    if pane.shared_display then
+      local ok, err = pcall(buf._release_display, pane.shared_display, pane)
+      if ok then
+        pane.shared_display = nil
+      else
+        remaining, deletion_error = true, deletion_error or err
+      end
+    end
     if pane.owned_bufnr then
       local ok, err = pcall(buf.destroy, pane.owned_bufnr)
       if api.nvim_buf_is_valid(pane.owned_bufnr) then
@@ -2331,6 +2339,12 @@ function M.new(spec)
         views = {},
         mapping_states = {},
       }
+      -- A closed layout can reopen this standalone display without
+      -- keeping a writer (or even a window) attached in the meantime.
+      pane.shared_display = buf._hold_display(bufnr, pane)
+      if pane.shared_display then
+        self.owned_scratch = true
+      end
       pane.public = setmetatable({ name = pane.name, _pane = pane, _layout = self }, Pane)
       self.panes[pane.name], self.pane_order[index] = pane, pane.name
     end
@@ -2344,6 +2358,9 @@ function M.new(spec)
   end)
   if not ok then
     for _, pane in pairs(self.panes) do
+      if pane.shared_display then
+        pcall(buf._release_display, pane.shared_display, pane)
+      end
       if pane.owned_bufnr then
         pcall(buf.destroy, pane.owned_bufnr)
       end

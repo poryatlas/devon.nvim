@@ -1887,6 +1887,9 @@ function RowEngine:_claim(participant, info)
   self.ns = self.ns or api.nvim_create_namespace("")
   token = token
     or buf.attach(bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
+  if self.preferred_bufnr then
+    self.scratch_bufnr = buf._hold_display(bufnr, self)
+  end
   if self.bound_bufnr ~= bufnr or self.attachment ~= mode then
     self.ready_views = {}
     self.projection = empty_projection(self.live_selection)
@@ -2004,6 +2007,22 @@ function RowEngine:_register()
   })
 end
 
+-- A host can hide a reader or replace its buffer before the next paint.
+-- Diagnostics must inspect current bindings without refreshing geometry.
+local function has_visible_reader(self)
+  if
+    self.destroyed or not live_writer(self.bound_bufnr, self.ns, self.attachment, self.writer_token)
+  then
+    return false
+  end
+  for _, participant in pairs(self.participants) do
+    if is_visible(participant) then
+      return true
+    end
+  end
+  return false
+end
+
 function RowEngine:_finish_attach(participant)
   if participant.disposed then
     return
@@ -2020,11 +2039,21 @@ function RowEngine:_finish_attach(participant)
       end,
     })
   self:_register()
-  theme._set_active_icons(self, self.opts.icons)
+  theme._set_active_icons(self, self.opts.icons, has_visible_reader)
   theme._watch_widths(self, RowEngine._request_paint)
   local visible, changed = self:_refresh_geometry()
   if participant.visible or changed or (#visible > 0 and not self.projection.state_kind) then
     self:_request_paint()
+  end
+end
+
+local function rollback_scratch(self, prior)
+  if self.scratch_bufnr and self.scratch_bufnr ~= prior and not next(self.participants) then
+    if pcall(buf._release_display, self.scratch_bufnr, self) then
+      self.scratch_bufnr = nil
+    else
+      self:_register() -- A vetoed cleanup must remain reachable by close_all.
+    end
   end
 end
 
@@ -2042,6 +2071,7 @@ function RowEngine:attach(ctx)
     visible = false,
     set_right_chrome = ctx._set_right_chrome,
   }
+  local prior = self.scratch_bufnr
   self:_claim(participant, ctx)
   if ctx.winid then
     participant.saved_ready_view = self.ready_views[ctx.winid]
@@ -2064,7 +2094,10 @@ function RowEngine:attach(ctx)
   end)
   if not ok then
     pcall(self._dispose, self, participant, false)
+    rollback_scratch(self, prior)
     error(err, 0)
+  elseif participant.disposed then
+    rollback_scratch(self, prior)
   end
 end
 
@@ -2198,13 +2231,19 @@ function RowEngine:mount(target)
     prev_raw_buf = api.nvim_win_get_buf(winid),
     prev_raw_view = api.nvim_win_call(winid, fn.winsaveview),
   }
-  local created
+  local prior = self.scratch_bufnr
   local ok, err = pcall(function()
-    if not bufnr or (bufnr == self.scratch_bufnr and not api.nvim_buf_is_valid(bufnr)) then
+    if
+      not self.preferred_bufnr
+      and (not bufnr or (bufnr == prior and not api.nvim_buf_is_valid(bufnr)))
+    then
       assert(self.opts.attachment ~= "lent_display", "lent raw mount requires a display buffer")
-      created = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
-      assert(not self.destroyed, "row widget was destroyed during raw mount")
-      self.scratch_bufnr, bufnr = created, created
+      bufnr = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
+      if self.destroyed then
+        buf.destroy(bufnr)
+        error("row widget was destroyed during raw mount")
+      end
+      self.scratch_bufnr = buf._hold_display(bufnr, self, true)
     end
     assert(
       api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.prev_raw_buf,
@@ -2235,15 +2274,7 @@ function RowEngine:mount(target)
   end)
   if not ok then
     pcall(self._dispose, self, participant, true)
-    if created and not next(self.participants) then
-      local rec = buf.record(created)
-      if not rec or not rec.writer_token then
-        pcall(buf.destroy, created)
-      end
-      if self.scratch_bufnr == created and not api.nvim_buf_is_valid(created) then
-        self.scratch_bufnr = nil
-      end
-    end
+    rollback_scratch(self, prior)
     error(err, 0)
   end
 end
@@ -2266,10 +2297,10 @@ function RowEngine:destroy()
   local errors = {}
   attempt(errors, self.detach, self)
   if self.scratch_bufnr then
-    attempt(errors, buf.destroy, self.scratch_bufnr)
-    if not api.nvim_buf_is_valid(self.scratch_bufnr) then
+    attempt(errors, function()
+      buf._release_display(self.scratch_bufnr, self)
       self.scratch_bufnr = nil
-    end
+    end)
   end
   if not self.scratch_bufnr then
     guard.unregister_instance(self.registry_id)

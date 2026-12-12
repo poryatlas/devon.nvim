@@ -619,6 +619,175 @@ function cases.temporary_page_size()
   end, { width = 80, height = 24 })
 end
 
+function cases.ambiguous_page_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, closed in ipairs({ false, true }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({
+          "write",
+          "same",
+          "nested",
+          "throw",
+          "untouched",
+          "empty",
+          "repeat",
+          "next_call",
+          "revisit_host",
+          "resume_inside",
+          "resume_outside",
+          "remove_previous",
+          "mixed",
+        }) do
+          ui.exec(
+            [[
+            local closed,notify,route=...
+            local api,resize=vim.api,require("devon.testing").with_size
+            vim.o.laststatus,vim.o.showtabline=2,0
+            local windows={}
+            for i=1,3 do
+              if i>1 then vim.cmd.tabnew() end
+              windows[i]=api.nvim_get_current_win()
+              vim.o.cmdheight=(route=="mixed" and i==1) and 6 or 4
+            end
+            if closed then
+              vim.cmd.tabclose()
+            elseif route~="mixed" then
+              api.nvim_set_current_win(windows[1])
+            end
+            local host=api.nvim_get_current_win()
+            local target=route=="same" and host or windows[(closed or route=="mixed") and 1 or 2]
+            local previous=vim.fn.tabpagenr("#")
+            if route=="repeat" then debug.sethook(function() end,"l") end
+            local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+            local before,hook=watchers(),debug.gethook()
+            local events=0
+            local id=api.nvim_create_autocmd("VimResized",{callback=function() events=events+1 end})
+            local wrote=false
+            local function write()
+              assert(vim.o.cmdheight==1)
+              vim.o.cmdheight=1
+              wrote=true
+            end
+            local function exercise()
+              if route=="empty" then return end
+              resize(40,3,function()
+                assert(api.nvim_get_current_win()==target)
+                if route=="nested" then resize(44,3,write,{notify=false})
+                elseif route~="untouched" then write() end
+                if route=="revisit_host" then
+                  api.nvim_set_current_win(host)
+                  previous=vim.fn.tabpagenr()
+                  api.nvim_set_current_win(target)
+                end
+                if route=="remove_previous" and not closed then vim.cmd("tabclose 3"); previous=0 end
+                if route=="throw" then error("original error",0) end
+              end,{notify=notify})
+              if route=="repeat" then resize(40,3,write,{notify=notify}) end
+            end
+            local function borrow()
+              api.nvim_win_call(target, function()
+                if route=="resume_inside" then assert(coroutine.resume(coroutine.create(exercise)))
+                else exercise() end
+              end)
+              return vim.o.cmdheight
+            end
+            local ok,err
+            if route=="resume_outside" then ok,err=coroutine.resume(coroutine.create(borrow))
+            elseif route=="next_call" then ok,err=pcall(api.nvim_win_call,target,exercise)
+            else ok,err=pcall(borrow) end
+            local height=route=="next_call" and api.nvim_win_call(host,function() return vim.o.cmdheight end) or vim.o.cmdheight
+            local wanted=host==target and wrote and 1 or 4
+            assert(ok==(route~="throw") and (ok or tostring(err):find("original error",1,true)),err)
+            if route=="resume_outside" then assert(err==wanted,route.." height "..err) end
+            assert(watchers()==before and debug.gethook()==hook)
+            if route=="repeat" then debug.sethook() end
+            assert(previous==vim.fn.tabpagenr("#"),route)
+            api.nvim_del_autocmd(id)
+            assert(events==(notify and route~="empty" and (route=="repeat" and 4 or 2) or 0))
+            assert(api.nvim_get_current_win()==host and vim.o.lines==24 and vim.o.columns==80)
+            local float=require("devon").win.new("float",{height=23,width=15,border="none",enter=false})
+            local actual=api.nvim_win_get_height(assert(float:open()))
+            float:destroy()
+            assert(height==wanted and actual==23-wanted,route.." foreground "..height.." float "..actual)
+            for _,w in ipairs(windows) do
+              if api.nvim_win_is_valid(w) then
+                api.nvim_set_current_win(w)
+                assert(vim.o.cmdheight==(w==target and wrote and 1 or 4),route)
+              end
+            end
+            vim.cmd.tabonly()
+          ]],
+            closed,
+            notify,
+            route
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.previous_page_after_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, route in ipairs({ "control", "close", "empty", "throw", "valid", "borrow" }) do
+      for _, lines in ipairs({ 14, 3, 6 }) do
+        for _, notify in ipairs({ false, true }) do
+          ui.exec(
+            [[
+            local route,lines,notify=...
+            local api,resize=vim.api,require("devon.testing").with_size
+            vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+            local a=api.nvim_get_current_win()
+            vim.cmd.tabnew()
+            vim.o.cmdheight=4
+            local b=api.nvim_get_current_win()
+            local valid=route=="valid"
+            if not valid then
+              vim.cmd.tabnew()
+              vim.o.cmdheight=4
+              if route~="close" and route~="throw" then vim.cmd.tabclose() end
+            end
+            if lines==6 then
+              vim.o.showtabline=1
+              vim.wo[b].winbar="Title"
+            end
+            local count=0
+            local observer=api.nvim_create_autocmd("VimResized",{callback=function() count=count+1 end})
+            local function body()
+              if route=="close" or route=="throw" then vim.cmd.tabclose() end
+              if route=="borrow" then vim.o.cmdheight=1 end
+              if route=="throw" then error("body error",0) end
+            end
+            local function run() resize(40,lines,body,{notify=notify}) end
+            if route=="borrow" then api.nvim_win_call(a,run)
+            elseif route~="control" then
+              local ok,err=pcall(run)
+              assert(ok==(route~="throw") and (ok or err=="body error"),err)
+            end
+            api.nvim_del_autocmd(observer)
+            assert(count==(notify and route~="control" and 2 or 0))
+            assert(#api.nvim_list_tabpages()==2 and #api.nvim_list_wins()==2)
+            assert(api.nvim_get_current_win()==b and vim.o.cmdheight==4)
+            local previous=vim.fn.tabpagenr("#")
+            local moved=pcall(vim.cmd,"tabnext #")
+            assert(previous==(valid and 1 or 0) and moved==valid and
+              api.nvim_get_current_win()==(valid and a or b),route.." #="..previous)
+            api.nvim_set_current_win(a)
+            assert(vim.o.cmdheight==(route=="borrow" and 1 or 4))
+            vim.cmd.tabonly()
+          ]],
+            route,
+            lines,
+            notify
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.attached_clamped_pages()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)

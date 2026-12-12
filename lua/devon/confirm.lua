@@ -136,6 +136,11 @@ end
 -- An error in a query, event or cleanup must not prevent the remaining steps.
 function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
+  -- Cleanup and authorization can both reenter the host. A later callback
+  -- showing the owner again cannot renew this request.
+  if self.phase ~= "closed" and not vim.in_fast_event() and not visible(self.opts.owner_win) then
+    self.cancel_requested = true
+  end
   if not ok and not self.failure then
     self.failure = { err = value }
     if self.batch and not self.batch.failure then
@@ -351,13 +356,16 @@ function Confirm:_settle(accepted)
     return
   end
   self.phase = "finishing"
-  local owns_buffer = self:_visible()
-  local focused = owns_buffer and api.nvim_get_current_win() == self.winid
+  local was_visible = self:_visible()
+  local focused = api.nvim_get_current_win() == self.winid and self:_owns_buffer()
   self:_dispose_ui()
   local origin = self.origin
   if
     origin.insert
     and api.nvim_get_current_win() == origin.winid
+    and api.nvim_get_current_tabpage() == origin.tabpage
+    and api.nvim_get_current_buf() == origin.bufnr
+    and visible(origin.winid)
     and (focused or (external and self.native_focus))
   then
     self:_attempt(vim.cmd.startinsert)
@@ -365,7 +373,7 @@ function Confirm:_settle(accepted)
   -- Both sources remain subscribed through the last reentrant query. Only
   -- internal operations may run between this decision and the first event.
   local confirmed = accepted ~= nil
-    and owns_buffer
+    and was_visible
     and self:_authorized()
     and not self.failure
     and accepted == self.requested_presentation
@@ -503,7 +511,12 @@ function Confirm:_watch()
     group = self.augroup,
     callback = function()
       if self.phase == "open" and not self:_visible() then
-        self:cancel()
+        -- Invalidate now, then let startinsert take effect outside SafeState.
+        self.cancel_requested = true
+        vim.schedule(function()
+          self:_finish()
+        end)
+        return true
       end
     end,
   })
@@ -541,7 +554,12 @@ function M.open(opts, done)
   local events = guard._modal_events({ "select", "confirm", "cancel", "close" }, done)
   local self = setmetatable({
     phase = "opening",
-    origin = { winid = api.nvim_get_current_win(), insert = fn.mode() == "i" },
+    origin = {
+      winid = api.nvim_get_current_win(),
+      tabpage = api.nvim_get_current_tabpage(),
+      bufnr = api.nvim_get_current_buf(),
+      insert = fn.mode() == "i",
+    },
     token = opts.cancel_on,
     binding = opts.bind and vim.tbl_extend("force", {}, opts.bind),
     choice = "cancel",

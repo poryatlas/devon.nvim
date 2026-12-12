@@ -19,6 +19,11 @@ function Prompt:_active()
   return self.phase == "open" or self.phase == "commit_requested"
 end
 
+-- A hidden window cannot submit, but it may still own Insert mode.
+function Prompt:_has_input()
+  return api.nvim_get_current_win() == self.winid and api.nvim_get_current_buf() == self.bufnr
+end
+
 function Prompt:_owns_buffer()
   return self.winid ~= nil
     and visible(self.winid)
@@ -138,6 +143,7 @@ function Prompt:_restore_origin(owned_focus, restored)
     origin.insert
     and api.nvim_get_current_tabpage() == origin.tabpage
     and api.nvim_get_current_win() == origin.winid
+    and api.nvim_get_current_buf() == origin.bufnr
     and visible(origin.winid)
   then
     vim.cmd.startinsert()
@@ -160,7 +166,7 @@ function Prompt:_settle()
   end
   self.phase = "settling"
   local owns_buffer = self:_owns_buffer()
-  local focused = owns_buffer and api.nvim_get_current_win() == self.winid
+  local focused = self:_has_input()
   local value = self.pending_value
   self.pending_value, self.last_change = nil, nil
   if
@@ -191,7 +197,10 @@ function Prompt:_settle()
     buf.destroy(self.bufnr)
   end
 
-  self:_restore_origin(focused or self.native_focus, restored)
+  local returned_hidden_pane = self.lease
+    and self.lease.hidden_at_release
+    and api.nvim_get_current_buf() == self.lease.orig_bufnr
+  self:_restore_origin(focused or self.native_focus, restored or returned_hidden_pane)
   -- Host callbacks during release, teardown or focus restoration can close the owner.
   if value ~= nil and self.owner_win and not visible(self.owner_win) then
     value = nil
@@ -233,7 +242,7 @@ function Prompt:_begin_finish(value)
   self.phase = "finishing"
   self.pending_value = value
   local current = api.nvim_get_current_win()
-  local leaving_prompt = current == self.winid and self:_owns_buffer()
+  local leaving_prompt = self:_has_input()
   local leaving_closed_prompt = external
     and self.native_focus
     and current == self.origin.winid
@@ -339,6 +348,10 @@ function Prompt:_request_commit()
   if self.phase ~= "open" or self.cancel_requested or api.nvim_get_current_win() ~= self.winid then
     return ""
   end
+  if not self:_owns_buffer() or (self.owner_win and not visible(self.owner_win)) then
+    self:cancel()
+    return ""
+  end
   if fn.pumvisible() ~= 0 then
     return fn.complete_info({ "selected" }).selected == -1 and "<C-e>" or "<C-y>"
   end
@@ -386,6 +399,7 @@ function Prompt:_watch()
           -- Keep the last live snapshot for a close that suppresses WinClosed.
           self.pane_close_focus = win._close_focus_snapshot(self.winid)
         elseif ev.event == "SafeState" then
+          self.cancel_requested = true
           -- WinClosed and BufWinLeave can both be suppressed by a non-nested
           -- host event. Release outside this autocmd so pane rebinds can run.
           vim.schedule(function()
@@ -394,6 +408,15 @@ function Prompt:_watch()
             end
           end)
           return true
+        end
+      end,
+    })
+  else
+    api.nvim_create_autocmd("SafeState", {
+      group = group,
+      callback = function()
+        if self:_active() and (not self:_owns_buffer() or not visible(self.owner_win)) then
+          self:cancel()
         end
       end,
     })
@@ -496,6 +519,7 @@ function M.open(opts, done)
     phase = "opening",
     origin = {
       winid = api.nvim_get_current_win(),
+      bufnr = api.nvim_get_current_buf(),
       tabpage = api.nvim_get_current_tabpage(),
       insert = fn.mode() == "i",
     },

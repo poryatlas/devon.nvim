@@ -355,14 +355,31 @@ local function close_all_cancels_first_flush()
     local closed_lent = Log.new({ client = client, bufnr = lent, flush_ms = 0 })
     local closed_owned = Log.new({ client = client, flush_ms = 0 })
     local live = Log.new({ client = "survivor", bufnr = survivor, flush_ms = 0 })
+    local partial = {}
+    for _, prefix in ipairs({ "beg", "\228", "\27[", "\r" }) do
+      partial[#partial + 1] = {
+        prefix = prefix,
+        lent = Log.new({ client = client, bufnr = lent, flush_ms = 0 }),
+        owned = Log.new({ client = client, flush_ms = 0 }),
+      }
+    end
     local allocations, tick = 0, api.nvim_buf_get_changedtick(lent)
     local function append()
       closed_owned:append("unwanted scratch\n")
       closed_lent:append("unwanted write\n")
       live:append("visible output\n")
+      for _, item in ipairs(partial) do
+        item.lent:append(item.prefix)
+        item.owned:append(item.prefix)
+        assert(not item.owned.flush_pending and not item.owned.timer and not item.owned.state.bufnr)
+      end
     end
     local function close()
       devon.close_all({ client = client })
+      for _, item in ipairs(partial) do
+        item.lent:append("end\n")
+        item.owned:append("end\n")
+      end
     end
     patch(api, "nvim_create_buf", function(original)
       return function(...)
@@ -384,6 +401,13 @@ local function close_all_cancels_first_flush()
       expect_lines(live, { "visible output" })
       checkpoint()
     end)
+    for _, item in ipairs(partial) do
+      assert(
+        item.lent.state.destroyed and item.owned.state.destroyed,
+        "partial stream survived close"
+      )
+      assert(not item.owned.state.bufnr)
+    end
     expect({ "caller text" }, lines(lent), "closing before the first flush preserves caller text")
     expect(tick, api.nvim_buf_get_changedtick(lent), "the closed client performs zero writes")
     expect(0, allocations, "the first queued flush cannot allocate after client teardown")
@@ -1029,6 +1053,39 @@ local function borrowed_mount_refusal()
   api.nvim_buf_delete(bufnr, { force = true })
 end
 
+local function shared_scratch_lifetime()
+  for _, first in ipairs({ "creator", "successor" }) do
+    local log = Log.new({ client = "creator", flush_ms = 0 })
+    log:append("old\n")
+    expect_lines(log, { "old" })
+    local b = log:bufnr()
+    log:detach()
+    local original = api.nvim_get_current_buf()
+    local w = window(original, 0)
+    local next_log = Log.new({ client = "successor", bufnr = b, flush_ms = 0 })
+    next_log:mount(w)
+    next_log:append("new\n")
+    expect_lines(next_log, { "new" })
+    local token = assert(buf.record(b).writer_token)
+    devon.close_all({ client = first })
+    assert(
+      api.nvim_win_is_valid(w) and api.nvim_buf_is_valid(b),
+      "other client retains its scratch"
+    )
+    if first == "creator" then
+      log:destroy()
+      assert(rawequal(token, buf.record(b).writer_token))
+      expect(b, api.nvim_win_get_buf(w), "successor still visible")
+      next_log:append("later\n")
+      expect_lines(next_log, { "new", "later" })
+    end
+    devon.close_all({ client = first == "creator" and "successor" or "creator" })
+    expect(original, api.nvim_win_get_buf(w), "restore window before releasing last scratch owner")
+    assert(not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
 local function pane_and_raw_window_lifecycle()
   local layout = devon.layout.new({ panes = { { name = "log" } } })
   local pane = layout:pane("log")
@@ -1274,6 +1331,7 @@ first_lent_projection_with_queue_evictions()
 first_lent_projection_after_multiple_flushes()
 lent_undo()
 borrowed_mount_refusal()
+shared_scratch_lifetime()
 pane_and_raw_window_lifecycle()
 raw_log_releases_closed_windows_without_winclosed()
 one_shot_and_late_append()

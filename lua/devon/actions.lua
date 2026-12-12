@@ -180,33 +180,6 @@ local function subscriber(slot, winid)
   return slot.subscribers[0]
 end
 
-local function dispatch(bufnr, slot)
-  local winid = api.nvim_get_current_win()
-  local entry = subscriber(slot, winid)
-  local spec = entry and entry.spec_by_slot[slot]
-  local run = spec and (spec.run or spec.fn)
-  if not run then
-    return
-  end
-
-  local row = api.nvim_win_get_cursor(winid)[1]
-  local count = vim.v.count
-  local source, widget = entry.source, entry.widget
-  if not source and widget and widget.selection_source then
-    source = widget:selection_source()
-  end
-  run({
-    id = source and source.id_at and source.id_at(row),
-    item = source and source.item_at and source.item_at(row),
-    count = count,
-    pane = entry.pane,
-    bufnr = bufnr,
-    winid = winid,
-    widget = widget,
-    layout = entry.layout,
-  })
-end
-
 local function local_mapping(key, mode)
   local mapping = vim.fn.maparg(key, mode, false, true)
   return mapping.buffer == 1 and mapping or nil
@@ -262,7 +235,7 @@ end
 -- while the guard was active. Never replay a saved peer or a sibling mode.
 local function input_priority(bufnr, mode, slot)
   local saved = slot.ownership.saved
-  if not saved or (mode ~= "i" and mode ~= "c") or slot.ownership.alternate then
+  if not saved then
     return
   end
   local key, prior = saved.lhsraw, slot.before_split
@@ -274,7 +247,11 @@ local function input_priority(bufnr, mode, slot)
         break
       end
       before = false
-    elseif (before or prior[lhs]) and lhs:sub(1, 1) == key:sub(1, 1) then
+    elseif
+      map.callback ~= slot.dispatcher
+      and (before or prior[lhs])
+      and lhs:sub(1, 1) == key:sub(1, 1)
+    then
       if map.nowait == 1 and key:sub(1, #lhs) == lhs and (not prefix or #lhs < #prefix) then
         prefix = lhs
       elseif not prefix and saved.nowait == 1 and lhs:sub(1, #key) == key then
@@ -288,10 +265,8 @@ local function input_priority(bufnr, mode, slot)
     for i = #higher, 1, -1 do
       local map = higher[i]
       if map.lhsraw:sub(1, #prefix) == prefix then
-        -- Paired control keys must remain individually owned.
-        if map.lhsrawalt or map.lhsraw:find("[%c\128]") then
-          return
-        end
+        -- Use the live dictionary, including only aliases still paired
+        -- by Neovim. A separately rebound control key has its own entry.
         restore[#restore + 1] = map
       end
     end
@@ -309,6 +284,8 @@ local function restore_mapping(bufnr, mode, slot)
     if not owns_key then
       slot.ownership.replaced = true
     end
+    local priority = owns_key and input_priority(bufnr, mode, slot)
+    local paired_key
     local alias = slot.alias
     if alias then
       local live_alias = local_mapping(alias.key, mode)
@@ -316,38 +293,33 @@ local function restore_mapping(bufnr, mode, slot)
       if not owns_alias then
         slot.ownership.replaced = true
       end
+      local paired = owns_key
+        and owns_alias
+        and slot.ownership.saved
+        and alias.primary
+        and alias.primary.lhsraw == slot.ownership.saved.lhsraw
       if owns_key then
-        local paired = owns_alias
-          and slot.ownership.saved
-          and alias.primary
-          and alias.primary.lhsraw == slot.ownership.saved.lhsraw
         restore_key(bufnr, mode, slot.key, slot.ownership.saved, paired)
-        if paired then
-          return
-        end
       end
-      if owns_alias then
+      if owns_alias and not paired then
         restore_key(bufnr, mode, alias.key, alias.saved)
       end
-      return
-    end
-    if not owns_key then
-      return
-    end
-    local primary = slot.saved_primary
-    if primary then
-      local key = key_notation(primary.lhsraw)
-      if same_mapping(local_mapping(key, mode), primary) then
+    elseif owns_key then
+      local primary = slot.saved_primary
+      local key = primary and key_notation(primary.lhsraw)
+      if key and same_mapping(local_mapping(key, mode), primary) then
         restore_key(bufnr, mode, slot.key)
         restore_key(bufnr, mode, key, primary, true)
-        return
+        paired_key = primary.lhsraw
+      else
+        restore_key(bufnr, mode, slot.key, slot.ownership.saved)
       end
     end
-    local priority = input_priority(bufnr, mode, slot)
-    restore_key(bufnr, mode, slot.key, slot.ownership.saved)
     if priority then
       for _, map in ipairs(priority) do
-        vim.fn.mapset(mode, false, map)
+        if map.lhsraw ~= paired_key then
+          vim.fn.mapset(mode, false, map)
+        end
       end
     end
   end)
@@ -400,16 +372,56 @@ function M._dispatch(generation)
   end
   local pending = slot.pending
   slot.pending = nil
-  local winid = api.nvim_get_current_win()
-  if
-    pending
-    and pending.winid == winid
-    and api.nvim_get_current_buf() == slot.bufnr
-    and subscriber(slot, winid) == pending.entry
-    and (local_mapping(slot.key, slot.mode) or {}).callback == slot.dispatcher
-  then
-    dispatch(slot.bufnr, slot)
+  if not pending then
+    return
   end
+  local winid, entry, bufnr = pending.winid, pending.entry, slot.bufnr
+  local function current()
+    return slot.generation == generation
+      and api.nvim_get_current_win() == winid
+      and api.nvim_get_current_buf() == bufnr
+      and subscriber(slot, winid) == entry
+      and (local_mapping(slot.key, slot.mode) or {}).callback == slot.dispatcher
+  end
+
+  local spec = entry.spec_by_slot[slot]
+  local run = spec and (spec.run or spec.fn)
+  if not run or not current() then
+    return
+  end
+  -- Selection providers are host code. Each read can invalidate this
+  -- dispatch, even if a successor immediately installs the same key.
+  local row, count = api.nvim_win_get_cursor(winid)[1], vim.v.count
+  local source, widget = entry.source, entry.widget
+  if not source and widget and widget.selection_source then
+    source = widget:selection_source()
+    if not current() then
+      return
+    end
+  end
+  local id, item
+  if source and source.id_at then
+    id = source.id_at(row)
+    if not current() then
+      return
+    end
+  end
+  if source and source.item_at then
+    item = source.item_at(row)
+    if not current() then
+      return
+    end
+  end
+  run({
+    id = id,
+    item = item,
+    count = count,
+    pane = entry.pane,
+    bufnr = bufnr,
+    winid = winid,
+    widget = widget,
+    layout = entry.layout,
+  })
 end
 
 local ignore = api.nvim_replace_termcodes("<Ignore>", true, true, true)
@@ -427,20 +439,19 @@ local function activate(bufnr, mode, slot)
     return
   end
 
-  -- Replacing one half of :map! puts it at the front. Remember which
+  -- Splitting a combined mapping puts one mode at the front. Remember which
   -- keys preceded it before the split, without retaining their callbacks.
   slot.before_split = nil
+  local saved = slot.saved_primary or slot.ownership.saved
   if
-    (mode == "i" or mode == "c")
-    and slot.ownership.saved
-    and local_mapping(slot.key, mode).mode == "!"
+    saved and (slot.saved_primary or local_mapping(slot.key, mode).mode_bits ~= mode_bits[mode])
   then
     slot.before_split = {}
     for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, mode)) do
-      if map.lhsraw == slot.lhs then
+      if map.lhsraw == saved.lhsraw or map.lhsrawalt == saved.lhsraw then
         break
       end
-      if map.lhsraw:sub(1, 1) == slot.lhs:sub(1, 1) then
+      if map.lhsraw:sub(1, 1) == saved.lhsraw:sub(1, 1) then
         slot.before_split[map.lhsraw] = true
       end
     end
@@ -709,6 +720,9 @@ local function watch_focus()
     "WinEnter",
     "BufEnter",
     "BufAdd",
+    "BufUnload",
+    "BufDelete",
+    "BufWipeout",
     "WinClosed",
     "User",
     "OptionSet",
@@ -723,7 +737,16 @@ local function watch_focus()
       if name == "User" or name == "WinClosed" then
         -- These events also require the deferred lifetime check below.
         prepare_input()
-      elseif name == "OptionSet" or name == "ModeChanged" or name == "BufAdd" then
+      elseif
+        name == "OptionSet"
+        or name == "ModeChanged"
+        or name == "BufAdd"
+        or name == "BufDelete"
+        or name == "BufUnload"
+        or name == "BufWipeout"
+      then
+        -- Even the lifecycle of an unrelated buffer may redirect the next
+        -- key. Leave mappings untouched until the event actually starts.
         if not prepare_input() then
           return
         end

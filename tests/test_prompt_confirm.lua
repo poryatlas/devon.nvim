@@ -1755,6 +1755,79 @@ function cases.prompt_enter_without_more_input()
   end)
 end
 
+function cases.prompt_hidden_input()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      for _, route in ipairs({ "enter", "reshow", "insert", "redirect" }) do
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          host, results = api.nvim_get_current_win(), {}
+          api.nvim_buf_set_lines(0, 0, -1, false, {"line1","line2"})
+          api.nvim_win_set_cursor(host,{1,0})
+          if ... then
+            form = d.layout.new({mode="float", panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+        ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", [[return {vim.fn.mode()=="i"}]])
+        end
+        ui.exec([[
+          input=d.prompt({default="draft",pane=form and form:pane("entry")},function(v)
+            results[#results+1]=tostring(v)
+          end)
+          id=api.nvim_get_current_win()
+        ]])
+        ui.eventually("prompt ready", [[return {vim.fn.mode()=="i"}]])
+        ui.exec(
+          [[
+          api.nvim_win_set_config(id,{hide=true})
+          assert(api.nvim_get_current_win()==id)
+          if ... then
+            other=api.nvim_open_win(api.nvim_win_get_buf(host),true,{split="right",win=host})
+          end
+        ]],
+          route == "redirect"
+        )
+        if route == "enter" then
+          ui.input("<CR>")
+        elseif route == "reshow" then
+          ui.input("j")
+          vim.wait(80)
+          ui.exec(
+            [[if api.nvim_win_is_valid(id) then api.nvim_win_set_config(id,{hide=false}) end]]
+          )
+        end
+        local mode = (route == "insert" or route == "redirect") and "i" or "n"
+        ui.eventually(
+          "cancel hidden prompt " .. route,
+          [[
+          return {#results>0 and vim.fn.mode()==...,results,vim.fn.mode()}
+        ]],
+          mode
+        )
+        expect({ "nil" }, ui.exec("return results"), route)
+        if route == "enter" then
+          ui.input("j")
+          ui.eventually("native j", [[return {vim.fn.line(".")==2 and vim.fn.getline(1)=="line1"}]])
+        end
+        ui.exec([[
+          assert(api.nvim_get_current_win()==(other or host),vim.inspect({host,id,other,api.nvim_get_current_win(),form~=nil}))
+          if other then api.nvim_win_close(other,true); other=nil end
+          if form then form:destroy(); form=nil end
+        ]])
+        ui.input("<Esc>")
+        ui.eventually("host normal", [[return {vim.fn.mode()=="n"}]])
+      end
+    end
+  end)
+end
+
 function cases.prompt_commit_lifetime()
   attached(function(ui)
     ui.exec([[
@@ -2435,9 +2508,70 @@ function cases.confirm_failed_construction_releases_early_subscriptions()
   rows:destroy()
 end
 
+function cases.confirm_hidden_input()
+  for _, route in ipairs({ "cancel", "dialog", "owner", "redirect", "replace", "close" }) do
+    attached(function(ui)
+      ui.exec([[
+        api=vim.api
+        api.nvim_set_current_line("line1")
+        origin=api.nvim_get_current_win()
+        owner=api.nvim_open_win(0,false,{relative="editor",row=0,col=0,
+          width=24,height=6,border="none"})
+      ]])
+      ui.input("i")
+      ui.eventually("original insert", [[return {vim.fn.mode()=="i"}]])
+      ui.exec([[
+        results={}
+        dialog=require("devon").confirm({title="Approve?",owner_win=owner},function(v)
+          results[#results+1]=v
+        end)
+        id=api.nvim_get_current_win()
+      ]])
+      ui.eventually("confirm normal", [[return {vim.fn.mode()=="n"}]])
+      if route == "cancel" then
+        ui.input("q")
+      else
+        ui.exec(
+          [[
+          local route=...
+          if route=="redirect" or route=="close" then
+            other=api.nvim_open_win(api.nvim_win_get_buf(origin),false,{split="right",win=origin})
+            if route=="close" then api.nvim_win_close(origin,true)
+            else api.nvim_set_current_win(other) end
+          elseif route=="replace" then
+            api.nvim_win_set_buf(origin,api.nvim_create_buf(false,true))
+          end
+          api.nvim_win_set_config(route=="owner" and owner or id,{hide=true})
+        ]],
+          route
+        )
+      end
+      ui.eventually("cancel " .. route, [[return {#results>0}]])
+      expect({ false }, ui.exec("return results"), route)
+      local restore = route == "cancel" or route == "dialog" or route == "owner"
+      expect(restore and "i" or "n", ui.exec("return vim.fn.mode()"), route)
+      if restore then
+        ui.input("x")
+        ui.eventually("preserve insert", [[return {vim.fn.getline(1)=="xline1"}]])
+      else
+        assert(ui.exec("return not other or api.nvim_get_current_win()==other"))
+      end
+    end)
+  end
+end
+
 function cases.confirm_native_visibility()
   attached(function(ui)
-    for _, route in ipairs({ "dialog", "selected", "owner", "query", "closed", "visible" }) do
+    for _, route in ipairs({
+      "dialog",
+      "selected",
+      "owner",
+      "query",
+      "reshow",
+      "cleanup",
+      "closed",
+      "visible",
+    }) do
       ui.exec(
         [[
         local api, route = vim.api, ...
@@ -2450,18 +2584,37 @@ function cases.confirm_native_visibility()
         local token = {
           on_cancel = function() return function() report("release") end end,
           is_cancelled = function()
-            if route == "query" and dialog and dialog.phase == "finishing" then hide(owner) end
+            if dialog and dialog.phase == "finishing" then
+              if route == "query" then hide(owner) end
+              if route == "reshow" then api.nvim_win_set_config(owner, {hide=false}) end
+            end
             return false
           end,
         }
         dialog = nil
-        dialog = require("devon").confirm({title="Approve?", owner_win=owner, cancel_on=token},
+        local source = {
+          _membership = function()
+            if dialog and dialog.phase == "finishing" then
+              if route == "reshow" then hide(owner) end
+              if route == "cleanup" then api.nvim_win_set_config(owner, {hide=false}) end
+            end
+            return true, true
+          end,
+          _on_model_change = function() return function() report("unbound") end end,
+        }
+        dialog = require("devon").confirm({title="Approve?", owner_win=owner, cancel_on=token,
+          bind={widget=source, id="x"}},
           function(value) report("done " .. tostring(value)) end)
         local id = api.nvim_get_current_win()
         dialog:on("cancel", function() report("cancel") end)
         dialog:on("confirm", function() report("confirm") end)
         dialog:on("close", function(value) report("close " .. tostring(value)) end)
         dialog:on("select", function() if route == "selected" then hide(id) end end)
+        if route == "cleanup" then
+          api.nvim_create_autocmd("WinClosed", {
+            pattern=tostring(id), once=true, callback=function() hide(owner) end,
+          })
+        end
         if route == "dialog" then hide(id); assert(api.nvim_get_current_win() == id) end
         if route == "owner" then hide(owner) end
         if route == "closed" then api.nvim_win_close(owner, true) end
@@ -2483,6 +2636,7 @@ function cases.confirm_native_visibility()
         "close " .. tostring(yes),
         "done " .. tostring(yes),
         "release",
+        "unbound",
       }, ui.exec("return cleanup()"), route)
     end
   end)

@@ -245,6 +245,58 @@ do
   assert(vim.deep_equal(direct, warnings()), "keep the other live source")
   other:destroy()
   assert(#warnings() == 0, "destroyed logs")
+  for _, kind in ipairs({ "table", "tree" }) do
+    local display = devon[kind].new({
+      icons = "unicode",
+      columns = kind == "table" and { { id = "label", title = "Label" } } or nil,
+    })
+    local function mount(row)
+      local win = api.nvim_open_win(0, false, {
+        relative = "editor",
+        row = row,
+        col = 0,
+        width = 18,
+        height = 5,
+        border = "none",
+      })
+      display:mount(win)
+      return win
+    end
+    local a, b = mount(0), mount(6)
+    local target = api.nvim_win_get_buf(a)
+    display:set_state("loading", "abc")
+    assert(vim.wait(500, function()
+      return api.nvim_buf_get_lines(target, 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+    end))
+    assert(vim.deep_equal(direct, warnings()))
+    api.nvim_win_set_config(a, { hide = true })
+    assert(vim.deep_equal(direct, warnings()), "second reader")
+    api.nvim_win_set_config(b, { hide = true })
+    api.nvim_exec_autocmds("SafeState", {})
+    assert(#warnings() == 0, kind .. " hidden readers")
+    api.nvim_win_set_config(b, { hide = false })
+    local before = api.nvim_buf_get_changedtick(target)
+    assert(vim.deep_equal(direct, warnings()) and vim.deep_equal(direct, warnings()))
+    assert(api.nvim_buf_get_changedtick(target) == before)
+    api.nvim_win_set_buf(b, api.nvim_get_current_buf())
+    assert(#warnings() == 0, kind .. " replaced reader")
+    api.nvim_win_set_config(a, { hide = false })
+    local independent = loading()
+    local live = reader(independent)
+    assert(vim.wait(500, function()
+      return api.nvim_buf_get_lines(independent:bufnr(), 0, 1, false)[1]:find("... abc", 1, true)
+        ~= nil
+    end))
+    display:destroy()
+    assert(vim.deep_equal(direct, warnings()), "independent reader")
+    independent:destroy()
+    assert(#warnings() == 0, kind .. " destroyed")
+    for _, win in ipairs({ a, b, live }) do
+      if api.nvim_win_is_valid(win) then
+        api.nvim_win_close(win, true)
+      end
+    end
+  end
   for _, winid in ipairs({ id, other_id }) do
     if api.nvim_win_is_valid(winid) then
       api.nvim_win_close(winid, true)

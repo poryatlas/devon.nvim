@@ -1719,6 +1719,71 @@ function cases.tree_rechecks_tab_after_formatting()
   widget:destroy()
 end
 
+function cases.aborted_scratch_adoption()
+  for _, route in ipairs({ "dispose", "throw", "writer" }) do
+    local creator = devon.log.new({ client = "old" })
+    local b = creator:bufnr()
+    creator:detach()
+    if route == "writer" then
+      local token = buf.attach(b, "owned_display", { ns = api.nvim_create_namespace("") })
+      expect_error(function()
+        devon.close_all({ client = "old" })
+      end, "writer")
+      assert(rawequal(buf.record(b).writer_token, token))
+      buf.detach(b, token)
+    else
+      local tree = devon.tree.new({ client = "new", bufnr = b })
+      local ok = pcall(tree.attach, tree, {
+        bufnr = b,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if route == "throw" then
+            error("veto")
+          end
+          dispose()
+        end,
+      })
+      assert(ok == (route == "dispose"))
+    end
+    devon.close_all({ client = "old" })
+    devon.close_all({ client = "new" })
+    assert(not api.nvim_buf_is_valid(b), route)
+  end
+end
+
+function cases.shared_scratch_lifetime()
+  for _, kind in ipairs({ "table", "tree" }) do
+    local function make(client, b)
+      return devon[kind].new({
+        client = client,
+        bufnr = b,
+        show_header = false,
+        columns = kind == "table" and { { id = "label", title = "Label" } } or nil,
+      })
+    end
+    local host = api.nvim_get_current_buf()
+    local w = window(host, 40, 0)
+    local old = make("old")
+    old:mount(w)
+    local b = api.nvim_win_get_buf(w)
+    old:detach()
+    local new = make("new", b)
+    new:mount(w)
+    local writer = assert(buf.record(b).writer_token)
+    devon.close_all({ client = "old" })
+    old:destroy()
+    assert(api.nvim_buf_is_valid(b) and api.nvim_win_is_valid(w), kind)
+    assert(rawequal(writer, buf.record(b).writer_token))
+    new:render({ { id = "next", label = "Next", cells = { label = "Next" } } })
+    drain(new)
+    expect("next", new:current_id(w), "successor still paints")
+    devon.close_all({ client = "new" })
+    expect(host, api.nvim_win_get_buf(w), "restore original window")
+    assert(not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
 function cases.raw_mount_restores_view_and_owned_chrome()
   local original = caller_buffer({ "first", "second", "third", "fourth" })
   local winid = window(

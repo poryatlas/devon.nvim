@@ -140,6 +140,95 @@ function testing.count_autocmds(opts)
   return #api.nvim_get_autocmds(opts or {})
 end
 
+-- 0.12 has no setter for an absent alternate tab. A silent round trip
+-- through a second view of the same buffer, closing only that new tab,
+-- lets Neovim invalidate # without creating a buffer or firing events.
+local function clear_alternate()
+  if vim.fn.tabpagenr("#") == 0 then
+    return
+  end
+  local current, before = api.nvim_get_current_tabpage(), api.nvim_list_tabpages()
+  local height, rows = vim.o.cmdheight, vim.o.lines
+  -- Reserve room for the smallest window, tabline, winbar and statusline.
+  local small = rows <= height + math.max(1, vim.o.winminheight) + 3
+  if small then
+    vim.cmd("noautocmd set " .. (height > 0 and "cmdheight=0" or "lines=" .. (rows + 1)))
+  end
+  local ok, err = pcall(vim.cmd, "noautocmd keepalt tab split")
+  -- Even E36 can occur after the temporary tab has been allocated.
+  local temporary = api.nvim_get_current_tabpage()
+  if not vim.tbl_contains(before, temporary) then
+    vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(current))
+    vim.cmd("noautocmd tabclose " .. api.nvim_tabpage_get_number(temporary))
+  end
+  if small then
+    vim.cmd("noautocmd set " .. (height > 0 and "cmdheight=" .. height or "lines=" .. rows))
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+-- Neovim runs win_call callbacks on the main Lua thread. If a coroutine
+-- resumes inside the callback, luaeval sees the main stack. Conversely,
+-- a coroutine making the call is suspended at win_call while we run.
+local function win_call_thread()
+  if not require("devon.style")._can_sample_height() then
+    return true, coroutine.running()
+  end
+  if coroutine.running() then
+    return not vim.fn.luaeval("require('devon.style')._can_sample_height()"), nil
+  end
+  local level = 2
+  while true do
+    local frame = debug.getinfo(level, "f")
+    if not frame then
+      return false
+    end
+    if frame.func == coroutine.resume then
+      local _, thread = debug.getlocal(level, 1)
+      local top = type(thread) == "thread" and debug.getinfo(thread, 0, "f")
+      if top and top.func == api.nvim_win_call then
+        return true, thread
+      end
+    end
+    level = level + 1
+  end
+end
+
+-- In 0.12 win_call changes the current tab pointer but not the shared
+-- cmdheight. Equal heights can make a cross-tab call indistinguishable
+-- from a same-tab call. Only the caller's real tab resolves that ambiguity.
+-- Observe the return before its first API read, including on a thrown error.
+local function reload_after_call(entered, pages, thread)
+  local can_sample = require("devon.style")._can_sample_height
+  local hook, mask, count = debug.gethook()
+  if hook and type(hook) ~= "function" then
+    return -- Never replace an external debugger's native hook.
+  end
+  debug.sethook(function(event, line)
+    -- A new win_call can itself be the next API call. Ignore the hook
+    -- and, on entry, the callee whose body has not yet begun.
+    if
+      coroutine.running() == thread
+      and not vim.in_fast_event()
+      and can_sample(event == "call" and 2 or 1)
+    then
+      debug.sethook(hook, mask, count)
+      local actual = api.nvim_get_current_tabpage()
+      local target = pages[actual] and pages[actual].target
+      if actual ~= entered and target and vim.o.cmdheight ~= target then
+        -- # can now name the foreground itself. A tab round trip would
+        -- either do nothing or change the caller's navigation history.
+        vim.cmd("noautocmd set cmdheight=" .. target)
+      end
+    end
+    if hook and (event == "count" or mask:find(event:sub(1, 1), 1, true)) then
+      return hook(event, line)
+    end
+  end, "cr" .. mask, count)
+end
+
 ---@param cols integer
 ---@param lines integer
 ---@param fn function
@@ -190,6 +279,9 @@ function testing.with_size(cols, lines, fn, opts)
         vim.cmd("noautocmd tabnext " .. previous)
       end
       select_tab(current)
+      if previous == 0 then
+        clear_alternate()
+      end
     end
     if not ok then
       error(err, 0)
@@ -204,16 +296,23 @@ function testing.with_size(cols, lines, fn, opts)
   -- page. Only the round trip above has loaded the entered page's value.
   -- Equal heights hide the switch. In a win_call the alternate tab can
   -- still name the entered tab, which cannot be the actual foreground.
+  local in_call, thread
+  if visit and #tabs > 1 then
+    in_call, thread = win_call_thread()
+  end
   local borrowed = visit
-    and (
-      vim.o.cmdheight ~= foreground_height
-      or (previous == entered and not require("devon.style")._can_sample_height())
-    )
+    and (vim.o.cmdheight ~= foreground_height or (previous == entered and in_call))
   if borrowed then
     pages[entered].original = vim.o.cmdheight
   end
   local function restore_foreground()
-    if not borrowed or api.nvim_get_current_tabpage() ~= entered then
+    if not visit or api.nvim_get_current_tabpage() ~= entered then
+      return
+    end
+    if not borrowed then
+      if (#tabs > 2 or not previous) and vim.o.cmdheight ~= foreground_height and in_call then
+        reload_after_call(entered, pages, thread)
+      end
       return
     end
     -- win_call restores the window, but leaves the shared option loaded.
@@ -221,6 +320,7 @@ function testing.with_size(cols, lines, fn, opts)
     for _, tab in ipairs(tabs) do
       if
         tab ~= entered
+        and tab ~= previous
         and api.nvim_tabpage_is_valid(tab)
         and pages[tab].original == foreground_height
       then
@@ -229,6 +329,9 @@ function testing.with_size(cols, lines, fn, opts)
             vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(previous))
           end
           vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
+          if not previous or not api.nvim_tabpage_is_valid(previous) then
+            clear_alternate()
+          end
         end)
         break
       end

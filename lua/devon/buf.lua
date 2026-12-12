@@ -19,7 +19,7 @@ local api = vim.api
 ---@field listed? boolean
 ---@field modifiable? boolean
 
----@type table<integer, { record?: BufferOwnership, wipeout: integer }>
+---@type table<integer, { record?: BufferOwnership, wipeout: integer, holders?: table<table,boolean> }>
 local tracked = {}
 local attaching
 local scratch_id = 0
@@ -251,6 +251,36 @@ function M.create_scratch(opts)
     error(err, 0)
   end
   return bufnr
+end
+
+-- Only standalone displays share their scratch lifetime. A pane's buffer
+-- remains owned by the pane, and an independent writer grant gives no
+-- permission to delete a lent buffer. Detach releases the writer alone.
+function M._hold_display(bufnr, widget, created)
+  local entry = tracked[bufnr]
+  if created then
+    entry.holders = {}
+  end
+  if entry and entry.holders then
+    entry.holders[widget] = true
+    return bufnr
+  end
+end
+
+function M._release_display(bufnr, widget)
+  local entry = tracked[bufnr]
+  local holders = entry and entry.holders
+  if not holders or not holders[widget] then
+    return
+  end
+  holders[widget] = nil
+  if not next(holders) and entry.record then
+    -- A low-level writer might not manage its own scratch lifetime. Keep
+    -- the last claim retryable until both the writer and any veto are gone.
+    holders[widget] = true
+    assert(not entry.record.writer_token, "cannot release a display with an active writer")
+    M.destroy(bufnr)
+  end
 end
 
 -- Protected calls and explicit context switches can invoke widget helpers.

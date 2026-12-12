@@ -383,6 +383,9 @@ function Log:_claim(info)
   self.ns = self.ns or api.nvim_create_namespace("")
   token = token
     or buf.attach(info.bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
+  if self.preferred_bufnr then
+    self.scratch = buf._hold_display(info.bufnr, self)
+  end
   local previous, previous_token = state.bufnr, self.writer
   if previous ~= info.bufnr then
     self.projection, self.ready_views = nil, {}
@@ -409,7 +412,7 @@ function Log:_scratch()
       buf.destroy(created)
       error("log was destroyed while creating its buffer")
     end
-    self.scratch = created
+    self.scratch = buf._hold_display(created, self, true)
     self:_register()
   end
   return self.scratch
@@ -685,8 +688,6 @@ function Log:_schedule_flush()
   if self.flush_pending then
     return
   end
-  -- Register the pending work before yielding to a client-scoped close_all().
-  self:_register()
   self.flush_pending = true
   local token = self.flush_guard:next()
   local function current()
@@ -729,9 +730,17 @@ function Log:append(chunks)
     chunks = { chunks }
   end
   assert(type(chunks) == "table", "log chunks must be a string or a list of strings")
+  local received = false
   for _, chunk in ipairs(chunks) do
     assert(type(chunk) == "string", "log chunks must be strings")
+    received = received or chunk ~= ""
   end
+  if not received then
+    return
+  end
+  -- A partial line or escape sequence is already client-owned work,
+  -- even though it requires neither a timer nor a buffer yet.
+  self:_register()
   parse(state, chunks)
   if state.queue_count > 0 then
     self:_schedule_flush()
@@ -945,7 +954,10 @@ function Log:mount(target)
   assert(previous == bufnr or not vim.wo[winid].winfixbuf, "raw log window has winfixbuf enabled")
   local ctx, standalone = { winid = winid }, self.standalone
   local ok, err = pcall(function()
-    if not bufnr or (bufnr == previous_scratch and not api.nvim_buf_is_valid(bufnr)) then
+    if
+      not self.preferred_bufnr
+      and (not bufnr or (bufnr == previous_scratch and not api.nvim_buf_is_valid(bufnr)))
+    then
       assert(self.opts.attachment ~= "lent_display", "lent log mount requires a display buffer")
       bufnr = self:_scratch()
     end
@@ -988,8 +1000,7 @@ function Log:mount(target)
     if not self.state.destroyed and not next(self.contexts) then
       self.standalone = standalone
       if self.scratch and self.scratch ~= previous_scratch then
-        pcall(buf.destroy, self.scratch)
-        if not api.nvim_buf_is_valid(self.scratch) then
+        if pcall(buf._release_display, self.scratch, self) then
           self.scratch = nil
           self:_register()
         end
@@ -1015,10 +1026,10 @@ function Log:destroy()
   attempt(errors, self.detach, self)
   state.bufnr = nil
   if self.scratch then
-    attempt(errors, buf.destroy, self.scratch)
-    if not api.nvim_buf_is_valid(self.scratch) then
+    attempt(errors, function()
+      buf._release_display(self.scratch, self)
       self.scratch = nil
-    end
+    end)
   end
   if not self.scratch then
     guard.unregister_instance(self.registry_id)
