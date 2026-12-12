@@ -715,7 +715,7 @@ function M.apply(handle, slots, opts)
   theme._widths(state)
   watch_content(state, bufnr, function(full)
     if full then
-      opts.icons = theme.resolve_icons(icon_spec)
+      opts.icons = theme._measure_icons(icon_spec)
     end
     paint(state, handle, bufnr, slots, opts, full and "width" or "content")
   end)

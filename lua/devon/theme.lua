@@ -320,7 +320,8 @@ local function icon_preset_and_overrides(spec)
   return spec, {}
 end
 
-local function measure_icons(instance_spec)
+-- Background reflow must not replace diagnostics from an explicit resolution.
+function M._measure_icons(instance_spec)
   local host_spec = type(instance_spec) ~= "string" and state.host_icons or nil
   local host_preset, host_overrides = icon_preset_and_overrides(host_spec)
   local instance_preset, instance_overrides = icon_preset_and_overrides(instance_spec)
@@ -383,7 +384,7 @@ end
 ---@param instance_spec? DevonIconsSpec
 ---@return table[]
 function M.inspect_icons(instance_spec)
-  local _, diagnostics = measure_icons(instance_spec)
+  local _, diagnostics = M._measure_icons(instance_spec)
   return diagnostics
 end
 
@@ -418,7 +419,7 @@ end
 ---@param instance_spec? DevonIconsSpec
 ---@return table<string, string>
 function M.resolve_icons(instance_spec)
-  local icons, diagnostics = measure_icons(instance_spec)
+  local icons, diagnostics = M._measure_icons(instance_spec)
   local source = instance_spec == nil and "icons" or "instance_icons"
   replace_diagnostics(source, diagnostics)
   return icons

@@ -1783,7 +1783,7 @@ function RowEngine:_drain()
     then
       local ambiwidth, cellwidths = theme._widths(self)
       local inputs = {
-        icons = theme.resolve_icons(self.opts.icons),
+        icons = theme._measure_icons(self.opts.icons),
         ambiwidth = ambiwidth,
         cellwidths = cellwidths,
       }

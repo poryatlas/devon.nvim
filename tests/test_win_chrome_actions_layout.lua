@@ -468,6 +468,7 @@ function cases.width_rules_reflow_chrome()
       height = 5,
       title = title,
       border = border,
+      icons = "ascii",
       enter = false,
       help_key = false,
     })
@@ -495,7 +496,10 @@ function cases.width_rules_reflow_chrome()
   end
   check(false)
   vim.o.ambiwidth = "double"
+  devon.theme.resolve_icons("nerd")
+  local diagnostics = devon.theme.diagnostics()
   check(true)
+  expect(diagnostics, devon.theme.diagnostics(), "chrome reflow preserves other icon diagnostics")
   vim.o.ambiwidth = "single"
   check(false)
   fn.setcellwidths({ { 0xb7, 0xb7, 2 } })

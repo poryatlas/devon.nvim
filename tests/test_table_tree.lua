@@ -901,7 +901,8 @@ function cases.width_rules_reflow_mounted_rows()
     local bufnr = caller_buffer()
     local first, second = window(bufnr, 8, 0), window(bufnr, 8, 10)
     local is_table = kind == "table"
-    local widget = is_table and small_table({ padding = 0 }) or tree_widget.new({ padding = 0 })
+    local opts = { padding = 0, icons = "ascii" }
+    local widget = is_table and small_table(opts) or tree_widget.new(opts)
     local label = ("·"):rep(is_table and 8 or 6)
     local rows = {}
     for i = 1, 30 do
@@ -941,7 +942,10 @@ function cases.width_rules_reflow_mounted_rows()
       expect(unchanged, tick(bufnr), "unchanged width rules do not write text")
     end
     vim.o.ambiwidth = "double"
+    devon.theme.resolve_icons("nerd")
+    local diagnostics = devon.theme.diagnostics()
     check(true)
+    expect(diagnostics, devon.theme.diagnostics(), "row reflow preserves other icon diagnostics")
     vim.o.ambiwidth = "single"
     check(false)
     fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
