@@ -4,7 +4,7 @@
 
 # Devon.nvim Roadmap
 
-Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. This branch implements `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` release tag is pending.
+Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. Base UI (`api_level = 1`) builds on the qualified `v0.0.x` substrate (`api_level = 0`). [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) merged into `main` by rebase. The `v0.1.0` tag remains unpublished.
 
 This roadmap follows three governance rules:
 
@@ -19,9 +19,9 @@ This roadmap follows three governance rules:
 | Release | Outcome | Downstream milestone alignment |
 | --- | --- | --- |
 | [v0.0.x](#v00x) | Pre-release substrate spike (`api_level = 0`): Layer 0 `render` patcher, 3-way buffer ownership, `win`/2-pane `layout`/`DevonWidget` mount, `chrome`/`actions`, and experimental headless `testing.grid()` validation. | Targets an unpinned `azalea.nvim` branch before locking `lazy-lock.json`. |
-| [v0.1.0](#v010) | **Implemented on this branch.** Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, 2-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + host `progress_sink` hook, 6-point resolution matrix, and deterministic render-cost and local PTY gates. | After release, `poryatlas/azalea.nvim` `v0.1` can pin the peeled immutable tag SHA in `lazy-lock.json`. |
+| [v0.1.0](#v010) | **Merged, unreleased.** Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, two-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + host `progress_sink` hook, 6-point resolution matrix, and deterministic render-cost and local PTY gates. | After release, `poryatlas/azalea.nvim` `v0.1` can pin the peeled immutable tag SHA in `lazy-lock.json`. |
 | [v0.2.0](#v020) | **Planned commitments.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node` + right-aligned columns + indent narrowing + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, nested `DevonBox` vertical flipping, built-in `0.12+` `progress_sink` adapter. **Candidate Pool (pull-gated).** `tabs`, multi-select/`ctx.ids`, `ctx.col_id`, `sticky_header`, `section = true`, `match`, `select`. | Targets `poryatlas/Hoopa` (`hoopa-ring.nvim` in `Hoopa v0.3`) and `azalea.nvim` `v0.2+` frontends. |
-| [Candidate Profile](#candidate-profile) | Pull-driven **Review / Approval Profile**: float + pane-embeddable `composer` (`on_persist`, `VimLeavePre`), extmark `decor` anchors + `m'` nav, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split documented as recipe). | Activated only when a named review/approval consumer commits to integrating it. |
+| [Candidate Profile](#candidate-profile) | The **Review / Approval Profile** includes float + pane-embeddable `composer` (`on_persist`, `VimLeavePre`), extmark `decor` anchors + `m'` nav, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split documented as recipe). | Activated only when a named review/approval consumer files an issue committing to integrate it. |
 | [v1.0.0](#v100) | Stable `v1` Lua/LuaCATS contracts, deprecation policy, `<= 20` public module cap verified, calibrated Linux latency baselines (+ reported macOS & PTY SSH byte metrics), real `azalea.nvim` pin, and `>= 2` independent external consumers. | Matches `azalea.nvim` `v1.0` Base UI contract freeze. |
 | [Future](#future) | Adopt newly stabilized upstream Neovim window, extmark, `ui2`, and accessibility APIs within our [stop lines](#stop-lines) and [co-evolution rules](#co-evolution). | Evaluated against isolation, module cap, and SSH budgets. |
 
@@ -53,7 +53,7 @@ This roadmap follows three governance rules:
 
 ### Deliverables
 
-The Base UI implementation comprises **18 core modules**, type-only `types.lua`, and experimental `testing.lua`.
+The Base UI implementation comprises **18 core modules**, type-only `types.lua`, and experimental `testing.lua`. Level 1 rejects layout `root` and the confirm fields `preview`, `on_regenerate`, `arm_delay_ms`, `enabled` and `reason`. The optional `toggle_zoom`, `mark_stale` and `has_children` annotations describe [level 2 plans](#v020).
 
 - Ship [`:help devon`](../doc/devon.txt) (including recipes for `vim.g.have_nerd_font` wiring, file-icon `DevonFragment` composition, `blend()`, and `:tabnew` + split tabpage workspaces), complete `lua/devon/types.lua`, and `experimental` `devon.testing` headless snapshot/grid/fast-event helpers.
 - Freeze **Layer 0** (`theme`, `style`, `text`, `render`, `buf`, `guard`):
@@ -79,7 +79,7 @@ The Base UI implementation comprises **18 core modules**, type-only `types.lua`,
 
 ### Exit Criteria
 
-Local qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `0.12.0`, and `0.12.6`.
+The original Base UI qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `0.12.0`, and `0.12.6`.
 
 | Local check | Result |
 | --- | --- |
@@ -88,9 +88,9 @@ Local qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `
 | PTY / SSH | The real local Neovim TUI passed all 22 `tests/run_pty.py` cases per version. Real SSH sessions and SSH byte metrics remain unverified. |
 | Host / standalone client | The level-1 console fixture (`tests/test_matrix_host.lua`) passed on all three versions in standalone mode and with simulated host setup both before and after client load. Real host and external client integration remain unverified. |
 
-Hosted CI results are pending.
+[Hosted CI](https://github.com/poryatlas/devon.nvim/actions/runs/48902305405) passed on those three versions at `78bba658f044a5e92e723da65f62178da1071ff2`. The [five-version transition](#co-evolution) still awaits its own hosted results.
 
-- Pass network-isolated CI on Neovim `0.11.0`, `0.12.0`, and `0.12.6`, plus **`ui2` (`vim._core.ui2`, attached UI) + `cmdheight = 0` on both `0.12` versions**. Verify zero-side-effect loading, capability queries, `text.compile`, `text.fit`, and status getters, no top-level `plugin/`, single lazy highlight/ColorScheme init, standalone-before-host `setup()` precedence across all 3 highlight forms, StyLua formatting, and the full offline contract suite.
+- Run the full offline contract suite and StyLua checks. Verify side-effect-free loading, capability queries, `text.compile`, `text.fit` and status getters, absence of a top-level `plugin/`, a single lazy highlight and `ColorScheme` initialization, and late host `setup()` precedence across all three highlight forms.
 - Pass the **6-point multi-resolution & terminal-capability matrix**: `40×12` (ordinary single-pane clamped positive interior with configured border retained, zero crash — paired with a constrained-rectangle fixture where bordered interior collapses to `0` to qualify fit rescue `border -> "none"` + L4/L5 chrome), `60×20` (single-pane + column drop `+N cols`), `80×24` (classic SSH baseline), `70×55` (portrait tmux split -> vertical orientation), `120×40` (standard horizontal 2-pane), and `220×65` / `320×80` (4K ultrawide -> clamped float `max = 180` centered), plus `notermguicolors` (16-color legibility) and `ambiwidth=double` with `"unicode"` (automatic ASCII fallback) and `"nerd"` (uniform runtime width-group alignment + `:checkhealth` advisory).
 - Pass **deterministic render-cost and preservation gates**: a no-op 500-row render performs **0** buffer text writes; a 1-row cell or highlight-only update leaves unrelated lines, extmarks, and named marks untouched; bounded `log` caps lines, queued bytes, and unterminated partial lines.
 - Pass **multi-window, focus, and PTY gates** for 2 windows displaying 1 buffer with independent views and out-of-order `detach(ctx)`, background closure without stealing focus, caller-rendered custom `DevonWidget` detail pane surviving hide/show/resize/orientation switch, and real local PTY fixtures for same-burst bracketed-paste + `<CR>`, completion-menu `<CR>`, `i_<C-c>`/`<Esc>`, `mouse = ""`, and `yank()` without implicit clipboard queries.
@@ -115,7 +115,7 @@ Hosted CI results are pending.
 - Ship a lightweight opt-in built-in **Neovim `0.12+` `progress_sink` adapter** mirroring `devon.notify` one-way into native `nvim_echo({ kind = "progress" })` with duplicate-display suppression.
 - Bump `api_level` to `2` additively and advertise committed capabilities via `devon.has(...)` / `devon.features`.
 
-**Candidate Pool (pull-gated: implemented only when a named consumer files an issue, within the `<= 20` module cap):**
+The **Candidate Pool** requires a named consumer to file an issue committing to integration. Keep within the `<= 20` public module budget.
 
 - Pane-bound **`tabs`** integrating into the `chrome` `left` slot.
 - Multi-select (`toggle_mark`, `marked_ids`, `ids_in_range`, live Visual `line("v")`/`line(".")` `ctx.ids`), `ctx.col_id` cell-level actions, `table` `sticky_header`, collapsible `section = true` headers, cell `match?: integer[]` (`DevonMatch`), and console-local **`select`**.
@@ -124,16 +124,35 @@ Hosted CI results are pending.
 
 ### Exit Criteria
 
-- Verify `confirm` regeneration token ordering under `drift A -> regenerate A -> drift B -> late success A`: Confirm MUST remain disabled until regeneration B succeeds, and authoritative validation remains in the backend at execution time.
-- Verify `preview.follow` discards stale cursor renders, never mutates borrowed file buffer `modifiable`/`filetype`, and scrolls remotely from the source pane; verify `tree:update_node`, right-aligned columns, and indent narrowing preserve cursor stability and real-text search/copy across `WinResized`/`VimResized` and the 6-point resolution matrix.
-- Verify `layout:toggle_zoom()` restores prior orientation cleanly, `log` `pause()`/`resume()` bounds memory while paused, the `0.12+` `progress_sink` adapter avoids duplicate display, and `v0.1.0` fixtures pass unchanged.
-- Any Candidate Pool item promoted into `v0.2.x` MUST land with offline headless and PTY contract tests matching its feature contract.
+Pass the unchanged `v0.1.0` fixtures and verify that level 2 reports each new capability only when available.
+
+| Commitment | Exercise and expected result |
+| --- | --- |
+| `preview.follow` | Read the current selection on first subscription and remount. Invalidate pending requests on model updates, including same-ID edits, even before the screen changes. Once the screen reflects the update, verify the content, request token and attachment generation before displaying the current selection without another cursor move. A → B → A, failed redraws, deletion and recreation, redirected focus and late replies must never deliver stale content. Scroll from the source pane without changing borrowed file text, `modifiable` or `filetype`. |
+| `confirm` | Start regeneration A, trigger drift B and start regeneration B. Deliver A’s late success. Keep Confirm disabled throughout refresh until B succeeds and any arming delay elapses. Reset to Cancel and require backend validation at execution. |
+| `tree` | Expand two nodes, collapse one and delete and recreate it. Late `on_expand` results cannot reopen the collapsed node, populate its replacement or invalidate the other node. Across `WinResized`, `VimResized` and all six resolutions, `tree:update_node` preserves selection by ID. Above 40% of usable width, indent drops to one cell and guides disappear. Right-aligned columns remain searchable and copyable as real text. |
+| Zoom and nesting | Call `layout:toggle_zoom()`, resize the owning tab and verify that nested three-pane layouts flip vertically in portrait. On restore, use the latest available space. Restore the prior orientation if it fits and preserve focus, selected IDs and per-window viewports. |
+| `log` | Overflow each limit during `pause()`. Displayed lines, queued bytes and unterminated fragments stay bounded. `resume()` reports unread and truncated content. |
+| `kv.format` | Fit narrow rows under both `ambiwidth` settings with wide and combining characters. Keep UTF-8 boundaries intact, reserve readable text alongside badge color and verify zero side effects. |
+
+**Native progress on Neovim `0.12+`**
+
+- Only explicit host opt-in enables one-way delivery from `progress_sink` to native display. Document the display defaults for `source` and `status`. Compare omitted fields with explicit defaults, including `done = true`, without changing level 1 snapshots.
+- Distinguish omitted `percent` (unknown) from explicit `0`. A `running` task stays active at 100%. A native cancellation request leaves it active until its owner reports a terminal state such as `cancel`.
+- Reuse a message ID for updates to the same task. Allocate a fresh ID when a new task reuses its key. Disable the adapter, force an echo failure and simulate an invalid ID in separate runs. Verify `status()` and `status_items()` retain level 1 ordering and expiry in each case. The default statusline must never duplicate progress. Each terminal `WARN+` notification arrives once.
+
+**Candidate Pool**
+
+Require offline headless and PTY tests for each promoted item.
+
+- Switch `tabs` and rebind windows. The active tab and its actions follow the pane. Multi-select must coexist with native multiple cursors. After sorting and filtering, marked and Visual actions use backend IDs and skip sticky headers and section headings.
+- With variable cell widths, `ctx.col_id` identifies the displayed column and `DevonMatch` spans cover only the intended UTF-8 bytes. Console-local `select` skips disabled items, completes once and leaves `vim.ui.select` and global mappings unchanged.
 
 <a name="candidate-profile"></a>
 
 ## Candidate Profile — Review / Approval Workbench (Pull-Driven)
 
-This profile replaces a speculative `v0.3.0` release. It activates only when a named review or approval workbench consumer commits to integrating it and stays within the `<= 20` public module budget. Dedicated tabpage workspaces use the documented `:tabnew` + `mode = "split"` recipe rather than a separate `mode = "tab"` layout engine.
+A named review or approval consumer must file an issue committing to integration before work starts. This profile has no planned `v0.3.0` release and stays within the `<= 20` public module budget. Dedicated tabpages use the documented `:tabnew` + `mode = "split"` recipe.
 
 <a name="candidate-profile-deliverables"></a>
 
@@ -148,8 +167,9 @@ This profile replaces a speculative `v0.3.0` release. It activates only when a n
 
 ### Exit Criteria
 
-- Verify `composer` invokes `on_persist` synchronously on pane switches and `VimLeavePre` without calling `done`, distinguishes empty submissions (`{ status = "submitted", text = "" }`), explicit cancellation, and uncommitted closure, and behaves identically in float and embedded modes.
-- Verify two diff windows displaying the same borrowed `role = "code"` buffer preserve `diff`, `scrollbind`, user folds, diagnostics, and buffer mappings across `decor` attach/detach and `layout:set_root()` switches, leaving `g?` unbound by default and focus `winhighlight` untouched.
+- Run `composer` as a float and in a pane. Check native undo and synchronous `on_persist` on pane switches and `VimLeavePre` without submission or `done`. Verify distinct results for an empty submission (`{ status = "submitted", text = "" }`), explicit cancellation and closure.
+- After `DiffUpdated`, recheck the request, tab, window and buffer before `layout:set_root()`. A stale request leaves the layout intact. A valid switch preserves mounted widget state. In two diff windows sharing a borrowed `role = "code"` buffer, check `decor` anchors and `m'` navigation. Attachment, switching and detachment must preserve text, undo, `diff`, `scrollbind`, folds, diagnostics, mappings and `winhighlight`. Leave `q` and `g?` alone by default.
+- Have the host clean up the client before saving a session. Restart Neovim and reload the session. Verify that user files reopen, temporary panes never appear as files and the saved draft remains available without submission.
 
 <a name="v100"></a>
 
@@ -167,8 +187,9 @@ This profile replaces a speculative `v0.3.0` release. It activates only when a n
 
 ### Exit Criteria
 
-- Record reproducible latency and PTY SSH byte measurements with exact Neovim version (`0.11.x` / `0.12.x`), OS, runner, and terminal scenario.
-- Pass offline headless (including the 6-point resolution matrix), PTY / SSH, and real host + multi-consumer integration suites with zero regressions against historic `v0.1.0`–`v0.2.0` fixtures.
+- Use the support matrix in effect at release. Pass offline headless checks at all six resolutions, local PTY tests and real SSH tests. Report experimental grid snapshots separately. Pass unchanged `v0.1.0` and `v0.2.0` client fixtures against the next API level. Check feature queries, notice of at least one full API level before removal, and module and highlight counts.
+- Publish reproducible Linux baselines and macOS calibration for all five workloads. Record real SSH bytes in each direction separately from local PTY output. Include exact Neovim versions, OS, runner, terminal settings and commands.
+- Pass integration tests with `hoopa-ring.nvim` and at least one other independent external client. Test each standalone and with a real pinned `azalea.nvim`. Record revisions and results per mode for load order, colorscheme, completion and statusline interaction.
 
 <a name="future"></a>
 
@@ -200,8 +221,15 @@ Devon.nvim refuses features that violate SSH thrift, 16-color legibility, or ker
 
 ## Neovim Co-Evolution and Sunset Policy
 
-- **Rolling two-minor floor:** Start at **Neovim >= 0.11.0** (`0.11.x` and `0.12.x`). Once Neovim `0.13` releases, advance the floor to `0.12` and retire `0.11` compatibility polyfills cleanly.
-- **`status` polyfill sunset:** Devon's internal MRU progress store (`status.lua`) bridges Neovim `0.11` hosts lacking native `Progress` support. Once the floor reaches `0.12+`, native `nvim_echo({ kind = "progress" })` and `Progress` autocmd become the primary path and the `0.11` polyfill becomes eligible for retirement.
-- **Read-only `'winborder'` alignment:** Never mutate `vim.o.winborder`; automatically honor a user's non-empty `vim.o.winborder` as the fallback between host `setup({ border })` and `"rounded"`.
-- **Neovim `0.12` `ui2` (`vim._core.ui2`) & `cmdheight = 0` readiness:** Track a dedicated `0.12` `ui2` (attached local stdio UI) + `cmdheight = 0` CI row starting in `v0.1.0` so float z-index, prompt `<CR>`, and dynamic height geometry stay verified against Neovim's evolving message UI.
-- **Single `chrome` owner:** Routing all titles, footers, focus cues, and overflow counters through Layer 1 `chrome` lets Devon adopt future native Neovim float/surface primitives internally without breaking callers. [Product requirements](PRD.md)
+Official support starts at **Neovim `0.11.0`** and covers `0.11.x` and `0.12.x`. [Migration notes](../README.md#readme-platforms) explain how to check the installed revision. The matrix lists exact test targets. Results belong to the revision tested.
+
+| Stage | Neovim targets | Attached `ui2` with `cmdheight = 0` |
+| --- | --- | --- |
+| A · Transition | `0.11.0`, `0.12.0`, `0.12.6`, `0.12.7`, `0.13.0` | All three `0.12` builds and `0.13.0` |
+| B · Proposal | `0.12.0`, `0.12.7`, `0.13.0` | All three builds |
+
+- **Stage A** retains the original three targets. `0.13.0` adds coverage outside the supported lines. Run the [Base UI checks](#v010-exit-criteria) and new regressions on all five builds, including ordinary attached input and resize checks on `0.11.0`. Display panes default to `q` and `g?`. Borrowed code panes leave both keys to the editor. Set `close_keys = { "q" }` to restore the close shortcut. Set `close_keys` to `false` or `{}` to disable close keys.
+- **The proposed governance change** requires publication of A’s passing record first. A separate [amendment](../.specify/memory/constitution.md#governance) must resolve the current MRU sunset clause, take effect on `main` and be included in B’s base before B starts. Only `0.11`-specific adapters would retire. Preserve `0.12.0` compatibility and level 1 progress in `status.lua`, including most-recent-first order, independent snapshots and expiry by key and generation.
+- **Proposed stage B** would raise the floor to `0.12.0` and cover `0.12.x` and `0.13.x`. `0.12.6` would remain supported outside the fixed sample. Support changes only when an authorized maintainer publishes the [passing record](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) for B’s final commit. After A qualifies, its recorded commit remains the reference throughout B, including after the merge. Users on `0.11` can then pin that commit or upgrade.
+- **Both stages** require separate [four-tier results](../CONTRIBUTING.md#contributing-verification) and passing pull request and post-merge CI. Match each event to its actual checkout. For each stage, match the clean local run and post-merge CI to the same final `main` commit. Repeat local qualification if the revision changes. Verify float stacking, prompt `<CR>` and geometry on each applicable attached `ui2` build.
+- Honor a nonempty `vim.o.winborder` as a read-only fallback between host `setup({ border })` and `"rounded"`. Layer 1 `chrome` remains the sole owner of titles, footers, focus cues and overflow counters across native UI changes. [Product requirements](PRD.md)

@@ -100,9 +100,9 @@ fix(prompt): dispatch on_change outside textlock
 
 将变更限定在[产品需求](docs/PRD.zh-CN.md)、[架构设计与接口契约](docs/DESIGN.zh-CN.md)和[路线图](docs/ROADMAP.zh-CN.md)（含[红线边界](docs/ROADMAP.zh-CN.md#stop-lines)）的范围内。
 
-- 面向原生 **Neovim >= 0.11.0**（覆盖 `0.11.x` 与 `0.12.x`，滚动两小版本底线，CI 验证目标为 `0.11.0`、`0.12.0`、`0.12.6` 及 `0.12` `ui2` + `cmdheight = 0`），保持**零第三方运行时依赖**、**无顶层 `plugin/` 目录**、**`v1.0.0` <= 20 个公共模块**以及 **21 个规范 `Devon*` 令牌（`v1.0.0` 前硬上限 24）**。确保 `require("devon")`、`has()`、`require()`、格式化器 `text.compile` 与 `text.fit` 及 `status()` 与 `status_items()` 均零副作用。仅在首次执行产生高亮的缓冲或窗口操作（或 `setup()`）时惰性注册 `default = true` 的 `Devon*` 高亮组与唯一 `ColorScheme` augroup。[核心边界](docs/PRD.zh-CN.md#core-boundaries)
+- 面向原生 **Neovim >= 0.11.0**（覆盖 `0.11.x` 与 `0.12.x`，按两条次版本线滚动），保持**零第三方运行时依赖**、**无顶层 `plugin/` 目录**、**`v1.0.0` <= 20 个公共模块**以及 **21 个规范 `Devon*` 令牌（`v1.0.0` 前硬上限 24）**。确保 `require("devon")`、`has()`、`require()`、格式化器 `text.compile` 与 `text.fit` 及 `status()` 与 `status_items()` 均零副作用。仅在首次执行产生高亮的缓冲或窗口操作（或 `setup()`）时惰性注册 `default = true` 的 `Devon*` 高亮组与唯一 `ColorScheme` augroup。[核心边界](docs/PRD.zh-CN.md#core-boundaries)
 - 绝不修改全局 `vim.o.winborder`、`vim.o.mouse` 或 `vim.o.clipboard`。可见浮窗按 `实例 > setup() > 非空只读 vim.o.winborder > "rounded"` 解析边框并向每个浮窗显式传入 `border`（极小屏 fit rescue 可退化为 `"none"`），保持默认 `zindex < 100`，不覆写 `vim.ui.input` / `vim.ui.select` / `vim.notify`，不绑定 `<leader>`，动作默认 `nowait = false`，不遮蔽原生 `?` 反向搜索，不对 `role = "code"` 窗格施加焦点提示 `winhighlight`，也不引入 `winblend`、背景遮罩、动画/旋转加载、滚动条浮窗、竖向空行填充或每帧重绘 Lua 回调（`%{%v:lua...%}`）。[隔离规则](docs/PRD.zh-CN.md#isolation)
-- 严格遵循 [8 条工程模式与 6 类禁止反模式](docs/DESIGN.zh-CN.md#engineering-patterns)：先规范化制表符与控制字节并按运行期 `strdisplaywidth()` / `ambiwidth` 测量图标槽位，再经 Layer 0 `render` 内核以 UTF-8 字节区间增量补丁写入真实缓冲行；显式 RGB 高亮配套 `cterm*` 回退且状态徽标采用文本+颜色双编码；以稳定 `id` 持久化树和表的选中与展开态；落实三元缓冲所有权（`owned`、`lent`、`borrowed` 及 `role = "code"`）；异步数据投递统一经请求令牌与 `vim.in_fast_event()` 守卫；将 `prompt` `<CR>` 作为防粘贴竞态的提交请求在文本锁外处理；确认弹窗默认选中取消且执行期权威复核由后端负责。
+- 严格遵循 [8 条工程模式与 6 类禁止反模式](docs/DESIGN.zh-CN.md#engineering-patterns)：先规范化制表符与控制字节并按运行期 `strdisplaywidth()` / `ambiwidth` 测量图标槽位，再经 Layer 0 `render` 内核以 UTF-8 字节区间增量补丁写入真实缓冲行；显式 RGB 高亮配套 `cterm*` 回退且状态徽标采用文本+颜色双编码；以稳定 `id` 持久化树和表的选中与展开态；落实三元缓冲所有权（`owned`、`lent`、`borrowed` 及 `role = "code"`）；异步数据投递统一经请求令牌与 `vim.in_fast_event()` 守卫；将 `prompt` `<CR>` 作为防粘贴竞态的提交请求在文本锁外处理；`confirm` 默认选中取消，执行时须由后端复核。
 - 全部代码按 [MIT 许可证](LICENSE) 洁净室独立实现。[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) 中引用的开源插件仅作为行为与架构参考，不得复制源码。
 - 在 `lua/devon/types.lua` 中维护完整 LuaCATS（`---@class`）类型注解，并通过 `devon.api_level`、`stable`/`experimental` `devon.features`（等级 1 含 14 个稳定与 2 个实验性能力键）、`devon.has(feature)` 与 `devon.require(...)` 增量演进能力。候选池能力须有具名消费方提交议题承诺接入后再启动实现。[宿主集成](docs/DESIGN.zh-CN.md#host-integration)
 
@@ -110,16 +110,20 @@ fix(prompt): dispatch on_change outside textlock
 
 ## 验证与双语文档
 
-从 `v0.1.0` 起采用 [CI 工作流](.github/workflows/ci.yml) 定义的验收矩阵。使用 StyLua 以两个空格缩进格式化全仓 Lua 文件，对变更的 POSIX 钩子和测试脚本运行 `sh -n`。`tests/run.sh` 默认通过 `nvim --headless -u NONE -i NONE --noplugin` 运行 9 个套件。在网络隔离环境中用 `0.11.0`、`0.12.0` 与 `0.12.6` 运行这些套件，并在 `0.12.0` 与 `0.12.6` 上另跑 `ui2` 驱动。默认测试须完全离线且结果可复现。任何涉及 `layout`、`chrome` 或 `style` 的变更均须验证 **6 点多分辨率矩阵**（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`、`220×65`/`320×80`，叠加 `notermguicolors` 与 `ambiwidth=double` 下的 `"unicode"` / `"nerd"` 预设）。
+使用 [CI 工作流](.github/workflows/ci.yml)和[可复现的验收命令](specs/003-neovim-013-compatibility/quickstart.md)。用 StyLua 2.1.0 检查全仓 Lua 文件的两空格缩进，用 `sh -n` 检查 POSIX 钩子和测试脚本。阶段 A 保留 `0.11.0`、`0.12.0`、`0.12.6`，增加 `0.12.7` 和过渡样本 `0.13.0`。先核验官方归档和配套运行时，再通过 `unshare -rn` 隔离网络，每条命令使用独立的主目录和 XDG 目录。默认测试须离线且可复现。
 
-在拉取请求里按层级分别记录命令、版本以及通过、失败或不可用的结果。说明检查或版本不可用的原因。
+基点、试跑、候选和交付各用独立的干净检出。设置 `DEVON_PHASE=A`，从预先记录的完整提交号设置 `DEVON_EXPECTED_SHA`，将 `DEVON_NVIM_ROOT` 指向发行包解压目录的父目录。验收前后核对提交号和完整工作树状态，包括未跟踪的文件。在指南的隔离环境中用 `NVIM_BIN` 指定当前版本。五版共应产生 24 行结果。
 
-| 验证层级 | 覆盖范围 |
+| 验证层级 | 每版命令与证据 |
 | --- | --- |
-| 离线无头（`0.11` / `0.12`） | 模块加载、能力查询、`text.compile`、`text.fit` 与状态读取零副作用、单次惰性高亮与 ColorScheme 初始化、覆盖 3 种形态的迟到 `setup()` 高亮优先级、6 点多分辨率矩阵 + `notermguicolors` + `ambiwidth=double`、`0.12` `ui2`（`vim._core.ui2`，附着 UI）+ `cmdheight = 0`、确定性渲染开销与标记保护门禁、双窗口同缓冲与乱序 `detach(ctx)`、`WinResized`/`VimResized`、提示框文本锁安全、默认取消确认与模态事件顺序、日志行数/字节/半行上限、状态栏 `%` 转义及 `:checkhealth devon`。 |
-| 网格快照（`experimental`） | 经 `devon.testing.grid()` 执行屏幕单元布局与 chrome 适配断言；在 `devon.testing` 保持 `experimental` 期间与稳定契约套件分开报告。 |
-| PTY / SSH（`mouse = ""` 与重绘） | 使用 `tests/run_pty.py` 在真实本地 PTY 中验证纯键盘导航、同批括号粘贴 + `<CR>` 提示框提交、补全菜单 `<CR>`、`i_<C-c>`/`<Esc>`、窗口方向/缩放折叠与恢复，以及无隐式剪贴板查询的 `yank()`。真实 SSH 及其输出字节指标在可用时单独报告。 |
-| 宿主 / 独立客户端集成 | 用同一 level-1 控制台夹具分别验证独立模式（不调 `setup()`）与模拟 `azalea.nvim` 桥接（分别在客户端加载前后配置宿主）。验证 `devon.setup()` 的合并语义、语义主题链接与状态栏/进度集成。真实宿主和外部客户端运行结果在可用时单独报告。 |
+| 离线无头与附着界面 | 运行 `sh tests/run.sh`（9/9，`--headless -u NONE -i NONE --noplugin`），包含新增回归与普通附着界面的输入。检查加载、查询、格式化和状态读取的纯度，惰性高亮与 ColorScheme 注册，三种迟到主题覆盖，渲染开销、标记、独立视口、乱序卸载、缩放、文本锁、模态事件、有界日志、字面百分号及健康报告。四个 `0.12` 与 `0.13` 样本另跑 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua`，验证附着 `ui2` 与 `cmdheight = 0`。 |
+| 实验网格 | 运行 `sh tests/run.sh tests/test_testing_grid_preview.lua`。分列原五组画面、单格往返、尺寸通知与句柄清理。 |
+| 本地 PTY 与真实 SSH | 在 `mouse = ""` 下运行 `python3 tests/run_pty.py --nvim "$NVIM_BIN"`。保留原有 22/22，涵盖纯键盘导航、同批粘贴与回车、补全、Ctrl-C、Esc、缩放和剪贴板隔离。新增五项单列，涵盖录制、搜索、显式关闭、视口恢复与复制。另记真实 SSH 的终端设置与上下行字节。 |
+| 独立客户端与宿主集成 | 运行 `sh tests/run.sh tests/test_matrix_host.lua`。同一份未改动的第 1 级客户端在不调 `setup()` 的独立模式和模拟宿主两种加载顺序下均须通过（3/3）。核对配置合并、主题链接、进度、状态栏、健康报告及清理。锁定版本的 `azalea.nvim`、外部客户端有无宿主的实测和 macOS 校准分别报告。 |
+
+单跑网格和宿主不重复计入九套。CI 还在五版上分别运行 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua plain` 检查共用输入驱动。涉及 `layout`、`chrome` 或 `style` 的变更必须覆盖六档布局（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`，超宽档同时测 `220×65` 与 `320×80`），并覆盖 `notermguicolors` 和 `ambiwidth=double` 下的 `"unicode"`、`"nerd"` 预设。
+
+按[合并请求模板](.github/PULL_REQUEST_TEMPLATE.md)逐版、分层记录本地、合并请求和合入后 `main` 的结果。保留失败尝试，说明不可用的原因，将实际检出与事件修订逐一核对。交付提交号有变化时完整复跑本地验收。只在开发检出勾选任务。合入后才完成的检查按任务号带入下一主题分支或独立进度提交，引用[原交付记录](specs/003-neovim-013-compatibility/contracts/qualification.md#验收检出与进度记录)，保持受验修订不变。另选提交交付时须独立验收。
 
 见 [Base UI 本地验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与 [`:help devon`](doc/devon.txt)。
 

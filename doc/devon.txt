@@ -17,7 +17,11 @@ ui.features.experimental lists testing and testing.grid.
 ui.has(name) -> boolean tests for a feature in either tier.
 ui.require(spec) -> boolean, string? checks spec.api (minimum API level) and
 spec.features (a list of keys). The second result explains a failed check.
-Level 0 clients remain supported.
+Level 0 clients remain supported. Level 1 rejects layout.root and the confirm
+options preview, arm_delay_ms, on_regenerate, enabled and reason. The preview
+controller, layout:toggle_zoom() and lazy loading via has_children are planned
+for level 2.
+Always check for optional methods before calling them.
 
 HOST SETUP                                                       *devon-setup*
 
@@ -37,8 +41,19 @@ highlights, notify_sink, progress_sink and on_status_change. Example: >lua
 <
 progress_sink(item: DevonStatusItem) receives a fresh snapshot after a keyed
 publication. Hosts can mutate the snapshot. Expiry is silent to both sinks.
-ui.close_all(opts?) releases registered Devon-owned instances. Set opts.client
-to target one client, for example ui.close_all({ client = "build" }).
+ui.close_all() releases registered instances with Devon-owned scratch buffers.
+ui.close_all({ client = "build" }) releases all instances registered to that
+client, including views of borrowed files.
+Before saving a session, close that client's temporary views on the main
+loop. The host decides whether to proceed if cleanup fails. For example: >lua
+
+    local ok, err = pcall(ui.close_all, { client = "example-a" })
+    if not ok then error(err) end
+    vim.cmd("mksession Session.vim")
+<
+Other clients keep their views. Borrowed and lent buffers remain under their
+owners' control. Devon installs no session hooks. Closing views or removing
+subscriptions preserves progress until its own expiry.
 
 APPEARANCE                                                       *devon-style*
 
@@ -106,6 +121,41 @@ boolean. Use layout:pane(name) to mount a widget or access its buffer, window,
 focus, chrome or scroll position. layout:close() keeps the layout reusable.
 layout:destroy() releases it. The layout manages action mappings and chrome.
 
+Both openings are synchronous. Neovim 0.13 rejects layout changes during
+|DiffUpdated|. Queue one opening per request with |vim.schedule()|. For
+example, a host can store the latest request on its client and capture the
+source window and buffer while handling the event. >lua
+
+    local api = vim.api
+    local tab, source = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+    local buffer = api.nvim_win_get_buf(source)
+    local request = client.pending
+    vim.schedule(function()
+      if not request or not client.active or client.pending ~= request
+          or api.nvim_get_current_tabpage() ~= tab
+          or not api.nvim_win_is_valid(source)
+          or api.nvim_win_get_tabpage(source) ~= tab
+          or api.nvim_win_get_buf(source) ~= buffer
+          or not client:owns(source, buffer) then
+        return
+      end
+      client.pending = nil
+      local split = ui.split({ client = client.name, owner_win = source })
+      local ok, id = pcall(split.open, split)
+      if not ok or not id then
+        split:destroy()
+        if not ok then error(id, 0) end
+        return
+      end
+      client.split = split
+    end)
+<
+Here client is host state. Replace pending with a new request object for
+each generation. Clear it on cancellation, check the current attachment in
+owns(), and destroy the saved handle before replacement or shutdown. Drop
+stale work without polling. ui.guard.schedule() can run immediately outside
+a fast event and therefore cannot defer this operation reliably.
+
 ui.chrome.fit(slots, width, opts?) -> ChromeFitResult
     Fits chrome within width display cells. Pass optional left, center and
     right titles as strings or fragment lists, and counter and help_hint as
@@ -130,7 +180,17 @@ ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle
     source for action context. The handle's :detach() releases the mappings
     and :open_help() displays the cheat sheet. The default help key is g?
     in display panes. Set opts.help_key to choose a mapping for a code pane.
-    Native reverse search remains available.
+    An unconfigured borrowed code pane leaves q and g? to the editor. To
+    restore the old close shortcut, set close_keys = { "q" } on the layout.
+    That pane then uses q for closing, including its native command prefix.
+    Disable close shortcuts with close_keys = false or {}. Display panes
+    default to q. Set help_key = false to disable help on a pane.
+    Only matching windows use pane actions. Other views of the same buffer
+    keep their own mappings. A later user mapping survives detach.
+    Native reverse search remains available. Normal, Visual and operator-
+    pending bindings reject any key starting with ? after key expansion.
+    This includes ?x. The help key g? is allowed. Do not use <leader> or
+    <SID>. The default nowait is false.
     ui.help.attach(bufnr, specs, opts?) is an alias for this call.
 ui.actions.hints(specs, opts?) -> DevonFragment[] builds compact styled key
 hints. opts.max limits the number and opts.icons sets the separators.
@@ -249,6 +309,12 @@ ui.prompt(opts, done) and ui.confirm(opts, done)
     descendants. bind and cancel_on operate independently. When a table is
     filtered externally, pass only a backend-driven cancel_on token to keep
     the dialog open across filtering. Cancel that token on backend deletion.
+    Losing the target permanently invalidates this request even if the same
+    ID returns. External sources must report each loss synchronously. When
+    coalescing changes, revoke the request token at the time of loss.
+    Cancellation remains effective during window cleanup and final queries.
+    The first result event fixes the outcome. External authorization hooks
+    are released after done, even on error. The first error propagates.
     Validate the operation against the backend again before executing it.
 
 STATUS AND HEALTH                                               *devon-status*
@@ -258,10 +324,20 @@ notify_sink or vim.notify. For progress supply key and optional status,
 percent (0..100), title, source and done. Status values are running, success,
 failed and cancel. Terminal items are retained for clear_after_ms (default
 3000). A value of 0 removes the item after delivery. Terminal WARN and higher
-also reach the notification sink.
+also reach the notification sink. Prefix process-wide keys by client, e.g.
+"alpha:build" and "beta:build". A new source with the same key replaces the
+old item. Missing percent means unknown. Zero and 100 are valid running
+values. Set done=true or use success, failed or cancel to finish. updated_at
+is the publication time in monotonic integer milliseconds. Ties follow
+publication order. The sink and reader receive independent snapshots.
 ui.status_items() returns copies in most-recent-first order. ui.status(opts?)
-fits max_width (default 48), with a count of other items. Use
-escape_statusline = true in a statusline. Both getters are read-only.
+fits max_width (default 48), with a count of other items. Both getters are
+read-only. For an ordinary statusline expression use the literal return value.
+When composing a format string, escape percent signs exactly once: >lua
+
+    local expression = "%{v:lua.require'devon'.status()}"
+    local format = "%f%=" .. ui.status({ escape_statusline = true })
+<
 Observe User DevonStatus or configure on_status_change for coalesced redraws
 spaced at least 100 ms apart.
 
@@ -269,6 +345,18 @@ spaced at least 100 ms apart.
 :checkhealth devon
     Reports runtime support, feature tiers, host configuration, terminal
     settings, kernel hygiene, and live highlight and icon diagnostics.
+    Target lines are 0.11.x and 0.12.x. The qualification samples are 0.11.0,
+    0.12.0, 0.12.6, 0.12.7 and 0.13.0 (transition). See the delivery record
+    for tested revisions. Pre-release builds precede the same release number.
+    Upgrade builds below 0.11.0. Unknown builds cannot establish the minimum.
+
+Experimental ui.testing.with_size(cols, lines, fn, opts?) controls a headless
+screen for tests. Real UI resizing can emit intermediate events. This helper
+emits one complete VimResized on entry and one on restore, or none with
+notify=false. Invalid physical sizes may fail. Screen size is restored even
+on error. If the editor clamps cmdheight, the original page recovers its
+prior value unless a write was observed or the effective value changed.
+A same-value write under :noautocmd is indistinguishable from no write.
 
 RECIPES                                                        *devon-recipes*
 

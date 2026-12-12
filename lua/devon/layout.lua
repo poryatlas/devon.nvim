@@ -194,31 +194,19 @@ local function pane_role(pane)
     or pane.opts.role
 end
 
-local function editor_rect(tab)
-  local tabline = vim.o.showtabline == 2
-    or (vim.o.showtabline == 1 and #api.nvim_list_tabpages() > 1)
-  local tree = fn.winlayout(api.nvim_tabpage_get_number(tab))
-  local statusline = vim.o.laststatus >= 2 or (vim.o.laststatus == 1 and tree[1] ~= "leaf")
-  local row = tabline and 1 or 0
-  return {
-    width = vim.o.columns,
-    height = math.max(0, vim.o.lines - vim.o.cmdheight - row - (statusline and 1 or 0)),
-    row = row,
-  }
-end
-
 local function split_anchor(self)
   local origin = self.origin
   if
     valid_win(origin.anchor)
     and ordinary(origin.anchor)
+    and not self.retiring_winids[origin.anchor]
     and api.nvim_win_get_tabpage(origin.anchor) == self.tabpage
   then
     return origin.anchor
   end
   local fallback
   for _, id in ipairs(ordinary_windows(self.tabpage)) do
-    if not member(self, id) then
+    if not member(self, id) and not self.retiring_winids[id] then
       return id
     end
     fallback = fallback or id
@@ -227,8 +215,8 @@ local function split_anchor(self)
 end
 
 local function available_rect(self)
-  local rect = editor_rect(self.tabpage)
-  if self.mode == "float" then
+  local rect = style._editor_rect(self.tabpage, self.editor_rect)
+  if self.mode == "float" or not rect.height then
     return rect
   end
   local anchor = split_anchor(self)
@@ -243,7 +231,9 @@ local function available_rect(self)
   local top, left, bottom, right = math.huge, math.huge, 0, 0
   local whole_tab = true
   for _, id in ipairs(ordinary_windows(self.tabpage)) do
-    if id == anchor or member(self, id) then
+    -- Reopening may precede retirement of the previous generation. Its
+    -- pending close must not make the new pair collapse and rebuild.
+    if id == anchor or member(self, id) or self.retiring_winids[id] then
       local pos = api.nvim_win_get_position(id)
       top, left = math.min(top, pos[1]), math.min(left, pos[2])
       bottom = math.max(
@@ -459,10 +449,25 @@ local function preflight(self, orientation, rect, active)
   return resolve(self, rect, panes, orientation)
 end
 
-local function save_view(pane)
+local function save_view(pane, resizing)
   local id = pane.winid
   if valid_win(id) and api.nvim_win_get_buf(id) == pane.bufnr then
-    pane.views[pane.bufnr] = api.nvim_win_call(id, fn.winsaveview)
+    local previous = pane.views[pane.bufnr]
+    local view = api.nvim_win_call(id, fn.winsaveview)
+    -- The TUI can clamp an inactive float before VimResized. Preserve the
+    -- pre-clamp scroll offset when that same row no longer fits in the frame.
+    if
+      resizing
+      and previous
+      and previous.lnum == view.lnum
+      and id ~= api.nvim_get_current_win()
+      and pane.last_height
+      and api.nvim_win_get_height(id) < pane.last_height
+      and previous.lnum - previous.topline >= api.nvim_win_get_height(id)
+    then
+      view.topline = previous.topline
+    end
+    pane.views[pane.bufnr] = view
   end
 end
 
@@ -782,7 +787,11 @@ local function attach(self, pane, lease, retained_writer)
     return false
   end
 
-  local has_actions = ctx.winid and (#self.close_specs > 0 or #pane.actions > 0)
+  local borrowed = ctx.role == "code" or ctx.attachment == "borrowed_readonly"
+  local close_specs = self.default_close and borrowed and {} or self.close_specs
+  local explicit_help = pane.opts.help_key and pane.opts.help_key ~= ""
+  local has_actions = ctx.winid
+    and (#close_specs > 0 or #pane.actions > 0 or explicit_help or not borrowed)
   local source
   if has_actions and widget and widget.selection_source then
     source = widget:selection_source()
@@ -804,7 +813,15 @@ local function attach(self, pane, lease, retained_writer)
   end
 
   if has_actions then
-    local specs = vim.list_extend(vim.list_extend({}, self.close_specs), pane.actions)
+    local specs = vim.list_extend(vim.list_extend({}, close_specs), pane.actions)
+    -- Window IDs change across collapse, reflow and prompt takeover. Keep
+    -- the mapping history with the pane and its original buffer instead.
+    for bufnr in pairs(pane.mapping_states) do
+      if not api.nvim_buf_is_valid(bufnr) then
+        pane.mapping_states[bufnr] = nil
+      end
+    end
+    pane.mapping_states[ctx.bufnr] = pane.mapping_states[ctx.bufnr] or {}
     binding.actions = require("devon.actions").attach(ctx.bufnr, specs, {
       winid = ctx.winid,
       pane = pane.name,
@@ -813,6 +830,7 @@ local function attach(self, pane, lease, retained_writer)
       source = source,
       role = ctx.role,
       help_key = pane.opts.help_key,
+      _mapping_state = pane.mapping_states[ctx.bufnr],
       setup_opts = self.setup_opts,
       client = self.client,
       icons = pane.opts.icons,
@@ -953,6 +971,7 @@ local function make_window(self, pane)
       end,
     })
   )
+  handle.layout_managed = true
   handle:set_chrome("left", pane.slots.left)
   handle:set_chrome("center", pane.slots.center)
   handle:set_chrome("right", pane.slots.right)
@@ -1043,7 +1062,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
   end
   for i = #self.pane_order, 1, -1 do
     local pane = self.panes[self.pane_order[i]]
-    save_view(pane)
+    save_view(pane, true)
     if pane.winid and rebuild and pane.winid ~= plan[1].opts.win then
       detach(pane, errors)
       close_native(self, pane, errors, losses)
@@ -1087,7 +1106,21 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     if opening then
       id = handle:open(opts)
     else
-      if pane ~= anchor_pane and not vim.deep_equal(pane.geometry, opts) then
+      -- On returning to a tab the configured height can be correct while
+      -- the actual float is still clamped to the foreground command area.
+      if
+        pane ~= anchor_pane
+        and (
+          not vim.deep_equal(pane.geometry, opts)
+          or (
+            self.mode == "float"
+            and (
+              api.nvim_win_get_height(pane.winid) ~= entry.config.height
+              or api.nvim_win_get_width(pane.winid) ~= entry.config.width
+            )
+          )
+        )
+      then
         handle:update(opts)
       end
       id = handle:winid()
@@ -1167,7 +1200,46 @@ local function update_bindings(self, resized)
   end
 end
 
-local function relayout(self, active, resized)
+local function remember_geometry(self, rect)
+  self.editor_rect = rect
+  self.applied_rect = rect
+  for _, name in ipairs(self.pane_order) do
+    local pane = self.panes[name]
+    local id = live_window(pane)
+    if id then
+      pane.last_width, pane.last_height = api.nvim_win_get_width(id), api.nvim_win_get_height(id)
+    end
+  end
+end
+
+local function needs_resize(self, rect, measure)
+  local old = self.applied_rect
+  if rect.reserved ~= old.reserved or rect.row ~= old.row then
+    return true
+  end
+  if not measure and self.mode == "float" then
+    return false
+  end
+  if rect.width ~= old.width or rect.height ~= old.height or rect.anchor ~= old.anchor then
+    return true
+  end
+  for _, name in ipairs(self.pane_order) do
+    local pane = self.panes[name]
+    local id = live_window(pane)
+    if
+      id
+      and (
+        api.nvim_win_get_width(id) ~= pane.last_width
+        or api.nvim_win_get_height(id) ~= pane.last_height
+      )
+    then
+      return true
+    end
+  end
+  return false
+end
+
+local function relayout(self, active, resized, rect)
   if self.plan_closed ~= nil then
     return false
   end
@@ -1175,7 +1247,10 @@ local function relayout(self, active, resized)
     self:close()
     return false
   end
-  local rect = available_rect(self)
+  rect = rect or available_rect(self)
+  if not rect.height then
+    return false
+  end
   local orientation = resolve_orientation(self, rect)
   local plan = preflight(self, orientation, rect, active)
   if not plan then
@@ -1212,6 +1287,7 @@ local function relayout(self, active, resized)
   if self.state == "open" and self.relayout_gen == generation then
     if committed then
       self.plan_closed = nil
+      remember_geometry(self, rect)
     else
       self.orientation_actual = previous
       attempt(errors, self.close, self)
@@ -1396,9 +1472,22 @@ local function watch_layout(self)
   local group = api.nvim_create_augroup("DevonLayout_" .. self.registry_id, { clear = true })
   self.resize_augroup = group
   local generation = self.relayout_gen
-  self.resize_update = guard.coalesce(function()
+  self.resize_update = win._watch_geometry(group, self.tabpage, function()
+    self.editor_rect = style._editor_rect(self.tabpage, self.editor_rect)
+  end, function(id)
+    return member(self, id)
+      or (
+        self.mode == "split"
+        and valid_win(id)
+        and ordinary(id)
+        and api.nvim_win_get_tabpage(id) == self.tabpage
+      )
+  end, function(force, measure)
     if self.state == "open" and self.relayout_gen == generation then
-      relayout(self, self.focused_pane, true)
+      local rect = available_rect(self)
+      if rect.height and (force or needs_resize(self, rect, measure)) then
+        relayout(self, self.focused_pane, true, rect)
+      end
     end
   end)
   self.focus_update = guard.coalesce(function()
@@ -1416,27 +1505,6 @@ local function watch_layout(self)
       end
     end
   end)
-  api.nvim_create_autocmd("VimResized", { group = group, callback = self.resize_update.trigger })
-  api.nvim_create_autocmd("WinResized", {
-    group = group,
-    callback = function()
-      local windows = vim.list_extend({}, vim.v.event.windows or {})
-      for _, id in ipairs(windows) do
-        if
-          member(self, id)
-          or (
-            self.mode == "split"
-            and valid_win(id)
-            and ordinary(id)
-            and api.nvim_win_get_tabpage(id) == self.tabpage
-          )
-        then
-          self.resize_update.trigger()
-          break
-        end
-      end
-    end,
-  })
   api.nvim_create_autocmd("WinEnter", {
     group = group,
     callback = function()
@@ -1570,6 +1638,7 @@ function Layout:open()
   end
   self.plan_closed = nil
   self.state = "open"
+  remember_geometry(self, rect)
   emit_orientation(self, previous)
   return self.state == "open"
 end
@@ -1619,6 +1688,7 @@ function Layout:destroy()
       attempt(errors, pane.win.destroy, pane.win)
       pane.win = nil
     end
+    pane.mapping_states = {}
     destroy_widget(pane.widget)
     destroy_widget(pane.suspended_widget)
     pane.widget, pane.suspended_widget, pane.winid, pane.is_visible = nil, nil, nil, false
@@ -2075,6 +2145,7 @@ function M.new(spec)
     expected_winids = {},
     retiring_winids = {},
     retiring_windows = {},
+    default_close = spec.close_keys == nil,
     close_specs = {},
     listeners = {},
     widget_destroyed = {},
@@ -2141,6 +2212,7 @@ function M.new(spec)
         actions = pane_spec.actions or {},
         slots = { left = opts.title, center = opts.center, right = opts.footer },
         views = {},
+        mapping_states = {},
       }
       pane.public = setmetatable({ name = pane.name, _pane = pane, _layout = self }, Pane)
       self.panes[pane.name], self.pane_order[index] = pane, pane.name

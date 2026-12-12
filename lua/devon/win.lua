@@ -103,7 +103,11 @@ local function split_parent(node, winid)
   end
 end
 
-local function split_neighbor(winid, tabpage, preferred)
+local function contains_window(frame, id)
+  return frame and id and ((frame[1] == "leaf" and frame[2] == id) or split_parent(frame, id))
+end
+
+local function split_neighbor(winid, tabpage, preferred, host)
   local kind, siblings, index =
     split_parent(vim.fn.winlayout(api.nvim_tabpage_get_number(tabpage)), winid)
   if not kind then
@@ -112,11 +116,18 @@ local function split_neighbor(winid, tabpage, preferred)
   local before = kind == "row" and "left" or "above"
   local after = kind == "row" and "right" or "below"
   local previous, following = siblings[index - 1], siblings[index + 1]
+  -- A moved split can still share a boundary with the same host, now on
+  -- the opposite side. Prefer that boundary over the constructor's hint.
+  if contains_window(following, host) then
+    preferred = before
+  elseif contains_window(previous, host) then
+    preferred = after
+  end
   if following and (preferred == before or not previous) then
-    return edge_window(following, false), before
+    return edge_window(following, false), before, following
   end
   if previous then
-    return edge_window(previous, true), after
+    return edge_window(previous, true), after, previous
   end
 end
 
@@ -143,12 +154,17 @@ local function validate_tabpage(tabpage, winid)
 end
 
 local function popup_geometry(self, opts, origin)
-  local tabpage = opts.tabpage
+  local tabpage = self._winid and api.nvim_win_get_tabpage(self._winid)
+    or opts.tabpage
+    or origin.tabpage
   local anchor = anchor_window(opts)
   if not anchor or anchor == 0 then
     anchor = origin.anchor_win or origin.winid
   end
-  if tabpage and (opts.relative == "win" or opts.relative == "cursor") and valid_win(anchor) then
+  if opts.relative == "win" or opts.relative == "cursor" then
+    if not valid_win(anchor) then
+      return { fits = false }, anchor
+    end
     assert(api.nvim_win_get_tabpage(anchor) == tabpage, "float anchor is outside its tabpage")
   end
   local owner_zindex
@@ -163,19 +179,18 @@ local function popup_geometry(self, opts, origin)
     owner_win = anchor,
     owner_zindex = opts.owner_zindex or owner_zindex,
   })
-  local function resolve()
-    return style.popup_opts(geo_opts, self.setup_opts)
+  if not self.layout_managed then
+    local rect = style._editor_rect(tabpage, self.editor_rect)
+    self.editor_rect = rect
+    if opts.relative ~= "win" then
+      geo_opts.avail_height = opts.avail_height or rect.height or 0
+      geo_opts.avail_row = opts.avail_row or (opts.relative ~= "cursor" and rect.row or nil)
+    end
   end
-  local geo = tabpage
-      and tabpage ~= api.nvim_get_current_tabpage()
-      and api.nvim_win_call(api.nvim_tabpage_get_win(tabpage), resolve)
-    or resolve()
+  local geo = style.popup_opts(geo_opts, self.setup_opts)
   geo.config.border = geo.border
   -- Native minimal style changes options implicitly. Devon tracks its own local writes.
   geo.config.style = nil
-  if geo.config.relative == "cursor" and not valid_win(anchor) then
-    geo.fits = false
-  end
   return geo, anchor
 end
 
@@ -426,6 +441,11 @@ local function resume_options(self, winid)
 end
 
 local function stop_watching(self)
+  if self.resize_update then
+    self.resize_update.cancel()
+    self.resize_update = nil
+  end
+  self.editor_rect = nil
   if self.focus_update then
     self.focus_update.cancel()
     self.focus_update = nil
@@ -504,8 +524,102 @@ function Win:_observe_buffer()
   end
 end
 
+-- Both layouts and standalone floats coalesce the same editor events. A
+-- topology-only notification must not apply an unrelated, silent screen resize.
+function M._watch_geometry(group, tab, leave, relevant, update)
+  local force, measure = false, false
+  local pending = guard.coalesce(function()
+    local full, recheck = force, measure
+    force, measure = false, false
+    if api.nvim_tabpage_is_valid(tab) then
+      update(full, recheck)
+    end
+  end)
+  api.nvim_create_autocmd("TabLeave", {
+    group = group,
+    callback = function()
+      if tab == api.nvim_get_current_tabpage() then
+        leave()
+      end
+    end,
+  })
+  api.nvim_create_autocmd("OptionSet", {
+    group = group,
+    pattern = { "cmdheight", "laststatus", "showtabline" },
+    callback = pending.trigger,
+  })
+  api.nvim_create_autocmd({ "WinNew", "WinClosed", "TabNew", "TabClosed", "CmdlineLeave" }, {
+    group = group,
+    callback = pending.trigger,
+  })
+  api.nvim_create_autocmd({ "VimResized", "WinResized", "TabEnter" }, {
+    group = group,
+    callback = function(ev)
+      if ev.event == "VimResized" then
+        force = true
+      elseif ev.event == "TabEnter" then
+        measure = measure or tab == api.nvim_get_current_tabpage()
+      else
+        for _, id in ipairs(vim.list_extend({}, vim.v.event.windows or {})) do
+          if relevant(id) then
+            measure = true
+            break
+          end
+        end
+      end
+      pending.trigger()
+    end,
+  })
+  return pending
+end
+
+local function watch_float(self, id)
+  local tab = api.nvim_win_get_tabpage(id)
+  self.resize_update = M._watch_geometry(self.augroup, tab, function()
+    self.editor_rect = style._editor_rect(tab, self.editor_rect)
+  end, function(changed)
+    return changed == id
+      or (
+        self.style.relative == "win"
+        and changed == (anchor_window(self.style) or self.origin.anchor_win or self.origin.winid)
+      )
+  end, function(force, measure)
+    if self:winid() ~= id or not self:is_open() or self.closing or self.retiring then
+      return
+    end
+    local old = self.editor_rect
+    local rect = style._editor_rect(tab, old)
+    if not (force or measure or rect.row ~= old.row or rect.reserved ~= old.reserved) then
+      return
+    end
+    local geo, anchor = popup_geometry(self, self.style, self.origin)
+    if not geo.fits then
+      return
+    end
+    local cfg, desired = api.nvim_win_get_config(id), geo.config
+    -- Fit rescue toggles the entire border. Remeasuring Neovim's expanded
+    -- glyphs would mistake a named border for a wider one at ambiwidth=double.
+    local borderless = cfg.border == nil or cfg.border == "none"
+    if
+      cfg.width ~= desired.width
+      or cfg.height ~= desired.height
+      or api.nvim_win_get_width(id) ~= desired.width
+      or api.nvim_win_get_height(id) ~= desired.height
+      or cfg.row ~= desired.row
+      or cfg.col ~= desired.col
+      or borderless ~= (desired.border == "none")
+    then
+      configure_float(id, desired, anchor)
+      apply_chrome(self)
+    end
+  end)
+end
+
 local function watch_window(self, winid)
   self.augroup = api.nvim_create_augroup("DevonWin" .. winid, { clear = false })
+  if self.mode == "float" and not self.layout_managed then
+    watch_float(self, winid)
+  end
   buf._track_window(winid, function(bufnr)
     return self._bufnr == bufnr or self.swapping == bufnr or self.retiring == true
   end)
@@ -1227,6 +1341,7 @@ function Win:open(cfg)
     if anchor == 0 and not is_ordinary(current) and vim.fn.has("nvim-0.12") == 1 then
       anchor = edge_window(vim.fn.winlayout(), true)
     end
+    origin.anchor_win = anchor == 0 and current or anchor
     geo = split_geometry(self, self.style, anchor)
   end
   if not geo.fits then
@@ -1297,7 +1412,7 @@ function Win:hide()
       return false
     end
     local preferred = self.style.position or "below"
-    local anchor, direction = split_neighbor(winid, tabpage, preferred)
+    local anchor, direction = split_neighbor(winid, tabpage, preferred, self.origin.anchor_win)
     anchor, direction = anchor or sibling, direction or preferred
     local size = split_axis(direction) == "width" and api.nvim_win_get_width(winid)
       or api.nvim_win_get_height(winid)
@@ -1362,7 +1477,7 @@ local function show_split(self, winid)
   if not geo.fits then
     return false
   end
-  return pcall(api.nvim_win_set_config, winid, {
+  local ok = pcall(api.nvim_win_set_config, winid, {
     split = parked.direction,
     win = anchor,
     width = geo.width,
@@ -1370,6 +1485,10 @@ local function show_split(self, winid)
     hide = false,
     focusable = true,
   })
+  if ok and self.origin then
+    self.origin.anchor_win = anchor
+  end
+  return ok
 end
 
 function Win:show()
@@ -1420,24 +1539,63 @@ end
 local function resize_split(self, opts, changes)
   local winid = self._winid
   local tabpage = api.nvim_win_get_tabpage(winid)
-  local anchor, direction = split_neighbor(winid, tabpage, opts.position or "below")
+  local anchor, direction, frame =
+    split_neighbor(winid, tabpage, opts.position or "below", self.origin.anchor_win)
   if not anchor then
     return split_geometry(self, opts, winid)
   end
   local axis = split_axis(direction)
-  local get_size = axis == "width" and api.nvim_win_get_width or api.nvim_win_get_height
+  local side = axis == "width"
+  local get_size = side and api.nvim_win_get_width or api.nvim_win_get_height
+  local current, adjacent = get_size(winid), get_size(anchor)
+  local together = current + adjacent + 1
   local avail_key = "avail_" .. axis
   local geo = split_geometry(
     self,
     vim.tbl_extend("force", opts, {
       position = direction,
-      [avail_key] = opts[avail_key] or (get_size(winid) + get_size(anchor) + 1),
+      [avail_key] = math.min(opts[avail_key] or together, together),
     }),
     anchor
   )
-  if geo.fits and (changes[axis] ~= nil or changes[avail_key] ~= nil) then
-    local set_size = axis == "width" and api.nvim_win_set_width or api.nvim_win_set_height
-    set_size(winid, geo[axis])
+  if not geo.fits or (changes[axis] == nil and changes[avail_key] == nil) then
+    return geo
+  end
+  local kind = side and "row" or "col"
+  if frame[1] ~= "leaf" then
+    -- A further split along our axis has independent internal boundaries.
+    -- The legacy setter could change one of those instead of this pair.
+    for _, child in ipairs(frame[2]) do
+      if child[1] ~= "leaf" then
+        return geo
+      end
+    end
+  end
+  if fixed_frame(frame, kind) or vim.wo[winid][side and "winfixwidth" or "winfixheight"] then
+    return geo
+  end
+  local minimum = math.max(1, side and vim.o.winminwidth or vim.o.winminheight)
+  local requested = math.min(geo[axis], current + adjacent - minimum)
+  if requested == current or requested < minimum then
+    return geo
+  end
+  -- The moving edge must face the adjacent frame. The legacy setters always
+  -- move the right/bottom edge first, so resize the preceding frame instead.
+  if api.nvim_win_resize then
+    local edge = direction == "above" and "top" or direction == "below" and "bottom" or direction
+    api.nvim_win_resize(
+      winid,
+      side and requested or -1,
+      side and -1 or requested,
+      { anchor = edge }
+    )
+  else
+    local set_size = side and api.nvim_win_set_width or api.nvim_win_set_height
+    if direction == "right" or direction == "below" then
+      set_size(anchor, adjacent - (requested - current))
+    else
+      set_size(winid, requested)
+    end
   end
   return geo
 end

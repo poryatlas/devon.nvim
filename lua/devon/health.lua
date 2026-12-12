@@ -3,15 +3,56 @@ local M = {}
 local source = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(source, ":p:h:h:h")
 
+local samples = { "0.11.0", "0.12.0", "0.12.6", "0.12.7", "0.13.0" }
+
+local function component(n)
+  return type(n) == "number" and n >= 0 and n % 1 == 0
+end
+
+-- Describe the installed revision. A matrix entry alone says nothing about
+-- the results of an individual checkout or the timing of a support change.
+local function report_version(health, v)
+  local known = type(v) == "table"
+    and component(v.major)
+    and component(v.minor)
+    and component(v.patch)
+    and (v.prerelease == nil or (type(v.prerelease) == "string" and v.prerelease ~= ""))
+  local release = known and not v.prerelease
+  local below = known
+    and v.major == 0
+    and (v.minor < 11 or (v.minor == 11 and v.patch == 0 and not release))
+  local display = known and tostring(v) or "unknown"
+  local minimum = not known and health.warn or below and health.error or health.ok
+  minimum(("Neovim %s (minimum 0.11.0)"):format(display))
+  health.info("Target lines: 0.11.x, 0.12.x")
+  health.info("Qualification samples: " .. table.concat(samples, ", "))
+  local report, detail
+  local tuple = known and ("%d.%d.%d"):format(v.major, v.minor, v.patch)
+  if not known then
+    report, detail = health.warn, "Unknown build, cannot verify minimum"
+  elseif below then
+    report, detail = health.error, "Below minimum, upgrade to a supported release"
+  elseif not release then
+    report, detail =
+      health.warn, v.prerelease:match("^dev") and "Development build" or "Pre-release build"
+  elseif v.major == 0 and (v.minor == 11 or v.minor == 12) then
+    report, detail = health.ok, "Within target lines"
+  elseif tuple == "0.13.0" then
+    report, detail = health.info, "Outside target lines (transition sample)"
+  else
+    report, detail = health.warn, "Outside target lines"
+  end
+  local fixed = release and vim.tbl_contains(samples, tuple)
+  report(detail .. ", fixed sample: " .. (fixed and "yes" or "no"))
+  health.info("See the delivery record for the tested revision and results.")
+end
+
 function M.check()
   local devon = require("devon")
   local theme = require("devon.theme")
   local health = vim.health
   health.start("Devon UI kernel")
-  local version = vim.version()
-  local supported = vim.fn.has("nvim-0.11.0") == 1
-  local report_version = supported and health.ok or health.error
-  report_version(("Neovim %s (minimum 0.11.0)"):format(tostring(version)))
+  report_version(health, vim.version())
   health.ok("Runtime dependencies: native Neovim and Lua")
   if vim.fn.isdirectory(root .. "/plugin") == 1 then
     health.error("Unexpected plugin/ directory under " .. root)

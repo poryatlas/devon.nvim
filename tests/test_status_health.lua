@@ -94,6 +94,65 @@ do
   assert(not report:find("\nwarn ", 1, true) and not report:find("\nerror ", 1, true), report)
 end
 
+do
+  assert(
+    vim.tbl_count(devon.features.stable) == 14 and vim.tbl_count(devon.features.experimental) == 2
+  )
+  for _, name in ipairs({ "layout.toggle_zoom", "tree.has_children", "confirm.preview", "preview" }) do
+    assert(not devon.has(name))
+  end
+  assert(not pcall(devon.layout.new, { mode = "float", root = {} }))
+  for _, key in ipairs({ "preview", "arm_delay_ms", "on_regenerate" }) do
+    local options = { title = "Reserved" }
+    options[key] = ({ preview = {}, arm_delay_ms = 500, on_regenerate = function() end })[key]
+    assert(not pcall(devon.confirm, options, function() end), key)
+  end
+  local real = health()
+  expect_health(real, {
+    "info Target lines: 0.11.x, 0.12.x",
+    "info Qualification samples: 0.11.0, 0.12.0, 0.12.6, 0.12.7, 0.13.0",
+    "delivery record",
+  })
+  -- Supply controlled tuples to the public check, restoring even on an assertion.
+  for _, sample in ipairs({
+    { "0.10.4", "error", "error Below minimum", false },
+    { "0.11.0-rc1", "error", "error Below minimum", false },
+    { "0.11.0", "ok", "ok Within target lines", true },
+    { "0.11.2", "ok", "ok Within target lines", false },
+    { "0.12.0", "ok", "ok Within target lines", true },
+    { "0.12.6", "ok", "ok Within target lines", true },
+    { "0.12.7", "ok", "ok Within target lines", true },
+    { "0.12.8", "ok", "ok Within target lines", false },
+    { "0.12.0-rc1", "ok", "warn Pre-release", false },
+    { "0.13.0-dev", "ok", "warn Development", false },
+    { "0.13.0", "ok", "info Outside target lines (transition sample)", true },
+    { "0.13.1", "ok", "warn Outside target lines", false },
+    { "1.0.0", "ok", "warn Outside target lines", false },
+    { "unknown", "warn", "warn Unknown build", false },
+    { "invalid", "warn", "warn Unknown build", false },
+  }) do
+    local name, minimum, details, in_matrix = unpack(sample)
+    local version = vim.version.parse(name)
+    if name == "invalid" then
+      version = { major = 0, minor = 12, patch = 0, prerelease = {} }
+    end
+    local real_version = vim.version
+    vim.version = function()
+      return version
+    end
+    local ok, report = pcall(health)
+    vim.version = real_version
+    assert(ok, report)
+    expect_health(
+      report,
+      { minimum .. " Neovim ", details, "fixed sample: " .. (in_matrix and "yes" or "no") }
+    )
+    if minimum == "error" then
+      expect_health(report, { "upgrade" })
+    end
+  end
+end
+
 local function main_loop()
   assert(not vim.in_fast_event())
   api.nvim_get_current_win()
@@ -345,3 +404,73 @@ for _, item in ipairs(devon.status_items()) do
   assert(item.key ~= "failed-hook")
 end
 devon.setup({ on_status_change = function() end })
+
+-- Same complete key across clients, controlled publication order even in one millisecond.
+do
+  local received, snapshots = {}, {}
+  devon.setup({
+    progress_sink = function(item)
+      received[#received + 1] = vim.deepcopy(item)
+      item.key, item.percent, item.updated_at = "mutated", 999, -1
+    end,
+  })
+  for _, item in ipairs(devon.status_items()) do
+    publish("clear", item.key, { done = true, clear_after_ms = 0 })
+  end
+  local clock = vim.uv.hrtime
+  local base = math.floor(clock() / 1e6)
+  local now = base
+  vim.uv.hrtime = function()
+    return now * 1e6 + 500000
+  end
+  local ok, err = pcall(function()
+    publish("other", "beta:build")
+    for i, entry in ipairs({ {}, { percent = 0 }, { percent = 100 } }) do
+      if i == 3 then
+        now = now + 1
+      end
+      entry.status, entry.source = "running", "client-" .. i
+      publish("50%\nready", "alpha:build", entry)
+      local items = devon.status_items()
+      assert(#items == 2 and items[2].key == "beta:build" and items[2].updated_at == base)
+      local item = items[1]
+      assert(item.key == "alpha:build" and item.updated_at == now and item.source == entry.source)
+      assert(item.percent == entry.percent and item.done == false and item.status == "running")
+      assert(vim.deep_equal(received[#received], item))
+      snapshots[i] = item
+    end
+  end)
+  vim.uv.hrtime = clock
+  assert(ok, err)
+  assert(snapshots[1].percent == nil and snapshots[2].percent == 0 and snapshots[3].percent == 100)
+  assert(snapshots[1].updated_at == base and snapshots[2].updated_at == base)
+  assert(devon.status() == "50% ready (+1)")
+  _G.DevonTestStatus = function(width)
+    return devon.status({ max_width = width })
+  end
+  for _, width in ipairs({ 8, 10, 14, 40 }) do
+    local text = devon.status({ max_width = width })
+    local escaped = devon.status({ max_width = width, escape_statusline = true })
+    local expression = ("%%{v:lua.DevonTestStatus(%d)}"):format(width)
+    for _, format in ipairs({ expression, escaped }) do
+      local actual = api.nvim_eval_statusline(format, { maxwidth = width }).str
+      assert(text == actual, vim.inspect({ format, actual, text }))
+    end
+  end
+  _G.DevonTestStatus = nil
+  local before = math.floor(clock() / 1e6)
+  local fast
+  devon.testing.run_fast_event(function()
+    publish("async", "alpha:build")
+    fast = devon.status_items()[1]
+    assert(fast.updated_at >= before and fast.updated_at <= math.floor(clock() / 1e6))
+    assert(received[#received].text ~= "async")
+  end)
+  assert(vim.deep_equal(fast, received[#received]))
+  local started = clock()
+  publish("default lifetime", "alpha:build", { status = "success" })
+  assert(vim.wait(4500, function()
+    return #devon.status_items() == 1
+  end, 5))
+  assert(clock() - started >= 3000 * 1e6 and devon.status_items()[1].key == "beta:build")
+end

@@ -1,124 +1,34 @@
-local uv = vim.uv
-local root = vim.fs.dirname(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")))
-local bin = vim.fn.exepath(vim.env.NVIM_BIN or vim.v.progpath)
-assert(bin ~= "", "Neovim executable unavailable (NVIM_BIN)")
+local attached =
+  dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua")
 
-local stdin, stdout, stderr = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false)
-local unpacker = vim.mpack.Unpacker()
-local responses = {}
-local serial, flushes, output_bytes = 0, 0, 0
-local exited, transport_error, cmdline_flush, version
-local stdout_closed, stderr_closed = false, false
-local error_tail = ""
+-- Exercise the shared transport without enabling ui2, including on 0.11.
+if arg[1] == "plain" then
+  local ok, err = pcall(attached.run, function(ui)
+    ui.eventually("intentional timeout", "return {false}")
+  end, { timeout = 250 })
+  assert(not ok and tostring(err):find("timed out waiting for intentional timeout", 1, true), err)
+  attached.run(function(ui)
+    ui.input("idevon_plain_surface<Esc>")
+    ui.wait_marker()
+    local before = ui.flushes()
+    ui.resize(81, 22)
+    ui.eventually(
+      "plain UI input and size",
+      [[
+      return {vim.api.nvim_get_current_line() == "devon_plain_surface" and vim.o.columns == 81 and vim.o.lines == 22}
+    ]]
+    )
+    ui.await("resize flush", function()
+      return ui.flushes() > before
+    end)
+    assert(not ui.exec('return package.loaded["vim._core.ui2"] ~= nil'))
+  end, { marker = "devon_plain_surface" })
+  print("PASS plain attached UI")
+  return
+end
+
 local marker = "devon_ui2_surface"
-
-local function now()
-  return uv.hrtime() / 1e6
-end
-
-local deadline = now() + 20000
-
-local function step_deadline()
-  return math.min(deadline, now() + 3000)
-end
-
-local function receive(chunk)
-  local offset = 1
-  while offset <= #chunk do
-    local packet
-    packet, offset = unpacker(chunk, offset)
-    if packet == nil then
-      break -- The unpacker retains the partial frame for the next read.
-    elseif packet[1] == 1 then
-      responses[packet[2]] = packet
-    elseif packet[1] == 2 and packet[2] == "redraw" then
-      for _, event in ipairs(packet[3]) do
-        if event[1] == "flush" then
-          flushes = flushes + 1
-        elseif event[1] == "grid_line" and not cmdline_flush then
-          for i = 2, #event do
-            local cells = {}
-            for _, cell in ipairs(event[i][4]) do
-              cells[#cells + 1] = cell[1]
-            end
-            if table.concat(cells):find(marker, 1, true) then
-              cmdline_flush = flushes + 1
-            end
-          end
-        end
-      end
-    end
-  end
-end
-
-local child_log = vim.fn.tempname()
-local child_env = {}
-local env = vim.fn.environ()
-env.NVIM_LOG_FILE = child_log
-for key, value in pairs(env) do
-  child_env[#child_env + 1] = key .. "=" .. value
-end
-local child, spawn_error = uv.spawn(bin, {
-  args = { "--embed", "-u", "NONE", "-i", "NONE", "--noplugin", "-n", "--cmd", "set rtp^=." },
-  cwd = root,
-  env = child_env,
-  stdio = { stdin, stdout, stderr },
-}, function(code, signal)
-  exited = { code, signal }
-end)
-
-local function write(packet)
-  assert(stdin:write(vim.mpack.encode(packet), function(err)
-    transport_error = transport_error or err
-  end))
-end
-
-local function await(label, ready, limit)
-  local ms = math.max(1, math.ceil(limit - now()))
-  local ok = vim.wait(ms, function()
-    return ready() or transport_error ~= nil or exited ~= nil
-  end, 5)
-  assert(not transport_error, label .. " transport failed: " .. tostring(transport_error))
-  assert(not exited, label .. " interrupted by child exit: " .. vim.inspect(exited))
-  assert(ok, "timed out waiting for " .. label)
-end
-
-local function rpc(method, ...)
-  serial = serial + 1
-  write({ 0, serial, method, { ... } })
-  await(method, function()
-    return responses[serial] ~= nil
-  end, step_deadline())
-  local response = responses[serial]
-  responses[serial] = nil
-  assert(response[3] == vim.NIL, method .. " failed: " .. vim.inspect(response[3]))
-  return response[4]
-end
-
-local function exec(code, ...)
-  return rpc("nvim_exec_lua", code, { ... })
-end
-
-local function eventually(label, code, ...)
-  local limit = step_deadline()
-  local actual
-  repeat
-    local ready
-    ready, actual = unpack(exec(code, ...))
-    if ready then
-      return
-    end
-    vim.wait(10, function()
-      return exited ~= nil or transport_error ~= nil
-    end, 5)
-  until now() >= limit
-  error("timed out waiting for " .. label .. "\nLast state: " .. vim.inspect(actual))
-end
-
-local function input(keys)
-  assert(rpc("nvim_input", keys) == #keys, "child did not accept input " .. keys)
-end
-
+local exec, input, eventually
 local function check_layout(cols, rows, orientation)
   eventually(
     ("%dx%d %s layout"):format(cols, rows, orientation),
@@ -539,34 +449,79 @@ local function check_passive_rows(attachment)
   end
 end
 
-local function run()
-  assert(child, "failed to start embedded Neovim: " .. tostring(spawn_error))
-  stdout:read_start(function(err, chunk)
-    transport_error = transport_error or err
-    if chunk then
-      output_bytes = output_bytes + #chunk
-      local ok, decode_error = pcall(receive, chunk)
-      if not ok then
-        transport_error = "invalid MessagePack: " .. tostring(decode_error)
+local function check_command_rows(ui)
+  for _, margin in ipairs({ 0, 4 }) do
+    ui.resize(80, 22)
+    eventually("initial command geometry", "return {vim.o.columns==80 and vim.o.lines==22}")
+    exec(
+      [[
+      local f=DevonUI2
+      local margin=...
+      f.layout=f.devon.layout.new({
+        mode="float", hysteresis=margin==0 and 0 or nil, panes={{name="a"},{name="b"}},
+      })
+      assert(f.layout:open() and f.layout:orientation()=="vertical")
+      f.primary,f.detail=f.layout:winid("a"),f.layout:winid("b")
+      f.orientations={}
+      f.layout:on("orientation",function(o) table.insert(f.orientations,o) end)
+    ]],
+      margin
+    )
+    input(":" .. string.rep("x", 178))
+    eventually(
+      "three-line command",
+      [[
+      local f=DevonUI2
+      local id=f.ui2.wins.cmd
+      local height=vim.api.nvim_win_is_valid(id) and vim.api.nvim_win_get_height(id)
+      return {height==3 and #vim.fn.getcmdline()==178,{height,vim.o.cmdheight,#vim.fn.getcmdline()}}
+    ]]
+    )
+    ui.resize(81, 22)
+    local overlay = exec("return vim.fn.has('nvim-0.13')==1")
+    local function check(width, height, reserved, orientation)
+      eventually(
+        "command layout " .. orientation,
+        [[
+        local w,h,ch,orientation=...
+        local f=DevonUI2
+        local actual={vim.o.columns,vim.o.lines,vim.o.cmdheight,f.layout:orientation()}
+        return {vim.deep_equal({w,h,ch,orientation},actual),actual}
+      ]],
+        width,
+        height,
+        reserved,
+        orientation
+      )
+    end
+    check(81, 22, overlay and 0 or 3, overlay and "vertical" or "single")
+    input("<Esc>")
+    eventually(
+      "leave long command",
+      "return {vim.api.nvim_get_mode().mode=='n' and vim.o.cmdheight==0}"
+    )
+    check(81, 22, 0, (overlay or margin == 0) and "vertical" or "single")
+    ui.resize(81, 24)
+    check(81, 24, 0, "vertical")
+    exec(
+      [[
+      local f=DevonUI2
+      assert(f.primary==f.layout:winid("a") and vim.api.nvim_get_current_win()==f.primary)
+      if ... then
+        assert(f.detail==f.layout:winid("b") and #f.orientations==0,"overlay changed the layout")
+      else
+        assert(vim.deep_equal(f.orientations,{"single","vertical"}),vim.inspect(f.orientations))
       end
-    else
-      stdout_closed = true
-    end
-  end)
-  stderr:read_start(function(err, chunk)
-    transport_error = transport_error or err
-    if chunk then
-      error_tail = (error_tail .. chunk):sub(-4096)
-    else
-      stderr_closed = true
-    end
-  end)
+      f.layout:destroy()
+    ]],
+      overlay
+    )
+  end
+end
 
-  rpc("nvim_ui_attach", 120, 40, { rgb = true, ext_linegrid = true })
-  await("initial redraw flush", function()
-    return flushes > 0
-  end, step_deadline())
-  version = exec([[
+local function run(ui)
+  exec, input, eventually = ui.exec, ui.input, ui.eventually
+  exec([[
     local api = vim.api
     assert(#api.nvim_list_uis() >= 1, "expected a real RPC UI")
     vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
@@ -575,7 +530,6 @@ local function run()
     vim.o.cmdheight = 0
     assert(vim.o.cmdheight == 0, "failed to enable cmdheight=0")
     DevonUI2 = { ui2 = ui2, host = api.nvim_get_current_win(), tab = api.nvim_get_current_tabpage() }
-    return tostring(vim.version())
   ]])
 
   input(":echo '" .. marker .. "'")
@@ -592,9 +546,7 @@ local function run()
   ]],
     marker
   )
-  await("ui2 command line drawn on the RPC grid", function()
-    return cmdline_flush ~= nil and flushes >= cmdline_flush
-  end, step_deadline())
+  ui.wait_marker()
   input("<Esc>")
   eventually(
     "ui2 command line hidden",
@@ -639,7 +591,7 @@ local function run()
     end)
   ]])
   check_layout(120, 40, "horizontal")
-  rpc("nvim_ui_try_resize", 40, 12)
+  ui.resize(40, 12)
   check_layout(40, 12, "single")
 
   exec([[
@@ -658,7 +610,7 @@ local function run()
     tiny:destroy()
     api.nvim_win_close(anchor, true)
   ]])
-  rpc("nvim_ui_try_resize", 120, 40)
+  ui.resize(120, 40)
   check_layout(120, 40, "horizontal")
 
   exec([[
@@ -752,57 +704,14 @@ local function run()
     f.layout:destroy()
     assert(vim.v.errmsg == "", vim.v.errmsg)
   ]])
+  check_command_rows(ui)
+  ui.resize(120, 40)
+  eventually("restore initial size", "return {vim.o.columns==120 and vim.o.lines==40}")
   check_passive_rows("raw")
   check_passive_rows("pane")
   check_embedded_pane_loss()
   check_embedded_native_close()
 end
 
-local function wait_for_exit(ms)
-  return vim.wait(ms, function()
-    return exited ~= nil
-  end, 5)
-end
-
-local ok, failure = xpcall(run, debug.traceback)
-if child and not exited then
-  pcall(write, { 2, "nvim_command", { "qa!" } })
-  if not wait_for_exit(ok and 2000 or 250) then
-    if ok then
-      ok, failure = false, "child did not exit after qa!"
-    end
-    child:kill("sigterm")
-    if not wait_for_exit(500) then
-      child:kill("sigkill")
-      if not wait_for_exit(2000) then
-        failure = failure .. "\nTimed out reaping embedded Neovim after SIGKILL"
-      end
-    end
-  end
-end
-if exited then
-  vim.wait(250, function()
-    return stdout_closed and stderr_closed
-  end, 5)
-end
-for _, handle in ipairs({ stdin, stdout, stderr, child }) do
-  handle:close()
-end
-uv.fs_unlink(child_log)
-if ok and (not vim.deep_equal(exited, { 0, 0 }) or error_tail ~= "" or transport_error) then
-  ok, failure = false, "unexpected child shutdown: " .. tostring(transport_error or error_tail)
-end
-if not ok then
-  error(
-    ("ui2 driver failed (Neovim %s, %d stdout bytes, %d redraw flushes, exit %s)\n%s\n%s"):format(
-      version or "unknown",
-      output_bytes,
-      flushes,
-      vim.inspect(exited),
-      failure,
-      error_tail
-    ),
-    0
-  )
-end
+local version, flushes = attached.run(run, { marker = marker })
 print(("PASS ui2 + cmdheight=0 (Neovim %s, %d redraw flushes)"):format(version, flushes))

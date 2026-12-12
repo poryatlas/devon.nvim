@@ -12,12 +12,29 @@
 - [ ] Applicable automated checks passed (`sh -n`, link/anchor checks, secret scan, StyLua, or offline headless tests).
 - [ ] `git diff --check` passed and the diff contains only intended changes.
 
-| Verification tier | Neovim / tool versions | Command(s) | Result (`pass` / `fail` / `unavailable`) | Notes or unavailable reason |
+Use one row per version and layer. Keep local and hosted results separate.
+Preserve failures on retry. Record the command, date, OS, build source and
+digest, expected and actual counts, exit status, and a shareable evidence link.
+Use `unavailable` with a reason for missing evidence. Mark only inapplicable
+combinations `N/A`.
+
+- Local clean checkout, expected SHA, actual SHA before and after
+- Pull request base SHA, head SHA, checked-out SHA per job and run link
+- After merge, push before/after SHAs, checked-out SHA per job and run link
+- Delivery record in the PR discussion after matching local and hosted checks
+
+Stage A keeps the 0.11.0 floor and the 0.11.x / 0.12.x support lines.
+Qualify 0.11.0, 0.12.0, 0.12.6, 0.12.7 and 0.13.0. Retest a changed delivery SHA.
+
+| Verification layer | Version and revision | Command and evidence | Result | Notes or reason |
 | --- | --- | --- | --- | --- |
-| Offline headless (`0.11` / `0.12`, 6-point matrix & `0.12` `ui2`) | | | | |
-| Grid snapshots (`experimental`) | | | | |
-| PTY / SSH (`mouse = ""` & redraw) | | | | |
-| Host / standalone client integration | | | | |
+| Offline headless, 9 original suites, added regressions, six sizes, both ultrawide samples | | | | |
+| Attached input on all five and ui2 with cmdheight=0 on all four 0.12/0.13 samples | | | | |
+| Experimental grid, five original screens, one-cell round trip, events and cleanup | | | | |
+| Local PTY, 22 original and added scenarios separately, mouse disabled, clipboard isolation | | | | |
+| Real SSH, terminal settings and bytes each way | | | | |
+| Standalone and both simulated host orders, unchanged level-1 client | | | | |
+| Pinned azalea.nvim, independent clients with/without host, macOS calibration | | | | |
 
 ## Documentation & Compatibility
 

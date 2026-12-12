@@ -203,6 +203,20 @@ def run_case(nvim, directory, case, deadline):
             terminal.send(b"\r")
             terminal.await_event("chain-ready")
             terminal.send(b"\r")
+        elif action == "close-code":
+            terminal.send(b"q")
+        elif action in ("native-code", "sibling"):
+            follow = tuple(map(int, terminal.version.split(".")[:2])) >= (0, 13)
+            terminal.send(b"qalq" + (b"q=" if follow else b"") + b"G0?x\r")
+        elif action == "restore-rows":
+            terminal.send(b"45Gzz]o")
+            terminal.await_event("other")
+            set_size(terminal.fd, 40, 12)
+            terminal.await_event("single")
+            set_size(terminal.fd, 120, 40)
+            terminal.await_event("horizontal")
+            terminal.send(b"]j")
+            terminal.await_event("jobs")
         elif action == "resize":
             set_size(terminal.fd, 70, 55)
             terminal.await_event("vertical")
@@ -214,6 +228,8 @@ def run_case(nvim, directory, case, deadline):
             terminal.await_event("primary")
             set_size(terminal.fd, 120, 40)
             terminal.await_event("horizontal")
+        elif action == "copy-key":
+            terminal.send(b"]y")
         elif action != "yank":
             terminal.fail(f"unknown test case {action!r}")
         terminal.await_event("passed")
@@ -246,6 +262,12 @@ def cases():
             yield f"{surface} {action}", {"action": action, "surface": surface}
     yield "embedded normal-q", {"action": "normal-q", "surface": "embedded"}
     yield "floating prompt chaining", {"action": "chain", "surface": "float"}
+    # Keep the original 22 scenarios above separate from the compatibility cases.
+    yield "borrowed code recording, follow and search", {"action": "native-code"}
+    yield "same-buffer ordinary window recording, follow and search", {"action": "sibling"}
+    yield "explicit close on borrowed code", {"action": "close-code"}
+    yield "restore selected job and viewport after collapse", {"action": "restore-rows"}
+    yield "keyboard copy without clipboard access", {"action": "copy-key"}
 
 
 def interrupt(signum, _frame):
@@ -264,7 +286,10 @@ def main():
         signal.signal(sig, interrupt)
     suite_deadline = time.monotonic() + 40
     failed = 0
-    for name, case in cases():
+    for index, (name, case) in enumerate(cases()):
+        if index == 22:
+            print(f"Original PTY scenarios: {22 - failed}/22 passed", flush=True)
+            suite_deadline = time.monotonic() + 20
         if time.monotonic() >= suite_deadline:
             print(f"FAIL {name}: PTY suite deadline exhausted", file=sys.stderr)
             return 1

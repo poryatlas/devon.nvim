@@ -94,7 +94,31 @@ local function assert_loaded_modules(stage, formatter)
   expect({ ["devon.text"] = formatter }, loaded, stage .. " loaded Devon submodules")
 end
 
+function cases.default_statusline()
+  -- Reading vim.ui loads the native status provider. Its first visible redraw
+  -- on 0.13 registers one Progress listener even without loading Devon.
+  vim.o.laststatus = 2
+  local before = editor_state()
+  local native = vim.o.statusline:find("vim.ui.progress_status", 1, true) ~= nil
+  vim.o.columns = 40
+  vim.cmd("redraw!")
+  local after = editor_state()
+  expect(before.autocmds + (native and 1 or 0), after.autocmds, "first native status redraw")
+  if native then
+    expect(
+      1,
+      #api.nvim_get_autocmds({ event = "Progress", group = "nvim.ui.progress_status" }),
+      "native progress listener"
+    )
+  end
+  vim.o.columns = 80
+  vim.cmd("redraw!")
+  expect(after, editor_state(), "no duplicate native registration")
+  assert(not package.loaded.devon)
+end
+
 function cases.pure_entrypoint()
+  vim.o.statusline = "Devon test"
   vim.o.winborder = "double"
   vim.o.mouse = ""
   vim.o.clipboard = "unnamed"
@@ -165,9 +189,13 @@ function cases.pure_entrypoint()
   end
   expect(before, editor_state(), "compile and fit must be pure")
   assert_loaded_modules("compile and fit", formatter)
+  expect("", devon.status(), "empty status")
+  expect({}, devon.status_items(), "empty progress")
+  expect(before, editor_state(), "status queries remain pure")
 end
 
 function cases.first_render()
+  vim.o.statusline = "Devon test"
   local before = editor_state()
   local devon = require("devon")
   local render = devon.render
@@ -177,6 +205,8 @@ function cases.first_render()
   expect(before, editor_state(), "the editor must be uninitialized before render.apply")
 
   render.apply(bufnr, ns, doc("ok", "DevonOk"))
+  expect(1, #api.nvim_get_autocmds({ event = "BufWipeout", buffer = bufnr }), "one render cleanup")
+  expect(before.autocmds + 2, editor_state().autocmds, "one cleanup and one ColorScheme listener")
   expect(canonical_tokens, devon.theme.CANONICAL_TOKENS, "canonical theme catalog")
   assert_initialized(before.colorscheme)
   for _, name in ipairs(canonical_tokens) do
@@ -193,6 +223,7 @@ function cases.first_render()
 
   render.apply(bufnr, ns, doc("warn", "DevonWarn"))
   expect({ "warn" }, api.nvim_buf_get_lines(bufnr, 0, -1, true), "second render text")
+  expect(before.autocmds + 2, editor_state().autocmds, "no duplicate listeners")
   assert_initialized(before.colorscheme)
 end
 
@@ -792,6 +823,7 @@ function cases.style_resolution()
 end
 
 function cases.style_geometry()
+  vim.o.statusline = "Devon test"
   vim.o.winborder = "shadow"
   vim.o.cmdheight, vim.o.laststatus, vim.o.showtabline = 1, 2, 0
   local before = editor_state()
@@ -847,17 +879,19 @@ function cases.style_geometry()
   local inherit_split = style.split_opts({ role = "panel", win_opts = "inherit" }, {})
   expect("inherit", inherit_split.win_opts, "explicit split window inheritance")
 
-  -- Headless Neovim accepts constrained editor dimensions without mounting a UI.
+  -- Constrained available rectangles are valid even when the TUI cannot be this small.
   vim.o.cmdheight, vim.o.laststatus, vim.o.showtabline = 0, 0, 0
   local tiny_opts = { border = "single", width = 1, height = 1, padding = 0 }
-  vim.o.columns, vim.o.lines = 3, 3
-  local constrained = style.popup_opts(tiny_opts, {})
+  local function tiny(cols, rows, opts)
+    local geometry = { avail_width = cols, avail_height = rows }
+    return style.popup_opts(vim.tbl_extend("force", opts, geometry))
+  end
+  local constrained = tiny(3, 3, tiny_opts)
   expect(true, constrained.fits, "bordered 1x1 interior fit")
   expect(false, constrained.degraded_border, "fitting border must be retained")
   expect("single", constrained.config.border, "fitting native border")
 
-  vim.o.columns, vim.o.lines = 1, 1
-  local rescued = style.popup_opts(tiny_opts, {})
+  local rescued = tiny(1, 1, tiny_opts)
   expect(true, rescued.fits, "borderless 1x1 fit")
   expect(true, rescued.degraded_border, "1x1 border rescue")
   expect("none", rescued.border, "rescued border")
@@ -865,12 +899,11 @@ function cases.style_geometry()
   expect(1, rescued.inner_width, "rescued interior width")
   expect(1, rescued.inner_height, "rescued interior height")
   for _, size in ipairs({ { 0, 1 }, { 1, 0 } }) do
-    vim.o.columns, vim.o.lines = size[1], size[2]
     local label = ("%dx%d float"):format(size[1], size[2])
-    expect(false, style.popup_opts(tiny_opts, {}).fits, label .. " bordered fit")
+    expect(false, tiny(size[1], size[2], tiny_opts).fits, label .. " bordered fit")
     expect(
       false,
-      style.popup_opts({ border = "none", padding = 0 }, {}).fits,
+      tiny(size[1], size[2], { border = "none", padding = 0 }).fits,
       label .. " borderless fit"
     )
     local split = style.split_opts({ avail_width = size[1], avail_height = size[2] }, {})
@@ -878,6 +911,104 @@ function cases.style_geometry()
   end
   expect(before, editor_state(), "geometry preflight must preserve editor state")
   expect(windows, api.nvim_list_wins(), "geometry preflight must not create windows")
+end
+
+function cases.physical_minimum()
+  local style = require("devon").style
+  vim.o.cmdheight, vim.o.laststatus, vim.o.showtabline = 0, 0, 0
+  local width, height = vim.o.columns, vim.o.lines
+  for _, size in ipairs({ { 3, 3 }, { 1, 1 }, { 0, 1 }, { 1, 0 } }) do
+    local cols, rows = unpack(size)
+    local ok, err = pcall(function()
+      vim.o.columns, vim.o.lines = cols, rows
+    end)
+    if ok then
+      local opts = { border = "single", width = 1, height = 1, padding = 0 }
+      local explicit =
+        style.popup_opts(vim.tbl_extend("force", opts, { avail_width = cols, avail_height = rows }))
+      expect({ cols, rows }, { vim.o.columns, vim.o.lines }, "accepted physical dimensions")
+      expect(explicit, style.popup_opts(opts), "physical and explicit constraints match")
+    else
+      assert(tostring(err):match("E59[34]"), tostring(err))
+    end
+    vim.o.columns, vim.o.lines = width, height
+    expect({ width, height }, { vim.o.columns, vim.o.lines }, "physical dimensions restored")
+  end
+end
+
+function cases.popup_relative_border_roundtrip()
+  local ui, testing = require("devon"), require("devon.testing")
+  local host = api.nvim_get_current_win()
+  local anchor = api.nvim_open_win(0, false, {
+    relative = "editor",
+    row = 5,
+    col = 10,
+    width = 3,
+    height = 3,
+    border = "none",
+  })
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, { "X" })
+  local popup = ui.popup({
+    relative = "win",
+    owner_win = anchor,
+    enter = false,
+    bufnr = buf,
+    role = "code",
+    width = 1,
+    height = 1,
+    border = "single",
+  })
+  local id = assert(popup:open())
+  local border = assert(api.nvim_win_get_config(id).border)
+  for _, size in ipairs({ 3, 1, 3 }) do
+    api.nvim_win_set_config(anchor, { width = size, height = size })
+    api.nvim_exec_autocmds("VimResized", { modeline = false })
+    assert(
+      vim.wait(1000, function()
+        local cfg = api.nvim_win_get_config(id)
+        if size == 1 then
+          return cfg.border == nil or cfg.border == "none"
+        end
+        return vim.deep_equal(border, cfg.border)
+      end, 5),
+      "border did not follow " .. size .. "x" .. size .. " anchor"
+    )
+    local cells = testing.grid({ cells = true }).cells
+    expect("X", size == 1 and cells[6][11] or cells[7][12], "content stays inside the anchor")
+    expect({ id, 1, 1, host }, {
+      popup:winid(),
+      api.nvim_win_get_width(id),
+      api.nvim_win_get_height(id),
+      api.nvim_get_current_win(),
+    }, "same popup and focus")
+  end
+  popup:destroy()
+  api.nvim_win_close(anchor, true)
+  api.nvim_buf_delete(buf, { force = true })
+end
+
+function cases.popup_anchor_tabpage()
+  local ui = require("devon")
+  local tab, anchor = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+  vim.cmd.tabnew()
+  local other = api.nvim_get_current_tabpage()
+  for _, relative in ipairs({ "win", "cursor" }) do
+    local popup = ui.popup({ relative = relative, win = anchor, tabpage = other })
+    local ok, err = pcall(popup.open, popup)
+    assert(not ok and tostring(err):find("outside its tabpage", 1, true), tostring(err))
+    popup:destroy()
+  end
+  local popup = ui.popup({ enter = false })
+  local id = assert(popup:open())
+  local ok, err = pcall(popup.update, popup, { tabpage = tab })
+  assert(not ok and tostring(err):find("cannot retarget", 1, true), tostring(err))
+  for _, relative in ipairs({ "win", "cursor" }) do
+    ok, err = pcall(popup.update, popup, { relative = relative, win = anchor })
+    assert(not ok and tostring(err):find("outside its tabpage", 1, true), tostring(err))
+    expect(other, api.nvim_win_get_tabpage(id), "original float stays in its own tab")
+  end
+  popup:destroy()
 end
 
 local function expect_split_error(config, diagnostic)
@@ -1066,7 +1197,11 @@ function cases.split_preflight_equalalways()
     for _, direction in ipairs({ "both", "hor", "ver" }) do
       for _, enabled in ipairs({ false, true }) do
         vim.o.eadirection, vim.o.equalalways = direction, enabled
-        api.nvim_win_set_width(target, 15)
+        if api.nvim_win_resize then
+          api.nvim_win_resize(target, 15, -1, {})
+        else
+          api.nvim_win_set_width(target, 15)
+        end
         expect(15, api.nvim_win_get_width(target), "narrow split target")
         local result = style.split_opts({ win = target, position = "right", width = 10 })
         expect(enabled, result.fits, "equalalways controls redistributable width for " .. direction)

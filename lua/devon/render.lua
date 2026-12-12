@@ -1293,9 +1293,43 @@ function RowEngine:_request_paint()
   self.coalescer.trigger()
 end
 
+-- A listener can synchronously put a removed ID back. Mark every old binding
+-- before notifying anyone, without retaining a history of inactive IDs.
+local function lost_target(dataset, target)
+  return dataset.items_by_id[target.id] == nil
+    or (target.cancel_on_hidden and not dataset.visible_ids[target.id])
+end
+
+local function invalidate_targets(self)
+  for target in pairs(self.targets) do
+    if lost_target(self.dataset, target) then
+      target.invalid = true
+    end
+  end
+end
+
+function M._observe_target(widget, id, cancel_on_hidden, on_change)
+  if getmetatable(widget) ~= RowEngine then
+    return nil -- External models provide their own change notifications.
+  end
+  local targets = widget.targets
+  local target = { id = id, cancel_on_hidden = cancel_on_hidden == true }
+  target.invalid = lost_target(widget.dataset, target)
+  targets[target] = true
+  local unsubscribe = on_change and subscribe(widget.model_listeners, on_change)
+  function target.release()
+    targets[target] = nil
+    if unsubscribe then
+      unsubscribe()
+    end
+  end
+  return target
+end
+
 function RowEngine:_accept(dataset)
   self.dataset = dataset
   self.input_version = self.input_version + 1
+  invalidate_targets(self)
   self:_request_paint()
   emit(self.model_listeners)
 end
@@ -2212,6 +2246,7 @@ function RowEngine:destroy()
   self.destroying, self.destroyed = true, true
   self.adapter = nil
   self.dataset = empty_dataset()
+  invalidate_targets(self)
   self.projection = empty_projection(self.live_selection)
   self.cursor_listeners, self.ready_views = {}, {}
   self.paint_pending, self.cursor_pending = false, false
@@ -2270,6 +2305,7 @@ function M._new_row_engine(adapter)
     dataset = empty_dataset(),
     participants = {},
     ready_views = {},
+    targets = {},
     model_listeners = {},
     cursor_listeners = {},
     effective_padding = 0,

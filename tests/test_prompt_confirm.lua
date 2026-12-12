@@ -980,6 +980,10 @@ function cases.prompt_embedded_commit_rechecks_focus_after_safe_state()
   )
   expect(destination, api.nvim_get_current_win(), "settlement preserves destination focus")
   still_closed(handle, temp)
+  expect(f.original, api.nvim_get_current_buf(), "the destination shares the restored buffer")
+  expect({}, mapping(f.original, "q"), "the ordinary window keeps native recording")
+  expect({}, mapping(f.original, "zX"), "the ordinary window has no pane action")
+  api.nvim_set_current_win(f.winid)
   expect_restored(f, saved)
   api.nvim_win_close(destination, true)
   f.destroy()
@@ -1061,6 +1065,30 @@ function cases.prompt_float_commit_rechecks_owner_after_teardown()
     expect(false, api.nvim_win_is_valid(owner), "explicit owner closes during " .. event)
     expect(expected_terminal("cancel", arguments(), nil), events, "owner loss cancels the commit")
   end
+end
+
+function cases.prompt_takeover_respects_new_user_mappings()
+  local f = pane_fixture()
+  local done, calls = 0, {}
+  local handle = prompt({ pane = f.pane, esc_behavior = "normal" }, function()
+    done = done + 1
+  end)
+  for _, key in ipairs({ "q", "zX" }) do
+    vim.keymap.set("n", key, function()
+      calls[#calls + 1] = key
+    end, { buffer = f.original })
+  end
+  vim.cmd.stopinsert()
+  keys("q")
+  wait_for(function()
+    return not handle:is_open() and done == 1
+  end, "normal q cancels the embedded prompt")
+  assert(f.layout:is_open() and f.pane:focus(), "q dismisses only the prompt")
+  keys("zXq")
+  expect({ "zX", "q" }, calls, "restoring the pane preserves new user mappings")
+  expect(0, f.stats.acted, "restoration did not take back the action key")
+  assert(f.layout:is_open(), "restoration did not take back the close key")
+  f.destroy()
 end
 
 function cases.prompt_takeover_success_and_close_all()
@@ -1485,6 +1513,361 @@ function cases.prompt_embedded_loss_during_initial_swap_or_submission()
       api.nvim_buf_delete(f.original, { force = true })
     end
   end
+end
+
+local attached =
+  dofile(vim.fs.dirname(fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua").run
+
+function cases.prompt_commit_lifetime()
+  attached(function(ui)
+    ui.exec([[
+      local api,devon=vim.api,require("devon")
+      local host=api.nvim_get_current_win()
+      local buf=api.nvim_create_buf(false,true)
+      local count=0
+      PromptTest=devon.prompt({join_newlines="\n"},function(value)
+        count=count+1
+        assert(api.nvim_get_current_win()==host)
+        api.nvim_buf_set_lines(buf,0,-1,true,{tostring(count),value:gsub("\n","/") .. "!"})
+        PromptResult=api.nvim_buf_get_lines(buf,0,-1,true)
+      end)
+    ]])
+    ui.eventually("prompt insert mode", "return {vim.api.nvim_get_mode().mode=='i'}")
+    ui.rpc("nvim_paste", "中\n\nไทย", true, -1)
+    ui.input("<CR><CR>")
+    ui.eventually("one settled paste", "return {PromptResult~=nil}")
+    ui.exec([[
+      PromptTest:cancel()
+      PromptTest:close()
+      assert(vim.deep_equal(PromptResult,{"1","中//ไทย!"}),vim.inspect(PromptResult))
+      assert(vim.v.errmsg=="",vim.v.errmsg)
+    ]])
+  end)
+end
+
+function cases.confirm_attached_lifetime()
+  attached(function(ui)
+    local expected, actual = {}, {}
+    for _, route in ipairs({
+      "enter",
+      "normal",
+      "update",
+      "token",
+      "cancel",
+      "client",
+      "focus",
+      "owner",
+      "late",
+      "queued",
+    }) do
+      ui.exec(
+        [[
+        local route = ...
+        local api, devon = vim.api, require("devon")
+        local token, events = devon.guard.token(), {}
+        local origin = api.nvim_get_current_win()
+        local owner = route == "owner" and api.nvim_open_win(0, false, { split = "right" }) or origin
+        local handle = devon.confirm({
+          title = "Review", owner_win = owner, cancel_on = token, client = "review",
+        }, function(ok)
+          assert(api.nvim_get_current_win() == origin)
+          table.insert(events, "done " .. tostring(ok))
+        end)
+        local win = api.nvim_get_current_win()
+        handle:on("select", function()
+          if route == "update" then handle:update({ title = "Updated" }) end
+        end)
+        handle:on("confirm", function()
+          table.insert(events, "confirm")
+          if route == "late" then token:cancel() end
+        end)
+        handle:on("cancel", function() table.insert(events, "cancel") end)
+        handle:on("close", function(ok) table.insert(events, "close " .. tostring(ok)) end)
+        local hooks = {
+          token = function() token:cancel() end,
+          cancel = function() handle:cancel() end,
+          client = function() devon.close_all({ client = "review" }) end,
+          focus = function() assert(api.nvim_get_current_win() == origin) token:cancel() end,
+          owner = function() api.nvim_win_close(owner, true) end,
+          queued = function() vim.schedule(function() token:cancel() end) end,
+        }
+        if hooks[route] then
+          api.nvim_create_autocmd(route == "focus" and "WinEnter" or "WinClosed", {
+            once = true,
+            pattern = route == "focus" and "*" or tostring(win),
+            callback = hooks[route],
+          })
+        end
+        DevonReview = events
+      ]],
+        route
+      )
+      ui.input(route == "enter" and "<CR>" or "l<CR>")
+      ui.eventually(route, [[return { #DevonReview >= 3, DevonReview }]])
+      actual[route] = ui.exec([[
+        assert(vim.v.errmsg == "", vim.v.errmsg)
+        return DevonReview
+      ]])
+      local yes = route == "normal" or route == "late" or route == "queued"
+      expected[route] =
+        { yes and "confirm" or "cancel", "close " .. tostring(yes), "done " .. tostring(yes) }
+    end
+    expect(expected, actual, "real choices can be revoked through focus restoration")
+  end)
+end
+
+function cases.confirm_observes_while_opening()
+  local rows = devon.table.new({ columns = { { id = "a", title = "A" } } })
+  local initial = { { id = "x", cells = { a = "x" } } }
+  rows:render(initial)
+  for _, route in ipairs({ "model", "token", "client" }) do
+    local token, events, seen = guard.token(), {}, false
+    api.nvim_create_autocmd("BufWinEnter", {
+      once = true,
+      callback = function()
+        seen = true
+        if route == "model" then
+          rows:render({})
+          rows:render(initial)
+        elseif route == "token" then
+          token:cancel()
+        else
+          devon.close_all({ client = "opening" })
+        end
+      end,
+    })
+    local handle = confirm({
+      title = "Opening",
+      client = "opening",
+      cancel_on = token,
+      bind = { widget = rows, id = "x" },
+    }, record(events, "done"))
+    assert(seen and not handle:is_open(), route)
+    expect({ { "done", arguments(false) } }, events, "opening invalidation via " .. route)
+    expect(0, #rows.model_listeners, "opening subscriptions released")
+    expect(0, #token.listeners, "token subscriptions released")
+  end
+  rows:destroy()
+end
+
+function cases.confirm_loss_precedes_reentrant_replacement()
+  local rows = devon.table.new({ columns = { { id = "a", title = "A" } } })
+  local dataset = { { id = "x", cells = { a = "x" } } }
+  rows:render(dataset)
+  local owner, answers = api.nvim_get_current_win(), {}
+  local opts = { title = "Review", owner_win = owner, bind = { widget = rows, id = "x" } }
+  local first = confirm(opts, function(ok)
+    answers[#answers + 1] = { "first", ok }
+    rows:render(dataset)
+    keys("l<CR>")
+  end)
+  local second = confirm(opts, function(ok)
+    answers[#answers + 1] = { "second", ok }
+  end)
+  rows:render({})
+  expect({ { "first", false }, { "second", false } }, answers, "both original targets were lost")
+  assert(not first:is_open() and not second:is_open())
+  expect(0, #rows.model_listeners, "model listeners released")
+  expect(nil, next(rows.targets), "no stale observations")
+  rows:destroy()
+end
+
+function cases.confirm_final_authorization()
+  attached(function(ui)
+    for _, fixture in ipairs({
+      { "refresh", true },
+      { "fold", true },
+      { "hidden", false },
+      { "replace", false },
+      { "remove", false },
+      { "revoke", false },
+      { "recursive", false },
+      { "cancel", false },
+      { "merged", false },
+      { "invalid", false },
+      { "member error", false, "member" },
+      { "token error", false, "token" },
+      { "listener error", true, "listener" },
+      { "unsubscribe error", true, "unsubscribe" },
+    }) do
+      local route, yes, failure = unpack(fixture)
+      ui.exec(
+        [[
+        local route = ...
+        local api, devon = vim.api, require("devon")
+        local win, handle, changed, revoke
+        local present, visible, cancelled = true, true, false
+        local events, releases = {}, { model = 0, token = 0 }
+        local function final()
+          return win and not api.nvim_win_is_valid(win)
+        end
+        local function release(name)
+          releases[name] = releases[name] + 1
+          table.insert(events, "release")
+          if name == "model" then
+            revoke()
+          else
+            present = false
+            changed()
+            present = true
+            changed()
+          end
+          if route:find("error") then error("unsubscribe", 0) end
+        end
+        local model = {
+          _membership = function(_, id)
+            assert(id == "x")
+            if final() then
+              if route == "revoke" then revoke()
+              elseif route == "recursive" then changed()
+              elseif route == "cancel" then handle:cancel()
+              elseif route == "member error" then error("member", 0)
+              elseif route == "invalid" then return "unknown", true end
+            end
+            return present, visible
+          end,
+          _on_model_change = function(_, callback)
+            changed = callback
+            return function() release("model") end
+          end,
+        }
+        local token = {
+          on_cancel = function(_, callback)
+            revoke = callback
+            return function() release("token") end
+          end,
+          is_cancelled = function()
+            if final() then
+              if route == "replace" or route == "remove" or route == "merged" then
+                present = false
+                if route == "merged" then
+                  cancelled = true
+                  revoke()
+                else
+                  changed()
+                end
+                if route ~= "remove" then present = true changed() end
+              elseif route == "fold" or route == "hidden" or route == "refresh" then
+                visible = route == "refresh"
+                changed()
+                visible = true
+                changed()
+              elseif route == "token error" then error("token", 0) end
+            end
+            return cancelled
+          end,
+        }
+        handle = devon.confirm({
+          title = "Review", cancel_on = token,
+          bind = { widget = model, id = "x", cancel_on_hidden = route == "hidden" },
+        }, function(ok)
+          table.insert(events, "done " .. tostring(ok))
+          if route == "listener error" then error("done", 0) end
+        end)
+        win = api.nvim_get_current_win()
+        for _, name in ipairs({ "confirm", "cancel" }) do
+          handle:on(name, function()
+            assert(not handle.registry)
+            table.insert(events, name)
+            if route == "listener error" or route == "member error" then error("listener", 0) end
+          end)
+        end
+        handle:on("close", function(ok) table.insert(events, "close " .. tostring(ok)) end)
+        -- Contain intentional errors in the real Enter mapping, not the UI message grid.
+        local enter = vim.fn.maparg("<CR>", "n", false, true).callback
+        DevonReview = { events = events, releases = releases }
+        vim.keymap.set("n", "<CR>", function()
+          local ok, err = pcall(enter)
+          if not ok then DevonReview.failure = err end
+          DevonReview.finished = true
+        end, { buffer = true })
+      ]],
+        route
+      )
+      ui.input("l<CR>")
+      ui.eventually(route, [[return { DevonReview.finished, DevonReview }]])
+      expect({
+        finished = true,
+        events = {
+          yes and "confirm" or "cancel",
+          "close " .. tostring(yes),
+          "done " .. tostring(yes),
+          "release",
+          "release",
+        },
+        releases = { model = 1, token = 1 },
+        failure = failure,
+      }, ui.exec("return DevonReview"), "external authorization: " .. route)
+    end
+  end)
+end
+
+function cases.confirm_old_subscriptions_cannot_cancel_successors()
+  for _, explicit in ipairs({ false, true }) do
+    local origin = api.nvim_get_current_win()
+    local calls, same, other, old = {}
+    local token = {
+      is_cancelled = function()
+        return false
+      end,
+      on_cancel = function(_, cancel)
+        old = cancel
+        return function()
+          cancel()
+          if explicit then
+            devon.close_all({ client = "a" })
+          end
+        end
+      end,
+    }
+    local handle = confirm({ title = "First", client = "a", cancel_on = token }, function(ok)
+      calls[#calls + 1] = ok
+      same = confirm({ title = "Same client", client = "a" }, function() end)
+      other = confirm({ title = "Other", client = "b", owner_win = origin }, function() end)
+    end)
+    keys("l<CR>")
+    old()
+    handle:cancel()
+    expect({ true }, calls, "late cancellation cannot redeliver")
+    expect(not explicit, same:is_open(), "only a new explicit close_all reaches the same client")
+    assert(other:is_open(), "another client stays open")
+    other:cancel()
+    same:cancel()
+  end
+end
+
+function cases.confirm_failed_construction_releases_early_subscriptions()
+  local rows = devon.table.new({ columns = { { id = "a", title = "A" } } })
+  rows:render({ { id = "x", cells = { a = "x" } } })
+  local events, released = {}, 0
+  local token = {
+    is_cancelled = function()
+      return false
+    end,
+    on_cancel = function(_, cancel)
+      return function()
+        released = released + 1
+        cancel()
+        error("unsubscribe failure")
+      end
+    end,
+  }
+  local original = buf.create_scratch
+  buf.create_scratch = function()
+    error("construction failure", 0)
+  end
+  local ok, err = pcall(confirm, {
+    title = "Fail",
+    cancel_on = token,
+    bind = { widget = rows, id = "x" },
+  }, record(events, "done"))
+  buf.create_scratch = original
+  assert(not ok and err == "construction failure", tostring(err))
+  expect({}, events, "failed construction has no terminal events")
+  expect(1, released, "release the acquired token subscription even when cleanup fails")
+  expect(0, #rows.model_listeners, "model subscription released")
+  expect(nil, next(rows.targets), "observation released")
+  rows:destroy()
 end
 
 function cases.confirm_keyboard_navigation_and_presentation()
