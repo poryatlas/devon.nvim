@@ -230,8 +230,10 @@ description: "规格 003 的分故事实施与验证清单，覆盖 Neovim 0.13 
 - [X] T091 [P] 按 `.github/workflows/ci.yml` 与 `stylua.toml` 运行全量 Lua 格式和加载检查、`tests/run.sh` 及三个 Git 钩子的 `sh -n`、路径和仓库规定的静态检查。按工作流用空树对照整个受验提交检查空白，再核对实际差异及新增文件的 UTF-8、末尾换行和空白。
 - [X] T092 [P] 对照 `AGENTS.md`、`.specify/memory/constitution.md` 和 `docs/DESIGN.md` 复核下表六项原则。对 T075–T079 五对文档逐章核对显式锚点、签名、数量、版本和里程碑，验证全部 Markdown 相对链接及标题锚点。
 - [X] T093 在 B 候选修订的独立干净检出按 `specs/003-neovim-013-compatibility/quickstart.md` 执行 `DEVON_PHASE=B` 的 15 行命令与手工对照。按[推进规则.B 三版在新修订上重验](data-model.md#4-资格与政策)核对三版各 9/9、六档、原五组画面与新增极窄网格往返、22/22、3/3 加载、新增用例及附着 3/3，复查原样例未改。
-- [ ] T094 按[托管验证与修订匹配](contracts/qualification.md#托管验证与修订匹配)核实 `.github/workflows/ci.yml` 在 B 合并请求和合入后 `main` 推送的三版结果。最终检出修订变化时重跑 T091–T093。依据 `.github/PULL_REQUEST_TEMPLATE.md` 分列本地 PTY、真实 SSH 与双向字节、模拟宿主与锁定版 azalea.nvim、外部客户端、macOS 校准。两阶段有条件项目均记录实测或缺失原因及所属里程碑。
-- [ ] T095 用 `specs/003-neovim-013-compatibility/spec.md` 和 `specs/003-neovim-013-compatibility/contracts/qualification.md` 对照下表、A 与 B 的四层证据及治理记录，复核 SC-001 至 SC-008。按[推进规则.同步对外发布支持结论、一次记录.结论链接](data-model.md#4-资格与政策)核对两版 README 平台章节的未发布说明，取得授权后按[交付契约](contracts/qualification.md#交付记录与支持生效)在 B 合并请求发布通过记录，列明最终完整提交号、支持范围、迁移与未验项目。仅发布后切换正式支持。未通过或未发布则不勾选，继续指向 A。
+- [X] T094 按[托管验证与修订匹配](contracts/qualification.md#托管验证与修订匹配)核实 `.github/workflows/ci.yml` 在 B 合并请求和合入后 `main` 推送的三版结果。最终检出修订变化时重跑 T091–T093。依据 `.github/PULL_REQUEST_TEMPLATE.md` 分列本地 PTY、真实 SSH 与双向字节、模拟宿主与锁定版 azalea.nvim、外部客户端、macOS 校准。两阶段有条件项目均记录实测或缺失原因及所属里程碑。
+  - [阶段 B 合并请求 #5](https://github.com/poryatlas/devon.nvim/pull/5) 的[合并前 CI](https://github.com/poryatlas/devon.nvim/actions/runs/48964684783/attempts/1)和[合入后 CI](https://github.com/poryatlas/devon.nvim/actions/runs/48964892776/attempts/1)各通过 4/4 项。已分别核对临时合并提交和最终提交的实际检出。变基后在最终提交重跑 T091–T093，本地矩阵 15/15 通过。
+- [X] T095 用 `specs/003-neovim-013-compatibility/spec.md` 和 `specs/003-neovim-013-compatibility/contracts/qualification.md` 对照下表、A 与 B 的四层证据及治理记录，复核 SC-001 至 SC-008。按[推进规则.同步对外发布支持结论、一次记录.结论链接](data-model.md#4-资格与政策)核对两版 README 平台章节的未发布说明，取得授权后按[交付契约](contracts/qualification.md#交付记录与支持生效)在 B 合并请求发布通过记录，列明最终完整提交号、支持范围、迁移与未验项目。仅发布后切换正式支持。未通过或未发布则不勾选，继续指向 A。
+  - 2026-12-12，SC-001 至 SC-008 复核通过。已在合并请求讨论区发布并核实[阶段 B 验收结论](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)，对应 [`30edc9549392b65a5d8a929d266154f3eabe6fd3`](https://github.com/poryatlas/devon.nvim/commit/30edc9549392b65a5d8a929d266154f3eabe6fd3)。正式支持线切换至 `0.12.x` 和 `0.13.x`。本次进度更新仅引用该交付记录。
 
 **检查点**　只在对应阶段的规定检查通过后确认资格。选择新交付提交时独立取证，后续进度记录不改变原交付资格，旧记录按原修订保留。清单不决定发版、标签或发布日期。
 
