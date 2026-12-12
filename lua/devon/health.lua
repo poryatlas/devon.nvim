@@ -3,7 +3,8 @@ local M = {}
 local source = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(source, ":p:h:h:h")
 
-local samples = { "0.11.0", "0.12.0", "0.12.6", "0.12.7", "0.13.0" }
+local samples = { "0.12.0", "0.12.7", "0.13.0" }
+local stage_a = "316cf0793f2a32bcbb6b05014eefa8dcf56a957f"
 
 local function component(n)
   return type(n) == "number" and n >= 0 and n % 1 == 0
@@ -20,30 +21,31 @@ local function report_version(health, v)
   local release = known and not v.prerelease
   local below = known
     and v.major == 0
-    and (v.minor < 11 or (v.minor == 11 and v.patch == 0 and not release))
+    and (v.minor < 12 or (v.minor == 12 and v.patch == 0 and not release))
   local display = known and tostring(v) or "unknown"
   local minimum = not known and health.warn or below and health.error or health.ok
-  minimum(("Neovim %s (minimum 0.11.0)"):format(display))
-  health.info("Target lines: 0.11.x, 0.12.x")
+  minimum(("Neovim %s (minimum 0.12.0)"):format(display))
+  health.info("Target lines: 0.12.x, 0.13.x")
   health.info("Qualification samples: " .. table.concat(samples, ", "))
   local report, detail
   local tuple = known and ("%d.%d.%d"):format(v.major, v.minor, v.patch)
   if not known then
     report, detail = health.warn, "Unknown build, cannot verify minimum"
   elseif below then
-    report, detail = health.error, "Below minimum, upgrade to a supported release"
+    report, detail = health.error, "Below minimum, upgrade to Neovim 0.12.0 or later"
   elseif not release then
     report, detail =
       health.warn, v.prerelease:match("^dev") and "Development build" or "Pre-release build"
-  elseif v.major == 0 and (v.minor == 11 or v.minor == 12) then
+  elseif v.major == 0 and (v.minor == 12 or v.minor == 13) then
     report, detail = health.ok, "Within target lines"
-  elseif tuple == "0.13.0" then
-    report, detail = health.info, "Outside target lines (transition sample)"
   else
     report, detail = health.warn, "Outside target lines"
   end
   local fixed = release and vim.tbl_contains(samples, tuple)
   report(detail .. ", fixed sample: " .. (fixed and "yes" or "no"))
+  if below and release and v.minor == 11 then
+    health.info("To stay on Neovim 0.11, pin stage A at " .. stage_a)
+  end
   health.info("See the delivery record for the tested revision and results.")
 end
 

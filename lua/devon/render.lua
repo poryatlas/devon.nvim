@@ -393,12 +393,10 @@ local function restore_named_marks(bufnr, row, marks, prefix, last, byte_delta)
   local maxcol = vim.v.maxcol
   for _, mark in ipairs(marks) do
     local col = mark.pos[3]
-    -- getmarklist() uses one-based columns, and 0.11 can overflow at v:maxcol.
-    local end_of_line = col == maxcol or col < 0
+    -- getmarklist() uses one-based columns except for the end-of-line sentinel.
+    local end_of_line = col == maxcol
     if end_of_line or col <= prefix or col > last then
-      if end_of_line then
-        col = maxcol
-      elseif col > last then
+      if not end_of_line and col > last then
         col = col + byte_delta
       end
       local live = api.nvim_buf_get_mark(bufnr, mark.mark:sub(2))
@@ -437,8 +435,7 @@ local function patch_row(bufnr, row, old, new, marks, check_access)
   })
   check_access()
 
-  -- Neovim 0.11 drops local marks on an edited row. Marks after the edit also
-  -- need to follow the unaffected suffix when its byte column changes.
+  -- Named marks must follow the unaffected suffix when its byte column changes.
   if marks then
     restore_named_marks(bufnr, row, marks, prefix, last, #new - #old)
   end
@@ -462,8 +459,7 @@ local function diff_runs(old, new, first)
   end
 
   -- Diff the remaining rows so separated edits leave the rows between them intact.
-  local diff = vim.text.diff or vim.diff
-  local hunks = diff(
+  local hunks = vim.text.diff(
     table.concat(old, "\n", first, old_last) .. "\n",
     table.concat(new, "\n", first, new_last) .. "\n",
     { result_type = "indices" }

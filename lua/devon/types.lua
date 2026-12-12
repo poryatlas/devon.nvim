@@ -1,5 +1,9 @@
 ---@meta
 
+-- API level 1 on Neovim >= 0.12.0. This revision targets 0.12.x and 0.13.x.
+-- Fixed samples: 0.12.0, 0.12.7 and 0.13.0. See the delivery record for results.
+-- On 0.11, upgrade Neovim or pin the accepted stage A commit in the README.
+
 ---@alias DevonHl string | string[]
 ---@alias DevonFragment string | { [1]: string, [2]?: DevonHl, id?: string, action?: string }
 ---@alias DevonTitle string | DevonFragment[]

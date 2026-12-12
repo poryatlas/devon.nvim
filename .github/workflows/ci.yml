@@ -496,18 +496,14 @@ jobs:
           args: --check .
 
   qualification:
-    name: Neovim ${{ matrix.version }} (offline)
+    name: Neovim ${{ matrix.version }} (offline + ui2)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - version: '0.11.0'
-            digest: 'fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6'
           - version: '0.12.0'
             digest: '160b69125defb16e60b283b69be112fd4850d67ac8f9a752328c20ad43ec34af'
-          - version: '0.12.6'
-            digest: '474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'
           - version: '0.12.7'
             digest: 'bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12'
           - version: '0.13.0'
@@ -724,10 +720,6 @@ jobs:
           run_offline 120 env "NVIM_BIN=$nvim_bin" sh tests/run.sh
           run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
             --noplugin -l tests/test_ui2_driver.lua plain
-          case "$version" in
-            0.12.*|0.13.*)
-              run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
-                --noplugin -l tests/test_ui2_driver.lua
-              ;;
-          esac
+          run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
+            --noplugin -l tests/test_ui2_driver.lua
           run_offline 120 python3 tests/run_pty.py --nvim "$nvim_bin"

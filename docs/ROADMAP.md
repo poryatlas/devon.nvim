@@ -33,7 +33,7 @@ This roadmap follows three governance rules:
 
 ### Deliverables
 
-- Bootstrap `stylua.toml`, `lua/devon/types.lua`, and `tests/run.sh` across CI qualification targets `0.11.0`, `0.12.0`, and `0.12.6`.
+- Bootstrap `stylua.toml`, `lua/devon/types.lua`, and `tests/run.sh` across the original CI targets `0.11.0`, `0.12.0`, and `0.12.6`.
 - Prototype the shared substrate before cutting any immutable `v0.1.0` tag: Layer 0 `render` (`DevonSpan`/`DevonLine`/`DevonDoc` + incremental patching + `DevonSelectionSource`), `buf` 3-way attachment modes, `guard` request/cancel tokens, Layer 1 unified `win` engine + 2-pane `DevonLayout`/`DevonPane`/`DevonWidget` mount protocol + `chrome` slots + `actions`, and `DevonHandle`.
 - Validate ergonomics with a caller-rendered custom detail pane and an unpinned `azalea.nvim` integration branch so layout/handle/widget shapes are battle-tested before freezing `api_level = 1`.
 
@@ -86,7 +86,7 @@ The original Base UI qualification used network isolation (`unshare -rn`) on Neo
 | Offline headless | All 9 default `tests/run.sh` suites passed on each version, including the 6-point resolution and terminal capability matrix. The separate attached-UI `ui2` + `cmdheight = 0` check (`tests/test_ui2_driver.lua`) passed on `0.12.0` and `0.12.6`. |
 | Experimental grid snapshots | `tests/test_testing_grid_preview.lua` passed on all three versions. |
 | PTY / SSH | The real local Neovim TUI passed all 22 `tests/run_pty.py` cases per version. Real SSH sessions and SSH byte metrics remain unverified. |
-| Host / standalone client | The level-1 console fixture (`tests/test_matrix_host.lua`) passed on all three versions in standalone mode and with simulated host setup both before and after client load. Real host and external client integration remain unverified. |
+| Host / standalone client | The level-1 console fixture (`tests/test_matrix_host.lua`) passed on all three versions in standalone mode and with simulated host `setup()` both before and after client load. Real host and external client integration remain unverified. |
 
 [Hosted CI](https://github.com/poryatlas/devon.nvim/actions/runs/48902305405) passed on those three versions at `78bba658f044a5e92e723da65f62178da1071ff2`. The [five-version transition](#co-evolution) passed local and hosted checks separately at [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f). See the [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863).
 
@@ -221,15 +221,17 @@ Devon.nvim refuses features that violate SSH thrift, 16-color legibility, or ker
 
 ## Neovim Co-Evolution and Sunset Policy
 
-Official support starts at **Neovim `0.11.0`** and covers `0.11.x` and `0.12.x`. [Migration notes](../README.md#readme-platforms) explain how to check the installed revision. The matrix lists exact test targets. Results belong to the revision tested.
+**Stage B requires Neovim >= 0.12.0** and targets stable releases on `0.12.x` and `0.13.x`. Version `0.12.6` stays in range outside the fixed matrix. The [migration notes](../README.md#readme-platforms) explain how to find the delivery record for a revision. Results apply only to the commit tested.
 
-| Stage | Neovim targets | Attached `ui2` with `cmdheight = 0` |
+| Stage | Fixed Neovim samples with ordinary attached input (`plain`) | Attached `ui2` with `cmdheight = 0` |
 | --- | --- | --- |
-| A · Transition | `0.11.0`, `0.12.0`, `0.12.6`, `0.12.7`, `0.13.0` | All three `0.12` builds and `0.13.0` |
-| B · After authorization | `0.12.0`, `0.12.7`, `0.13.0` | All three builds |
+| A · Accepted | `0.11.0`, `0.12.0`, `0.12.6`, `0.12.7`, `0.13.0` | All three `0.12` builds and `0.13.0` |
+| B · This revision | `0.12.0`, `0.12.7`, `0.13.0` | All three builds |
 
-- **Stage A** retains the original three targets. `0.13.0` adds coverage outside the supported lines. Run the [Base UI checks](#v010-exit-criteria) and new regressions on all five builds, including ordinary attached input and resize checks on `0.11.0`. Display panes default to `q` and `g?`. Borrowed code panes leave both keys to the editor. Set `close_keys = { "q" }` to restore the close shortcut. Set `close_keys` to `false` or `{}` to disable close keys.
-- **Governance** requires a separate amendment following A’s published pass. The [constitution](../.specify/memory/constitution.md#governance) moves from `1.0.2` to `2.0.0` to redefine the platform requirement and end automatic floor changes and MRU retirement on upstream release. Verify approval, effectiveness on `main` and inclusion in B’s base before starting B. Retire only `0.11`-specific adaptations. Preserve `0.12.0` compatibility and level-1 progress in `status.lua`, including most-recent-first order, independent snapshots and expiry by full key and generation.
-- **Stage B** targets a floor of `0.12.0` and covers `0.12.x` and `0.13.x`. `0.12.6` stays in range outside the fixed sample. Support changes only when an authorized maintainer publishes the [passing record](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) for B’s final commit. A’s accepted commit remains the reference throughout B, including after the merge. Users on `0.11` can pin that commit or upgrade.
-- **Both stages** require separate [four-tier results](../CONTRIBUTING.md#contributing-verification) and passing pull request and post-merge CI. Match each event to its actual checkout. For each stage, match the clean local run and post-merge CI to the same final `main` commit. Repeat local qualification if the revision changes. Verify float stacking, prompt `<CR>` and geometry on each applicable attached `ui2` build.
+- **Stage A** covered `0.11.x` and `0.12.x` from `0.11.0`. It retained the three original targets and added `0.12.7` and `0.13.0`. Only `0.13.0` was outside A’s target lines. The [accepted revision](#v010-exit-criteria) passed the Base UI checks and the new regression tests on all five builds, including ordinary attached input and resize checks on `0.11.0`.
+- **Governance** took effect on `main` through [PR #4](https://github.com/poryatlas/devon.nvim/pull/4) at [`13f2036deed0e46f2f28cc4a45df97d288326bbf`](https://github.com/poryatlas/devon.nvim/commit/13f2036deed0e46f2f28cc4a45df97d288326bbf), the verified base of the separate B branch. The [constitution](../.specify/memory/constitution.md#governance) moved from `1.0.2` to `2.0.0`. An upstream release alone can no longer change the floor or retire level-1 progress.
+- **Stage B** may retire only adaptations proven exclusive to `0.11`. Keep the `0.12.0` paths for `buffer`, split resizing, target-tab measurement and named-mark restoration. Preserve level-1 progress in `status.lua`, including most-recent-first order, independent snapshots and expiry by full key and generation.
+- **Qualification** requires separate [four-tier results](../CONTRIBUTING.md#contributing-verification) for each stage. Run the Base UI checks and added regressions on every fixed sample. Check input and resizing on the ordinary attached UI. On each applicable `ui2` build, verify float stacking, prompt `<CR>` and geometry. Require passing pull request and post-merge CI, recording the actual checkout for each event. The clean local matrix and post-merge CI must pass on the same final `main` commit. Repeat local qualification if the revision changes.
+- **Public support** switches only when an authorized maintainer publishes the [passing record](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) for B’s final commit in its pull request discussion. Until then, including after a merge, failed checks, missing evidence or a revision mismatch, A’s accepted commit governs support. Users on `0.11` can pin A or upgrade to a target release before using B.
+- Display panes default to `q` and `g?`. Borrowed code panes leave both keys to the editor. Set `close_keys = { "q" }` to restore the close shortcut. Set `close_keys` to `false` or `{}` to disable close keys.
 - Honor a nonempty `vim.o.winborder` as a read-only fallback between host `setup({ border })` and `"rounded"`. Layer 1 `chrome` remains the sole owner of titles, footers, focus cues and overflow counters across native UI changes. [Product requirements](PRD.md)
