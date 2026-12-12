@@ -100,7 +100,7 @@ fix(prompt): dispatch on_change outside textlock
 
 将变更限定在[产品需求](docs/PRD.zh-CN.md)、[架构设计与接口契约](docs/DESIGN.zh-CN.md)和[路线图](docs/ROADMAP.zh-CN.md)（含[红线边界](docs/ROADMAP.zh-CN.md#stop-lines)）的范围内。
 
-- 面向原生 **Neovim >= 0.11.0**（覆盖 `0.11.x` 与 `0.12.x`，按两条次版本线滚动），保持**零第三方运行时依赖**、**无顶层 `plugin/` 目录**、**`v1.0.0` <= 20 个公共模块**以及 **21 个规范 `Devon*` 令牌（`v1.0.0` 前硬上限 24）**。确保 `require("devon")`、`has()`、`require()`、格式化器 `text.compile` 与 `text.fit` 及 `status()` 与 `status_items()` 均零副作用。仅在首次执行产生高亮的缓冲或窗口操作（或 `setup()`）时惰性注册 `default = true` 的 `Devon*` 高亮组与唯一 `ColorScheme` augroup。[核心边界](docs/PRD.zh-CN.md#core-boundaries)
+- 阶段 A 和治理修订面向原生 **Neovim >= 0.11.0**（覆盖 `0.11.x` 与 `0.12.x`，按两条次版本线滚动），保持**零第三方运行时依赖**、**无顶层 `plugin/` 目录**、**`v1.0.0` <= 20 个公共模块**以及 **21 个规范 `Devon*` 令牌（`v1.0.0` 前硬上限 24）**。确保 `require("devon")`、`has()`、`require()`、格式化器 `text.compile` 与 `text.fit` 及 `status()` 与 `status_items()` 均零副作用。仅在首次执行产生高亮的缓冲或窗口操作（或 `setup()`）时惰性注册 `default = true` 的 `Devon*` 高亮组与唯一 `ColorScheme` augroup。[核心边界](docs/PRD.zh-CN.md#core-boundaries)
 - 绝不修改全局 `vim.o.winborder`、`vim.o.mouse` 或 `vim.o.clipboard`。可见浮窗按 `实例 > setup() > 非空只读 vim.o.winborder > "rounded"` 解析边框并向每个浮窗显式传入 `border`（极小屏 fit rescue 可退化为 `"none"`），保持默认 `zindex < 100`，不覆写 `vim.ui.input` / `vim.ui.select` / `vim.notify`，不绑定 `<leader>`，动作默认 `nowait = false`，不遮蔽原生 `?` 反向搜索，不对 `role = "code"` 窗格施加焦点提示 `winhighlight`，也不引入 `winblend`、背景遮罩、动画/旋转加载、滚动条浮窗、竖向空行填充或每帧重绘 Lua 回调（`%{%v:lua...%}`）。[隔离规则](docs/PRD.zh-CN.md#isolation)
 - 严格遵循 [8 条工程模式与 6 类禁止反模式](docs/DESIGN.zh-CN.md#engineering-patterns)：先规范化制表符与控制字节并按运行期 `strdisplaywidth()` / `ambiwidth` 测量图标槽位，再经 Layer 0 `render` 内核以 UTF-8 字节区间增量补丁写入真实缓冲行；显式 RGB 高亮配套 `cterm*` 回退且状态徽标采用文本+颜色双编码；以稳定 `id` 持久化树和表的选中与展开态；落实三元缓冲所有权（`owned`、`lent`、`borrowed` 及 `role = "code"`）；异步数据投递统一经请求令牌与 `vim.in_fast_event()` 守卫；将 `prompt` `<CR>` 作为防粘贴竞态的提交请求在文本锁外处理；`confirm` 默认选中取消，执行时须由后端复核。
 - 全部代码按 [MIT 许可证](LICENSE) 洁净室独立实现。[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) 中引用的开源插件仅作为行为与架构参考，不得复制源码。
@@ -110,20 +110,24 @@ fix(prompt): dispatch on_change outside textlock
 
 ## 验证与双语文档
 
-使用 [CI 工作流](.github/workflows/ci.yml)和[可复现的验收命令](specs/003-neovim-013-compatibility/quickstart.md)。用 StyLua 2.1.0 检查全仓 Lua 文件的两空格缩进，用 `sh -n` 检查 POSIX 钩子和测试脚本。阶段 A 保留 `0.11.0`、`0.12.0`、`0.12.6`，增加 `0.12.7` 和过渡样本 `0.13.0`。先核验官方归档和配套运行时，再通过 `unshare -rn` 隔离网络，每条命令使用独立的主目录和 XDG 目录。默认测试须离线且可复现。
+使用 [CI 工作流](.github/workflows/ci.yml)和[可复现的验收命令](specs/003-neovim-013-compatibility/quickstart.md)。用 StyLua 2.1.0 检查全仓 Lua 文件的两空格缩进，用 `sh -n` 检查 POSIX 钩子和测试脚本。阶段 A 和治理修订保留 `0.11.0`、`0.12.0`、`0.12.6`，增加 `0.12.7` 和过渡样本 `0.13.0`。先核验官方归档和配套运行时，再通过 `unshare -rn` 隔离网络，每条命令使用独立的主目录和 XDG 目录。默认测试须离线且可复现。
 
-基点、试跑、候选和交付各用独立的干净检出。设置 `DEVON_PHASE=A`，从预先记录的完整提交号设置 `DEVON_EXPECTED_SHA`，将 `DEVON_NVIM_ROOT` 指向发行包解压目录的父目录。验收前后核对提交号和完整工作树状态，包括未跟踪的文件。在指南的隔离环境中用 `NVIM_BIN` 指定当前版本。五版共应产生 24 行结果。
+基点、试跑、候选和交付各用独立的干净检出。设置 `DEVON_PHASE=A`，从预先记录的完整提交号设置 `DEVON_EXPECTED_SHA`，将 `DEVON_NVIM_ROOT` 指向发行包解压目录的父目录。验收前后核对提交号和完整工作树状态，包括未跟踪的文件。在指南的隔离环境中用 `NVIM_BIN` 指定当前版本。五版共应产生 24 行结果。获准实施 B 后，在 B 分支的验收检出中设置 `DEVON_PHASE=B`，对 `0.12.0`、`0.12.7`、`0.13.0` 三版逐一执行全部检查，共 15 行。
 
 | 验证层级 | 每版命令与证据 |
 | --- | --- |
-| 离线无头与附着界面 | 运行 `sh tests/run.sh`（9/9，`--headless -u NONE -i NONE --noplugin`），包含新增回归与普通附着界面的输入。检查加载、查询、格式化和状态读取的纯度，惰性高亮与 ColorScheme 注册，三种迟到主题覆盖，渲染开销、标记、独立视口、乱序卸载、缩放、文本锁、模态事件、有界日志、字面百分号及健康报告。四个 `0.12` 与 `0.13` 样本另跑 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua`，验证附着 `ui2` 与 `cmdheight = 0`。 |
+| 离线无头与附着界面 | 运行 `sh tests/run.sh`（9/9，`--headless -u NONE -i NONE --noplugin`），包含新增回归与普通附着界面的输入。检查加载、查询、格式化和状态读取的纯度，惰性高亮与 ColorScheme 注册，三种迟到主题覆盖，渲染开销、标记、独立视口、乱序卸载、缩放、文本锁、模态事件、有界日志、字面百分号及健康报告。适用的 `0.12` 与 `0.13` 样本另跑 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua`，验证附着 `ui2` 与 `cmdheight = 0`。 |
 | 实验网格 | 运行 `sh tests/run.sh tests/test_testing_grid_preview.lua`。分列原五组画面、单格往返、尺寸通知与句柄清理。 |
 | 本地 PTY 与真实 SSH | 在 `mouse = ""` 下运行 `python3 tests/run_pty.py --nvim "$NVIM_BIN"`。保留原有 22/22，涵盖纯键盘导航、同批粘贴与回车、补全、Ctrl-C、Esc、缩放和剪贴板隔离。新增五项单列，涵盖录制、搜索、显式关闭、视口恢复与复制。另记真实 SSH 的终端设置与上下行字节。 |
 | 独立客户端与宿主集成 | 运行 `sh tests/run.sh tests/test_matrix_host.lua`。同一份未改动的第 1 级客户端在不调 `setup()` 的独立模式和模拟宿主两种加载顺序下均须通过（3/3）。核对配置合并、主题链接、进度、状态栏、健康报告及清理。锁定版本的 `azalea.nvim`、外部客户端有无宿主的实测和 macOS 校准分别报告。 |
 
-单跑网格和宿主不重复计入九套。CI 还在五版上分别运行 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua plain` 检查共用输入驱动。涉及 `layout`、`chrome` 或 `style` 的变更必须覆盖六档布局（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`，超宽档同时测 `220×65` 与 `320×80`），并覆盖 `notermguicolors` 和 `ambiwidth=double` 下的 `"unicode"`、`"nerd"` 预设。
+单跑网格和宿主不重复计入九套。CI 还在每个固定样本上运行 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua plain` 检查共用输入驱动。涉及 `layout`、`chrome` 或 `style` 的变更必须覆盖六档布局（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`，超宽档同时测 `220×65` 与 `320×80`），并覆盖 `notermguicolors` 和 `ambiwidth=double` 下的 `"unicode"`、`"nerd"` 预设。
 
 按[合并请求模板](.github/PULL_REQUEST_TEMPLATE.md)逐版、分层记录本地、合并请求和合入后 `main` 的结果。保留失败尝试，说明不可用的原因，将实际检出与事件修订逐一核对。交付提交号有变化时完整复跑本地验收。只在开发检出勾选任务。合入后才完成的检查按任务号带入下一主题分支或独立进度提交，引用[原交付记录](specs/003-neovim-013-compatibility/contracts/qualification.md#验收检出与进度记录)，保持受验修订不变。另选提交交付时须独立验收。
+
+**治理与交付。** [阶段 A 通过记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)发布后，单独向 `main` 提交[治理修订](.specify/memory/constitution.md#governance)。宪法由 `1.0.2` 升至 `2.0.0` 的依据是重新定义原则 I 的强制平台要求，并取消随上游发布自动退役 MRU 的规定。插件版本及 API 第 1 级不变。同步仓库指南、合并请求模板和五组双语资料。记录审批、正式版本、合入提交及合并前后检查，核实实际条文生效、配套齐全且冲突消除。
+
+将 `GOVERNANCE_SHA` 设为上述合入提交。在独立的 B 分支基点执行 `git merge-base --is-ancestor "$GOVERNANCE_SHA" HEAD`。任一前提缺失或命令失败均须停止。B 只清退 `0.11` 专用适配，保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。获授权维护者在 B 合并请求发布最终修订的通过记录前，正式支持仍以 A 为准。
 
 见 [Base UI 本地验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与 [`:help devon`](doc/devon.txt)。
 
