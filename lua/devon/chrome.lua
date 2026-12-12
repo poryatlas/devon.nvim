@@ -351,6 +351,15 @@ local function track_window(winid)
       release(window, nil, true)
     end,
   })
+  -- A non-nested host callback can close the window without WinClosed.
+  api.nvim_create_autocmd("SafeState", {
+    group = window.augroup,
+    callback = function()
+      if not api.nvim_win_is_valid(winid) then
+        release(window, nil, true)
+      end
+    end,
+  })
   windows[winid] = window
   return window
 end
@@ -536,8 +545,18 @@ local modal_roles = {
   composer = true,
 }
 
-local function apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+local function apply_bordered(state, cfg, edges, slots, opts, width, title_width, refresh)
   local update = {}
+  -- A host can replace one surface while the others still belong to Devon.
+  local function write(name, chunks, pos)
+    local key = name .. "_pos"
+    if refresh and (cfg[key] ~= state[key] or not vim.deep_equal(cfg[name], state[name])) then
+      return
+    end
+    set_surface(update, cfg, name, chunks, pos)
+    state[name] = #chunks > 0 and chunks or nil
+    state[key] = #chunks > 0 and pos or nil
+  end
   if title_width then
     local title = {}
     if edges.top > 0 then
@@ -545,12 +564,12 @@ local function apply_bordered(state, cfg, edges, slots, opts, width, title_width
       local fitted = text.fit(fragments(slot or slots.center), title_width, opts)
       title = native_chunks(fitted, opts.highlights)
     end
-    set_surface(update, cfg, "title", title, opts.title_pos)
+    write("title", title, opts.title_pos)
   end
   local footer = state.has_footer
       and footer_chunks(state.winid, state.line_count, slots, opts, width)
     or {}
-  set_surface(update, cfg, "footer", footer, opts.footer_pos)
+  write("footer", footer, opts.footer_pos)
   configure(state.winid, update)
   if state.modal then
     for key, value in pairs(update) do
@@ -610,7 +629,7 @@ local function render_winbar(slots, total, width, opts)
   return right ~= "" and left .. "%=" .. right or left
 end
 
-local function paint(state, handle, bufnr, slots, opts, include_title)
+local function paint(state, handle, bufnr, slots, opts, refresh)
   local winid = state.winid
   local cfg = api.nvim_win_get_config(winid)
   local live_width, live_height = api.nvim_win_get_width(winid), api.nvim_win_get_height(winid)
@@ -634,20 +653,24 @@ local function paint(state, handle, bufnr, slots, opts, include_title)
       end
       restore_option(state, "winbar")
     else
-      local title_width = include_title
+      local title_width = refresh ~= "content"
         and math.min(opts.border_title_width or handle.border_title_width or width, live_width)
-      apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+      apply_bordered(state, cfg, edges, slots, opts, width, title_width, refresh)
     end
   else
     if opts._right_only then
       restore_footer(state)
-    elseif is_float and (cfg.title or cfg.footer) then
+    elseif not refresh and is_float and (cfg.title or cfg.footer) then
       local update = {}
       set_surface(update, cfg, "title", {}, opts.title_pos)
       set_surface(update, cfg, "footer", {}, opts.footer_pos)
       configure(winid, update)
     end
-    write_option(state, "winbar", render_winbar(slots, total, width, opts))
+    local live = get_local(winid, "winbar")
+    if not refresh or live == state.last_bar then
+      state.last_bar = render_winbar(slots, total, width, opts)
+      write_option(state, "winbar", state.last_bar, live)
+    end
   end
 end
 
@@ -694,9 +717,9 @@ function M.apply(handle, slots, opts)
     if full then
       opts.icons = theme.resolve_icons(icon_spec)
     end
-    paint(state, handle, bufnr, slots, opts, full)
+    paint(state, handle, bufnr, slots, opts, full and "width" or "content")
   end)
-  paint(state, handle, bufnr, slots, opts, true)
+  paint(state, handle, bufnr, slots, opts)
 end
 
 -- Bind right chrome on a raw window without replacing managed window chrome.

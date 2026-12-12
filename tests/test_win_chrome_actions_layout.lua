@@ -506,6 +506,56 @@ function cases.width_rules_reflow_chrome()
   bare:destroy()
 end
 
+function cases.width_rules_preserve_host_chrome()
+  devon.setup()
+  local before = api.nvim_get_autocmds({})
+  local function apply(border)
+    local id = api.nvim_open_win(api.nvim_create_buf(false, true), false, {
+      relative = "editor",
+      row = 0,
+      col = 0,
+      width = 8,
+      height = 4,
+      border = border,
+    })
+    local text = ("·"):rep(8)
+    devon.chrome.apply({ winid = id }, { left = text, right = border == "single" and text or nil })
+    return id
+  end
+  local first, second = apply("single"), apply("none")
+  vim.o.ambiwidth = "double"
+  api.nvim_exec_autocmds("SafeState", {})
+  -- Host writes can arrive after invalidation but before the scheduled paint.
+  api.nvim_win_set_config(first, { title = "Host" })
+  vim.wo[second].winbar = "Host"
+  scheduled_checkpoint()
+  local cfg = api.nvim_win_get_config(first)
+  expect("Host", fragments_text(cfg.title), "host owns the replacement title")
+  expect("g? help", fragments_text(cfg.footer), "Devon still owns the compact footer")
+  expect("Host", vim.wo[second].winbar, "host owns the replacement winbar")
+  api.nvim_win_set_config(first, { footer = "New" })
+  vim.o.ambiwidth = "single"
+  api.nvim_exec_autocmds("SafeState", {})
+  scheduled_checkpoint()
+  expect(
+    "New",
+    fragments_text(api.nvim_win_get_config(first).footer),
+    "host owns the replacement footer"
+  )
+  api.nvim_create_autocmd("User", {
+    pattern = "CloseChrome",
+    once = true,
+    callback = function()
+      api.nvim_win_close(first, true)
+      api.nvim_win_close(second, true)
+    end,
+  })
+  api.nvim_exec_autocmds("User", { pattern = "CloseChrome" })
+  api.nvim_exec_autocmds("SafeState", {})
+  scheduled_checkpoint()
+  expect(before, api.nvim_get_autocmds({}), "release observers even when WinClosed was suppressed")
+end
+
 function cases.chrome_winbar_counter_tracks_content()
   for _, mode in ipairs(modes) do
     local win = devon.win.new(mode, {
