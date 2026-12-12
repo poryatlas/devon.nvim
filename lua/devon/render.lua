@@ -1472,9 +1472,17 @@ function RowEngine:_refresh_geometry(tabpage)
       local winid = participant.winid
       local width, win_width = buf._text_width(winid)
       participant.text_width = width
-      min_width = math.min(min_width or width, width)
+      -- Keep the view and chrome active when only the gutter is visible.
+      -- Only windows with text cells constrain the shared projection.
+      if width > 0 then
+        min_width = math.min(min_width or width, width)
+      end
       visible[#visible + 1] = participant
-      if self.opts.padding == nil and api.nvim_win_get_config(winid).relative == "" then
+      if
+        width > 0
+        and self.opts.padding == nil
+        and api.nvim_win_get_config(winid).relative == ""
+      then
         padding = 0
       end
       if participant.kind == "raw" and participant.set_right_chrome then
@@ -1493,7 +1501,7 @@ function RowEngine:_refresh_geometry(tabpage)
   if not min_width or min_width - 2 * padding < 1 then
     padding = 0
   end
-  local width = min_width and min_width - 2 * padding
+  local width = min_width and min_width - 2 * padding or (#visible > 0 and 0 or nil)
   if self.effective_width ~= width or self.effective_padding ~= padding or chrome_resized then
     self.effective_width, self.effective_padding = width, padding
     self.input_version = self.input_version + 1

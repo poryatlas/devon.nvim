@@ -404,7 +404,7 @@ local function adopt_redirect(self, bufnr)
   activate_binding(self, binding)
 end
 
-local function apply_chrome(self)
+local function apply_chrome(self, preserve)
   if self.role ~= "code" or next(self.chrome_slots) ~= nil then
     local help_key = self.style.help_key
     if help_key == nil and self.setup_opts then
@@ -416,7 +416,7 @@ local function apply_chrome(self)
     chrome.apply(
       self,
       self.chrome_slots,
-      { help_key = help_key, footer_pos = self.style.footer_pos }
+      { help_key = help_key, footer_pos = self.style.footer_pos, _preserve = preserve }
     )
   end
   chrome.set_focus(self, api.nvim_get_current_win() == self._winid)
@@ -575,7 +575,11 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
     local active
     local function sample(ev)
       local current = tab == api.nvim_get_current_tabpage()
-      if current and (not active or pending.cmdheight ~= vim.o.cmdheight) then
+      if
+        current
+        and (not active or pending.cmdheight ~= vim.o.cmdheight)
+        and style._can_sample_height()
+      then
         pending.cmdheight = vim.o.cmdheight
         measure = measure or ev ~= nil
         if ev and ev.event == "SafeState" then
@@ -877,12 +881,18 @@ local function swap_buffer(self, winid, binding)
   end
 
   self.leaving_options = nil
-  chrome.restore(winid, self.chrome_owner)
+  if binding.preserve_chrome then
+    -- A prompt borrows the same frame. Keep the last writes for both native
+    -- surfaces so reattaching can distinguish subsequent host edits.
+    chrome._suspend_options(winid, self.chrome_owner)
+  else
+    chrome.restore(winid, self.chrome_owner)
+  end
   release_options(self, winid, true)
   if self._winid ~= winid or not valid_win(winid) or api.nvim_win_get_buf(winid) ~= previous then
     return false
   end
-  if self.mode == "float" then
+  if self.mode == "float" and not binding.preserve_chrome then
     clear_surfaces(winid)
   end
 
@@ -900,7 +910,7 @@ local function swap_buffer(self, winid, binding)
     activate_binding(self, binding)
     apply_options(self, resolve_options(self))
     if self:is_open() and self.role ~= "code" then
-      apply_chrome(self)
+      apply_chrome(self, binding.preserve_chrome)
     end
     return true
   end
@@ -916,7 +926,7 @@ local function swap_buffer(self, winid, binding)
     end
     apply_options(self, win_opts)
     if self:is_open() then
-      apply_chrome(self)
+      apply_chrome(self, binding.preserve_chrome)
     end
   else
     adopt_redirect(self, actual)
@@ -1876,6 +1886,7 @@ function Win:set_buf(bufnr, opts)
   local binding = requested_binding(self, bufnr, opts)
   local winid = self:winid()
   if winid then
+    binding.preserve_chrome = opts._preserve_chrome and self.mode == "float"
     return bind_window(self, winid, binding)
   end
   publish_binding(self, binding)

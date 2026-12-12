@@ -379,7 +379,7 @@ end
 function M._text_width(winid)
   local info = vim.fn.getwininfo(winid)[1]
   local width = api.nvim_win_get_width(winid)
-  return math.max(1, width - (info and info.textoff or 0)), width
+  return math.max(0, width - (info and info.textoff or 0)), width
 end
 
 function M._watch_raw_window(winid, bufnr, on_lost, on_visibility)

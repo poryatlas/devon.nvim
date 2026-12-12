@@ -1091,6 +1091,98 @@ function cases.prompt_takeover_respects_new_user_mappings()
   f.destroy()
 end
 
+function cases.prompt_takeover_respects_native_surfaces()
+  for _, submit in ipairs({ false, true }) do
+    for _, variant in ipairs({ "before", "during", "title", "footer", "position", "clear", "base" }) do
+      local layout = devon.layout.new({
+        mode = "float",
+        orientation = "single",
+        width = 24,
+        height = 6,
+        border = "single",
+        panes = { { name = "entry", title = "Base", footer = "footer" } },
+      })
+      assert(layout:open())
+      local pane = layout:pane("entry")
+      local id, original = pane:winid(), pane:bufnr()
+      local function surfaces()
+        local c = api.nvim_win_get_config(id)
+        return {
+          title = c.title,
+          title_pos = c.title_pos,
+          footer = c.footer,
+          footer_pos = c.footer_pos,
+        }
+      end
+      local expected = surfaces()
+      local function change(update)
+        api.nvim_win_set_config(id, update)
+        local live = surfaces()
+        for _, name in ipairs({ "title", "footer" }) do
+          if update[name] ~= nil then
+            expected[name], expected[name .. "_pos"] = live[name], live[name .. "_pos"]
+          end
+        end
+      end
+      local both = { title = "Host", footer = "User" }
+      if variant == "before" then
+        change(both)
+      elseif variant == "title" then
+        change({ title = "Host" })
+      elseif variant == "footer" then
+        change({ footer = "User" })
+      elseif variant == "position" then
+        change({
+          title = expected.title,
+          title_pos = "right",
+          footer = expected.footer,
+          footer_pos = "left",
+        })
+      end
+      local temporary = variant ~= "before" and variant ~= "during"
+      local result
+      local handle = prompt(
+        { pane = pane, title = temporary and "Filter" or nil, default = "abc" },
+        function(value)
+          result = { value }
+        end
+      )
+      local temp = pane:bufnr()
+      if temporary and variant ~= "title" and variant ~= "position" then
+        assert(vim.inspect(surfaces().title):find("Filter", 1, true))
+        expect(expected.footer, surfaces().footer, "prompt leaves the other side alone")
+      else
+        expect(expected, surfaces(), "prompt starts with host surfaces " .. variant)
+      end
+      if variant == "during" then
+        change(both)
+      elseif variant == "base" then
+        handle:update({ title = "Filter" })
+      elseif variant == "clear" then
+        change({ title = "", footer = "" })
+        handle:update({ title = "Updated" })
+      end
+      if submit then
+        request_commit(temp)
+        safe_state(temp)
+      else
+        handle:cancel()
+      end
+      wait_for(function()
+        return result ~= nil
+      end, "embedded prompt completion")
+      expect(submit and { "abc" } or {}, result, "prompt input")
+      expect(
+        { id, id, original },
+        { pane:winid(), api.nvim_get_current_win(), pane:bufnr() },
+        "original pane"
+      )
+      expect(expected, surfaces(), "prompt returns host surfaces " .. variant)
+      layout:destroy()
+    end
+  end
+end
+
 function cases.prompt_takeover_success_and_close_all()
   for _, route in ipairs({ "submit", "q", "all", "client" }) do
     local f = pane_fixture()

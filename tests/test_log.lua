@@ -598,7 +598,18 @@ local function overlay_widths()
       check(dots)
       vim.wo[reader].number = true
       check("···>")
+      for _, gutter in ipairs({ 7, 8, 9, 7 }) do
+        vim.wo[reader].numberwidth = gutter
+        local expected = gutter == 7 and ">" or dots
+        check(expected)
+        expect(gutter, fn.getwininfo(reader)[1].textoff, "keep host gutter")
+        expect(gutter == 7, fn.screenpos(reader, 1, 1).col > 0, "reader visibility")
+        local unchanged = api.nvim_buf_get_changedtick(bufnr)
+        check(expected)
+        expect(unchanged, api.nvim_buf_get_changedtick(bufnr), "same gutter does not write")
+      end
       vim.wo[reader].number = false
+      vim.wo[reader].numberwidth = 4
       check(dots)
       vim.o.ambiwidth = "double"
       devon.theme.resolve_icons("nerd")

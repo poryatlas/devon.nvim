@@ -3042,6 +3042,114 @@ local function with_input(work)
   dofile(tests .. "/helpers/attached_ui.lua").run(work)
 end
 
+function cases.moved_pane_rejects_old_operations()
+  with_input(function(ui)
+    ui.resize(160, 40)
+    for _, route in ipairs({ "new", "same", "mapping", "methods" }) do
+      ui.exec(
+        [[
+        local api,d=vim.api,require("devon")
+        local route=...
+        local host=api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        local target=api.nvim_get_current_win()
+        vim.cmd.tabprevious()
+        local original = api.nvim_create_buf(true,false)
+        user=route=="same" and original or api.nvim_create_buf(true,false)
+        api.nvim_buf_set_lines(user,0,-1,true,{"first","second"})
+        hits,closed,done=0,0,false
+        l=d.layout.new({mode="split",panes={
+          {name="primary",role="code",bufnr=original,
+            actions={{key="j",fn=function() hits=hits+1 end}}},
+          {name="detail"}},on_close=function() closed=closed+1 end})
+        assert(l:open() and l:focus("primary"))
+        local p=l:pane("primary")
+        id=p:winid()
+        api.nvim_set_current_win(host)
+        if route=="mapping" then vim.keymap.set("n","j","G",{buffer=user}) end
+        vim.keymap.set("n","<F4>",function()
+          api.nvim_win_set_config(id,{split="right",win=target})
+          api.nvim_win_set_buf(id,user)
+          api.nvim_win_set_cursor(id,{1,0})
+          if route=="methods" then
+            result={p:set_buf(original,{attachment="borrowed_readonly"}),p:focus(),api.nvim_get_current_win()==host}
+          else
+            api.nvim_set_current_win(id)
+          end
+          done=true
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input(route == "methods" and "<F4>" or "<F4>j")
+      ui.eventually("release moved pane", "return {done and closed==1, {done,closed}}")
+      if route == "methods" then
+        expect({ false, false, true }, ui.exec("return result"), "stale operations")
+      end
+      expect(
+        { 0, true, route == "methods" and 1 or 2 },
+        ui.exec([[
+        return {hits,vim.api.nvim_win_get_buf(id)==user,vim.api.nvim_win_get_cursor(id)[1]}
+      ]]),
+        route
+      )
+      ui.exec(
+        [[
+        l:destroy()
+        assert(closed==1)
+        if ...=="mapping" then assert(vim.fn.maparg("j","n")=="G") end
+        vim.cmd("tabonly!")
+      ]],
+        route
+      )
+    end
+  end)
+end
+
+function cases.moved_during_detach()
+  with_input(function(ui)
+    for _, size in ipairs({ { 60, 14 }, { 80, 40 } }) do
+      ui.resize(160, 40)
+      ui.exec([[
+        local api=vim.api
+        local host=api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        local target=api.nvim_get_current_win()
+        vim.cmd.tabprevious()
+        local user=api.nvim_create_buf(true,false)
+        api.nvim_buf_set_lines(user,0,-1,true,{"first","second"})
+        local widget={attach=function() end, destroy=function() end}
+        moves=0
+        function widget:detach(ctx)
+          if ctx.winid~=id then return end
+          moves=moves+1
+          api.nvim_win_set_config(id,{split="right",win=target})
+          api.nvim_win_set_buf(id,user)
+          api.nvim_win_set_cursor(id,{2,1})
+          assert(api.nvim_win_get_buf(id)==user)
+        end
+        l=require("devon").layout.new({mode="split",panes={{name="primary"},
+          {name="detail",role="code",bufnr=0,widget=widget}}})
+        assert(l:open() and l:focus("primary"))
+        id=l:winid("detail")
+        api.nvim_set_current_win(host)
+        function check()
+          assert(moves==1 and api.nvim_win_is_valid(id),"released window was closed")
+          assert(api.nvim_get_current_win()==host and api.nvim_win_get_buf(id)==user)
+          assert(vim.deep_equal(api.nvim_win_get_cursor(id),{2,1}))
+          assert(not l:winid("detail"))
+        end
+      ]])
+      ui.resize(unpack(size))
+      ui.eventually("detach during reflow", "return {moves>0}")
+      ui.exec("check()")
+      ui.resize(160, 40)
+      ui.eventually("resize after transfer", "return {vim.o.columns == 160}")
+      ui.exec("l:destroy(); check(); vim.cmd('tabonly!')")
+    end
+  end)
+end
+
 function cases.float_geometry_preserves_host_surfaces()
   with_input(function(ui)
     ui.resize(80, 24)
@@ -3161,6 +3269,77 @@ function cases.standalone_split_chrome_follows_resize()
     ui.eventually("resized", "return {vim.o.columns == 132 and vim.o.lines == 42}")
     check("Host")
     ui.exec("w:destroy()")
+  end)
+end
+
+function cases.float_pair_resize_roundtrip()
+  with_input(function(ui)
+    for _, explicit in ipairs({ false, true }) do
+      for _, first in ipairs({ 120, 80 }) do
+        ui.resize(first, first == 120 and 40 or 24)
+        ui.exec(
+          [[
+          local api, d, explicit = vim.api, require("devon"), ...
+          vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 1
+          local rows = {}
+          for i = 1, 120 do rows[i] = { id = tostring(i), cells = { label = "row " .. i } } end
+          local function widget()
+            local t = d.table.new({ show_header = false, columns = { { id = "label", title = "Label" } } })
+            t:render(rows)
+            return t
+          end
+          tables = { widget(), widget() }
+          floats = d.layout.new({ mode = "float", border = "single", width = explicit and 64 or nil,
+            height = explicit and 10 or nil, panes = {
+              { name = "a", widget = tables[1] }, { name = "b", widget = tables[2] } } })
+          assert(floats:open() and floats:focus("a"))
+          ids = { floats:winid("a"), floats:winid("b") }
+        ]],
+          explicit
+        )
+        ui.eventually(
+          "both tables committed",
+          [[return { tables[1]:current_id(ids[1]) ~= nil
+          and tables[2]:current_id(ids[2]) ~= nil }]]
+        )
+        ui.exec([[
+          for i, id in ipairs(ids) do
+            assert(tables[i]:select_by_id(tostring(i*35), id))
+            vim.api.nvim_win_call(id, function() vim.fn.winrestview({lnum=i*35, topline=i*35-3}) end)
+          end
+        ]])
+        for _, cols in ipairs({ first, 200 - first, first, 200 - first, first }) do
+          ui.resize(cols, cols == 120 and 40 or 24)
+          ui.eventually(
+            "float allocation at " .. cols,
+            [[
+            local api, explicit, cols = vim.api, ...
+            local wide = cols == 120
+            local w = wide and 58 or (explicit and 64 or 66)
+            local h = wide and (explicit and 10 or 30) or 9
+            local ok = floats:orientation() == (wide and "horizontal" or "vertical")
+              and api.nvim_get_current_win() == ids[1]
+            local actual = { floats:orientation() }
+            for i, id in ipairs(ids) do
+              assert(id == floats:winid(i == 1 and "a" or "b"))
+              local cfg = api.nvim_win_get_config(id)
+              local row = wide and (explicit and 13 or 3) or (i-1)*11
+              local col = wide and (i-1)*60 or (explicit and 7 or 6)
+              local view = api.nvim_win_call(id, vim.fn.winsaveview)
+              actual[i+1] = {cfg.row, cfg.col, cfg.width, cfg.height, view.topline, tables[i]:current_id(id)}
+              ok = ok and cfg.row == row and cfg.col == col and cfg.width == w and cfg.height == h
+                and api.nvim_win_get_width(id) == w and api.nvim_win_get_height(id) == h
+                and tables[i]:current_id(id) == tostring(i*35) and view.topline == i*35-3
+            end
+            return { ok, actual }
+          ]],
+            explicit,
+            cols
+          )
+        end
+        ui.exec("floats:destroy(); tables[1]:destroy(); tables[2]:destroy()")
+      end
+    end
   end)
 end
 
@@ -3576,6 +3755,67 @@ function cases.relative_popup_tracks_original_anchor()
   end)
 end
 
+function cases.first_open_in_temporary_tab()
+  with_input(function(ui)
+    ui.resize(80, 24)
+    for _, explicit in ipairs({ false, true }) do
+      ui.exec(
+        [[
+        local api, d, explicit = vim.api, require("devon"), ...
+        vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
+        local tab, host = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+        local lines = {}
+        for i = 1, 90 do lines[i] = tostring(i) end
+        api.nvim_buf_set_lines(0, 0, -1, false, lines)
+        vim.fn.winrestview({ lnum = 40, topline = 32 })
+        local view = vim.fn.winsaveview()
+        vim.cmd.tabnew()
+        local other = api.nvim_get_current_win()
+        vim.o.cmdheight = 6
+        local separate = api.nvim_get_option_info2("cmdheight", {}).scope == "tab"
+        local popup, layout, id, detail
+        local function open()
+          id = popup:open()
+          popup:update({ title = "updated" })
+          local opened = layout:open()
+          if id then
+            assert(api.nvim_win_get_config(id).height == 23 and api.nvim_win_get_height(id) == 23,
+              "first open borrowed command height")
+          end
+          if opened then
+            assert(layout:orientation() == "vertical")
+            detail = assert(layout:winid("detail"))
+          end
+          assert((id ~= nil) == opened)
+        end
+        api.nvim_win_call(host, function()
+          popup = d.win.new("float", { tabpage = explicit and tab or nil, enter = false,
+            height = 23, width = 24, border = "none" })
+          layout = d.layout.new({ mode = "float", hysteresis = 0,
+            panes = { { name = "main" }, { name = "detail" } } })
+          open()
+          assert(id or (not separate and #api.nvim_tabpage_list_wins(tab) == 1))
+        end)
+        assert(api.nvim_get_current_win() == other and vim.o.cmdheight == 6)
+        api.nvim_set_current_tabpage(tab)
+        if not id then open() end
+        assert(id and popup:winid() == id and api.nvim_win_get_config(id).height == 23)
+        assert(api.nvim_win_get_height(id) == 23 and layout:orientation() == "vertical")
+        assert(detail and layout:winid("detail") == detail)
+        local live = api.nvim_win_call(host, vim.fn.winsaveview)
+        assert(view.lnum == live.lnum and view.topline == live.topline)
+        layout:destroy()
+        popup:destroy()
+        api.nvim_set_current_win(other)
+        vim.cmd.tabclose()
+        assert(api.nvim_get_current_win() == host and vim.o.cmdheight == 1)
+      ]],
+        explicit
+      )
+    end
+  end)
+end
+
 function cases.popup_background_height()
   with_input(function(ui)
     ui.resize(80, 24)
@@ -3847,6 +4087,24 @@ function cases.actions_insert_redirect_same_input()
         vim.api.nvim_exec_autocmds("User", { pattern = "LateRedirect" })
       end, { buffer = true })
     ]])
+    for _, event in ipairs({ "InsertEnter", "ModeChanged" }) do
+      for _, mode in ipairs({ "i", "R" }) do
+        for _, target in ipairs({ "pane", "host" }) do
+          ui.exec(
+            [[
+            local event, target = ...
+            vim.api.nvim_create_autocmd(event, { once = true, callback = function()
+              vim.api.nvim_set_current_win(r[target])
+            end })
+          ]],
+            event,
+            target
+          )
+          check(mode .. "j<Esc>", target, 1, target == "host" and "j" or "")
+        end
+        ui.exec("vim.api.nvim_set_current_line(''); r.hits = 0")
+      end
+    end
     for _, keys in ipairs({ "i<F6>", "R<F4>", "R<F6>" }) do
       check(keys .. "j<Esc>", "pane", 1, "")
       check(keys .. "j<Esc>", "host", 1, "j")
@@ -3887,6 +4145,96 @@ function cases.actions_insert_redirect_same_input()
       assert(vim.fn.maparg("j", "i") == "x")
       assert(vim.on_key() == r.listeners)
     ]])
+  end)
+end
+
+function cases.actions_insert_prefix_isolation()
+  with_input(function(ui)
+    ui.exec([[
+      local api=vim.api
+      host=api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      pane=api.nvim_get_current_win()
+      api.nvim_set_current_win(host)
+      hits=0
+      vim.o.timeout=false
+      vim.keymap.set("i","<F4>", function() vim.o.ignorecase=not vim.o.ignorecase end,{buffer=true})
+      vim.keymap.set("i","<F5>", function() api.nvim_exec_autocmds("User",{pattern="NoMove"}) end,{buffer=true})
+      function attach()
+        sub=require("devon").actions.attach(0,{{mode="i",key="jk",fn=function() hits=hits+1 end}},
+          {winid=pane,help_key=false})
+      end
+    ]])
+    local function ordinary(keys, expected)
+      ui.input("i" .. keys .. "j")
+      -- A normal RPC would itself block behind an unfinished mapping.
+      vim.wait(50)
+      local state = ui.rpc("nvim_get_mode")
+      if state.blocking then
+        ui.input("<Esc>")
+      end
+      expect(false, state.blocking, "ordinary insert must not wait for jk")
+      ui.eventually(
+        "immediate insert",
+        [[return { vim.fn.getline(1)==... and vim.fn.mode()=="i" }]],
+        expected
+      )
+      ui.input("<Esc>")
+      ui.eventually("leave insert", [[return { vim.fn.mode()=="n" }]])
+      ui.exec("vim.api.nvim_set_current_line('')")
+    end
+    ordinary("<F4>", "j")
+    ui.exec("attach()")
+    ordinary("<F4>", "j")
+    ordinary("<F5>", "j")
+    for _, timing in ipairs({ "before", "after", "wait" }) do
+      local redirect = [[
+        local api, timing = vim.api, ...
+        api.nvim_create_autocmd("User", { pattern="NoMove", callback=function()
+          if timing == "before" then captured = vim.fn.getcharstr() end
+          if timing == "wait" then vim.wait(15) end
+          api.nvim_set_current_win(api.nvim_get_current_win() == pane and host or pane)
+          if timing == "after" then captured = vim.fn.getcharstr() end
+        end, once=true })
+        hits, captured = 0, nil
+      ]]
+      ui.exec(redirect, timing)
+      local keys = timing == "wait" and "<F5>" or "<F5>x"
+      ui.input("i" .. keys .. "jk<Esc>")
+      ui.eventually(
+        "redirect with host read " .. timing,
+        [[
+        return { hits == 1 and vim.fn.getline(1) == "" and ( ... == "wait" or captured == "x"),
+          { hits, vim.fn.getline(1), captured } }
+      ]],
+        timing
+      )
+      ui.exec(redirect, timing)
+      ordinary(keys, "j")
+      assert(timing == "wait" or ui.exec("return captured") == "x")
+    end
+    ui.exec([[
+      hits = 0
+      vim.o.timeout=true
+      vim.keymap.set("i","j","USER",{buffer=true})
+    ]])
+    ordinary("<F4>", "USER")
+    ui.exec([[
+      vim.keymap.del("i","j",{buffer=true})
+      vim.api.nvim_create_autocmd("User",{pattern="NoMove",once=true,
+        callback=function() vim.api.nvim_set_current_win(pane) end})
+    ]])
+    ui.input("i<F5>jk<Esc>")
+    ui.eventually("complete subscriber sequence", [[return { hits==1 and vim.fn.getline(1)=="" }]])
+    ui.exec("sub:detach(); vim.api.nvim_set_current_win(host)")
+    ordinary("<F4>", "j")
+    ui.exec([[
+      sub = require("devon").actions.attach(0, {{mode="i", key="𐀀k", fn=function() hits=hits+1 end}},
+        {winid=pane,help_key=false})
+    ]])
+    ui.input("i<F4>𐀀k<Esc>")
+    ui.eventually("replay complete UTF-8 characters", [[return {vim.fn.getline(1)=="𐀀k"}]])
+    ui.exec("sub:detach()")
   end)
 end
 

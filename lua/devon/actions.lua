@@ -32,6 +32,7 @@ local M = {}
 
 ---@class DevonActionEntry
 ---@field winid integer
+---@field active? fun(): boolean
 ---@field source? DevonSelectionSource
 ---@field pane? string
 ---@field widget? DevonWidget
@@ -57,6 +58,7 @@ local M = {}
 ---@field bufnr integer
 ---@field desc? string
 ---@field dispatcher? fun(): string
+---@field gate? boolean
 ---@field generation? integer
 ---@field pending? { winid: integer, entry: DevonActionEntry }
 ---@field subscribers table<integer, DevonActionEntry>
@@ -169,9 +171,17 @@ local function normalize_bindings(specs, help_key, show_help, explicit_help)
   return bindings
 end
 
+local function subscriber(slot, winid)
+  local entry = slot.subscribers[winid]
+  if entry and (not entry.active or entry.active()) then
+    return entry
+  end
+  return slot.subscribers[0]
+end
+
 local function dispatch(bufnr, slot)
   local winid = api.nvim_get_current_win()
-  local entry = slot.subscribers[winid] or slot.subscribers[0]
+  local entry = subscriber(slot, winid)
   local spec = entry and entry.spec_by_slot[slot]
   local run = spec and (spec.run or spec.fn)
   if not run then
@@ -345,7 +355,7 @@ function M._dispatch(generation)
     pending
     and pending.winid == winid
     and api.nvim_get_current_buf() == slot.bufnr
-    and (slot.subscribers[winid] or slot.subscribers[0]) == pending.entry
+    and subscriber(slot, winid) == pending.entry
     and (local_mapping(slot.key, slot.mode) or {}).callback == slot.dispatcher
   then
     dispatch(slot.bufnr, slot)
@@ -354,6 +364,10 @@ end
 
 local ignore = api.nvim_replace_termcodes("<Ignore>", true, true, true)
 
+-- Expr callbacks receive escaped lhs bytes, but Neovim escapes the UTF-8
+-- continuation byte 0x80 itself when accepting the returned expression.
+local escaped = api.nvim_replace_termcodes("\128", true, true, true)
+local sync_current
 local function activate(bufnr, mode, slot)
   if slot.generation or slot.ownership.replaced then
     return
@@ -375,7 +389,7 @@ local function activate(bufnr, mode, slot)
   )
   slot.dispatcher = function()
     local winid = api.nvim_get_current_win()
-    local entry = slot.subscribers[winid] or slot.subscribers[0]
+    local entry = subscriber(slot, winid)
     if generation ~= slot.generation or api.nvim_get_current_buf() ~= bufnr then
       return ignore
     end
@@ -392,8 +406,12 @@ local function activate(bufnr, mode, slot)
           replay = local_mapping(slot.key, mode).lhsraw
         end
       end
-      suspend(bufnr, mode, slot)
-      return ignore .. replay
+      if slot.gate then
+        sync_current()
+      else
+        suspend(bufnr, mode, slot)
+      end
+      return ignore .. replay:gsub(escaped, "\128")
     end
     slot.pending = { winid = winid, entry = entry }
     return command
@@ -423,7 +441,24 @@ local function current_buffer(bufnr)
   return api.nvim_buf_is_valid(bufnr) and vim.b[bufnr][wipeouts[bufnr].key] == true
 end
 
-local function sync_current(check_focus)
+local insert_guards = {}
+
+local function disarm(bufnr)
+  local pending = insert_guards[bufnr]
+  if not pending then
+    return
+  end
+  insert_guards[bufnr] = nil
+  for _, slot in pairs(pending) do
+    if current_buffer(bufnr) then
+      suspend(bufnr, "i", slot)
+    else
+      retire(slot)
+    end
+  end
+end
+
+sync_current = function(check_focus)
   local bufnr, winid = api.nvim_get_current_buf(), api.nvim_get_current_win()
   if slots[bufnr] and not current_buffer(bufnr) then
     return
@@ -431,9 +466,12 @@ local function sync_current(check_focus)
   if check_focus and synced_win == winid and synced_buf == bufnr then
     return
   end
+  for target in pairs(insert_guards) do
+    disarm(target)
+  end
   for mode, group in pairs(slots[bufnr] or {}) do
     for _, slot in pairs(group) do
-      if slot.subscribers[winid] or slot.subscribers[0] then
+      if subscriber(slot, winid) then
         activate(bufnr, mode, slot)
       else
         suspend(bufnr, mode, slot)
@@ -443,10 +481,17 @@ local function sync_current(check_focus)
   synced_win, synced_buf = winid, bufnr
 end
 
--- Later non-nested handlers can redirect before the next key, with no
--- intervening enter/cursor event. Arm the shared insert slots for this
--- burst only. Their expression checks the actual window at dispatch time.
--- Feeding a sync command here would leak it into a host's getcharstr().
+local function first_key(key)
+  local name = key:match("^<[^>]+>")
+  if name and name ~= api.nvim_replace_termcodes(name, true, true, true) then
+    return name
+  end
+  return literal_notation(vim.fn.strcharpart(key, 0, 1))
+end
+
+-- A subsequent non-nested autocmd can move the focus without WinEnter.
+-- Avoid reserving another window's multi-key mapping while the host may
+-- still read raw input. Resolve ownership only when a prefix is pressed.
 local function prepare_insert()
   local bufnr = api.nvim_get_current_buf()
   local groups = slots[bufnr]
@@ -460,14 +505,53 @@ local function prepare_insert()
   if #vim.fn.win_findbuf(bufnr) < 2 then
     return
   end
+  if insert_guards[bufnr] then
+    return true
+  end
+  local pending = {}
+  insert_guards[bufnr] = pending
+  local function arm(key)
+    local lhs = api.nvim_replace_termcodes(key, true, true, true)
+    if pending[lhs] then
+      return
+    end
+    local gate = {
+      mode = "i",
+      key = key,
+      lhs = lhs,
+      bufnr = bufnr,
+      nowait = true,
+      subscribers = {},
+      gate = true,
+    }
+    pending[lhs] = gate
+    remember(gate, "i")
+    activate(bufnr, "i", gate)
+  end
   for _, slot in pairs(groups.i) do
-    activate(bufnr, "i", slot)
+    suspend(bufnr, "i", slot)
+  end
+  for _, slot in pairs(groups.i) do
+    if not slot.ownership.replaced then
+      -- An existing longer binding may outrank our single-key guard.
+      if vim.fn.maparg(slot.key, "i", false, true).lhs then
+        arm(slot.key)
+      end
+      arm(first_key(slot.key))
+    end
   end
   synced_win, synced_buf = nil, nil
   return true
 end
 
+local function rearm(bufnr)
+  if api.nvim_get_current_buf() == bufnr and vim.fn.state("x") ~= "" then
+    prepare_insert()
+  end
+end
+
 local function clear_slots(bufnr)
+  disarm(bufnr)
   for _, group in pairs(slots[bufnr]) do
     for _, slot in pairs(group) do
       retire(slot)
@@ -522,14 +606,15 @@ local function watch_focus()
     "WinClosed",
     "User",
     "OptionSet",
+    "ModeChanged",
     "CursorMoved",
     "SafeState",
   }
   focus_watcher = api.nvim_create_autocmd(events, {
     desc = "Select Devon actions for the active window",
     callback = function(event)
-      if event.event == "User" or event.event == "OptionSet" then
-        if not prepare_insert() and event.event == "OptionSet" then
+      if event.event == "User" or event.event == "OptionSet" or event.event == "ModeChanged" then
+        if not prepare_insert() and event.event ~= "User" then
           return
         end
       elseif event.event == "SafeState" then
@@ -551,6 +636,10 @@ local function watch_focus()
       vim.schedule(function()
         pending = false
         if focus_watcher ~= event.id then
+          return
+        end
+        -- A waiting handler can still redirect after this scheduled pass.
+        if vim.fn.state("x") ~= "" and next(insert_guards) then
           return
         end
         -- Later autocmds can redirect without a nested enter event.
@@ -792,6 +881,7 @@ function M.attach(bufnr, specs, opts)
 
   local entry = {
     winid = sub_key,
+    active = opts._active,
     source = opts.source,
     pane = opts.pane,
     widget = opts.widget,
@@ -800,10 +890,12 @@ function M.attach(bufnr, specs, opts)
     spec_by_slot = {},
   }
   local installed = {}
+  disarm(bufnr)
   local function detach()
     if slots[bufnr] ~= buffer_slots then
       return
     end
+    disarm(bufnr)
     for _, binding in ipairs(installed) do
       local slot, mode = binding.slot, binding.mode
       if slot.subscribers[sub_key] == entry then
@@ -817,7 +909,7 @@ function M.attach(bufnr, specs, opts)
           end
         elseif
           api.nvim_get_current_buf() == bufnr
-          and not (slot.subscribers[0] or slot.subscribers[api.nvim_get_current_win()])
+          and not subscriber(slot, api.nvim_get_current_win())
         then
           suspend(bufnr, mode, slot)
         end
@@ -825,6 +917,8 @@ function M.attach(bufnr, specs, opts)
     end
     if next(buffer_slots) == nil then
       clear_slots(bufnr)
+    else
+      rearm(bufnr)
     end
   end
   entry.detach = detach
@@ -892,6 +986,7 @@ function M.attach(bufnr, specs, opts)
     error(err, 0)
   end
 
+  rearm(bufnr)
   return {
     detach = detach,
     open_help = function()

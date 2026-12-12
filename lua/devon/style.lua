@@ -271,6 +271,26 @@ local function target_window(opts)
   end
 end
 
+-- With multiple tabs, 0.12 cannot distinguish a same-tab win_call from a
+-- borrowed context. Even a correctly configured float can be clamped to
+-- the foreground height. Defer an unsampled open until outside that call.
+function M._can_sample_height()
+  if vim.fn.tabpagenr("$") == 1 then
+    return true
+  end
+  local level = 2
+  while true do
+    local frame = debug.getinfo(level, "f")
+    if not frame then
+      return true
+    end
+    if frame.func == vim.api.nvim_win_call then
+      return false
+    end
+    level = level + 1
+  end
+end
+
 -- Older releases expose the foreground cmdheight even inside a background
 -- nvim_win_call. Retain only its last trustworthy sample, never the screen size.
 function M._editor_rect(tab, previous, watcher)
@@ -282,7 +302,7 @@ function M._editor_rect(tab, previous, watcher)
     cmdheight = api.nvim_get_option_value("cmdheight", { tab = tab })
   elseif watcher and vim.fn.tabpagenr("$") > 1 then
     cmdheight = watcher.cmdheight
-  elseif current == tab then
+  elseif current == tab and M._can_sample_height() then
     cmdheight = vim.o.cmdheight
   elseif previous and previous.tab == tab then
     cmdheight = previous.cmdheight

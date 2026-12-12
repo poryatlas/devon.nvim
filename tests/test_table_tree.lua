@@ -894,6 +894,52 @@ function cases.tree_500_node_noop_and_highlight_only()
   widget:destroy()
 end
 
+function cases.zero_text_columns()
+  for _, kind in ipairs({ "table", "tree" }) do
+    local b = caller_buffer()
+    local one, two = window(b, 8, 0), window(b, 8, 10)
+    local opts = { padding = 0, icons = "ascii" }
+    local widget = kind == "table" and small_table(opts) or tree_widget.new(opts)
+    local rows = {}
+    for i = 1, 30 do
+      local id = tostring(i)
+      rows[i] = kind == "table" and row(id, "abcdefgh") or { id = id, label = "abcdef" }
+    end
+    widget:attach(context(b, one))
+    widget:attach(context(b, two))
+    widget:render(rows)
+    drain(widget)
+    local full = lines(b)[10]
+    expect(8, fn.strdisplaywidth(full), kind .. " full width")
+    view(one, 10, 7)
+    view(two, 22, 17)
+    api.nvim_buf_set_mark(b, "a", 12, 0, {})
+    local function check(gutter)
+      vim.wo[one].number = gutter > 0
+      if gutter > 0 then
+        vim.wo[one].numberwidth = gutter
+      end
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(gutter, fn.getwininfo(one)[1].textoff, "host gutter")
+      expect(gutter < 8, fn.screenpos(one, 10, 1).col > 0, "first reader visibility")
+      expect(gutter == 7 and ">" or full, lines(b)[10], kind .. " gutter " .. gutter)
+      expect({ 12, 0 }, api.nvim_buf_get_mark(b, "a"), "mark stays on the same record")
+      expect({ 10, 22, 5 }, { view(one).lnum, view(two).lnum, offset(two) }, "independent readers")
+      local unchanged = tick(b)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(b), "no redundant write")
+    end
+    for _, gutter in ipairs({ 7, 8, 9, 7, 0 }) do
+      check(gutter)
+    end
+    widget:destroy()
+    api.nvim_win_close(one, true)
+    api.nvim_win_close(two, true)
+  end
+end
+
 function cases.width_rules_reflow_mounted_rows()
   local events = { event = { "SafeState", "OptionSet" } }
   local before = api.nvim_get_autocmds(events)

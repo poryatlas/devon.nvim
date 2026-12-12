@@ -195,9 +195,35 @@ function testing.with_size(cols, lines, fn, opts)
       error(err, 0)
     end
   end
+  local entered, foreground_height = api.nvim_get_current_tabpage(), vim.o.cmdheight
+  local previous = tabs[vim.fn.tabpagenr("#")]
   each_page(function(tab)
     pages[tab] = { original = height(tab) }
   end)
+  -- In a borrowed 0.12 context the first reading can belong to another
+  -- page. Only the round trip above has loaded the entered page's value.
+  local borrowed = visit and vim.o.cmdheight ~= foreground_height
+  if borrowed then
+    pages[entered].original = vim.o.cmdheight
+  end
+  local function restore_foreground()
+    if not borrowed or api.nvim_get_current_tabpage() ~= entered then
+      return
+    end
+    -- win_call restores the window, but leaves the shared option loaded.
+    -- Reload the original height without writing it to the borrowed page.
+    for _, tab in ipairs(tabs) do
+      if api.nvim_tabpage_is_valid(tab) and pages[tab].original == foreground_height then
+        api.nvim_win_call(0, function()
+          if previous and api.nvim_tabpage_is_valid(previous) then
+            vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(previous))
+          end
+          vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
+        end)
+        break
+      end
+    end
+  end
   local function resize(width, rows)
     -- A native event between these assignments exposes a half-applied size.
     vim.cmd(("noautocmd set columns=%d lines=%d"):format(width, rows))
@@ -252,6 +278,7 @@ function testing.with_size(cols, lines, fn, opts)
       end)
       resized()
     end)
+    local reloaded, reload_err = pcall(restore_foreground)
     if not ok then
       error((...), 0)
     end
@@ -260,6 +287,9 @@ function testing.with_size(cols, lines, fn, opts)
     end
     if not restored then
       error(err, 0)
+    end
+    if not reloaded then
+      error(reload_err, 0)
     end
     return ...
   end

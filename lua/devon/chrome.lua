@@ -766,7 +766,9 @@ function M.apply(handle, slots, opts)
   end
   local state = window.chrome or { winid = winid, augroup = window.augroup, owner = owner }
   window.chrome = state
-  state.parked = nil
+  if not opts._preserve then
+    state.parked = nil
+  end
   state.highlight_override = overrides.highlights
   if role == "prompt" or role == "confirm" then
     state.modal = state.modal or { bufnr = bufnr }
@@ -780,7 +782,7 @@ function M.apply(handle, slots, opts)
     end
     paint(state, handle, bufnr, slots, opts, full and "width" or "content")
   end)
-  paint(state, handle, bufnr, slots, opts, opts._right_only and "width" or nil)
+  paint(state, handle, bufnr, slots, opts, (opts._right_only or opts._preserve) and "width" or nil)
 end
 
 -- Geometry changes must not reclaim surfaces that a host has replaced.

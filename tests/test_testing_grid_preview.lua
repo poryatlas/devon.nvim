@@ -544,6 +544,54 @@ function cases.all_clamped_pages()
   end
 end
 
+function cases.temporary_page_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({ "control", "clamp", "roomy", "throw", "write", "nested" }) do
+        ui.exec(
+          [[
+          local route, notify = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 4
+          local a = api.nvim_get_current_win()
+          vim.cmd.tabnew()
+          local b = api.nvim_get_current_win()
+          vim.o.cmdheight = 6
+          local count = 0
+          local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+          local before = watchers()
+          local id = api.nvim_create_autocmd("VimResized", {callback=function() count=count+1 end})
+          api.nvim_win_call(a, function()
+            if route == "control" then return end
+            local roomy = route == "roomy"
+            local ok, err = pcall(resize, roomy and 50 or 40, roomy and 14 or 3, function()
+              assert(api.nvim_get_current_win() == a)
+              if route == "throw" then error("first error", 0) end
+              if route == "nested" then resize(44, 3, function() end, {notify=false}) end
+              if route == "write" then vim.o.cmdheight = 1 end
+            end, { notify = notify })
+            assert(ok == (route ~= "throw") and (ok or err == "first error"), err)
+            assert(api.nvim_get_current_win() == a)
+          end)
+          api.nvim_del_autocmd(id)
+          assert(count == (notify and route ~= "control" and 2 or 0) and watchers() == before, route)
+          assert(vim.o.columns == 80 and vim.o.lines == 24 and api.nvim_get_current_win() == b)
+          assert(vim.o.cmdheight == 6, route .. " foreground " .. vim.o.cmdheight)
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight == (route == "write" and 1 or 4), route .. " target " .. vim.o.cmdheight)
+          api.nvim_set_current_win(b)
+          assert(vim.o.cmdheight == 6, route .. " returned " .. vim.o.cmdheight)
+          vim.cmd.tabclose()
+        ]],
+          route,
+          notify
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.attached_clamped_pages()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)

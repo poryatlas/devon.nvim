@@ -358,6 +358,18 @@ function Log:_attachment_for(info, releasing_writer)
   return mode, token
 end
 
+local function visible_log(self)
+  local bufnr = self.state.bufnr
+  if live_grant(bufnr, self.ns, self.writer) then
+    for _, id in ipairs(fn.win_findbuf(bufnr)) do
+      if shows(id, bufnr) and not api.nvim_win_get_config(id).hide then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 function Log:_claim(info)
   local state = self.state
   local mode, token = self:_attachment_for(info)
@@ -370,6 +382,8 @@ function Log:_claim(info)
     self.projection, self.ready_views = nil, {}
   end
   state.bufnr, state.attachment, self.writer = info.bufnr, mode, token
+  -- Direct readers and mounted readers share one projection and icon source.
+  theme._set_active_icons(self, self.opts.icons, visible_log)
   if previous_token and not rawequal(token, previous_token) then
     release_writer(previous, self.ns, previous_token)
   end
@@ -413,7 +427,7 @@ end
 
 local function view_width(windows, closing)
   local current = api.nvim_get_current_tabpage()
-  local width, background
+  local width, background, empty
   for _, winid in ipairs(windows) do
     if
       winid ~= closing
@@ -421,14 +435,16 @@ local function view_width(windows, closing)
       and not api.nvim_win_get_config(winid).hide
     then
       local available = buf._text_width(winid)
-      if api.nvim_win_get_tabpage(winid) == current then
+      if available == 0 then
+        empty = 0
+      elseif api.nvim_win_get_tabpage(winid) == current then
         width = math.min(width or available, available)
       else
         background = math.min(background or available, available)
       end
     end
   end
-  return math.max(1, width or background or vim.o.columns)
+  return width or background or empty or vim.o.columns
 end
 
 -- A reader may simply display log:bufnr() without mounting a widget.
@@ -795,6 +811,7 @@ function Log:_restore_raw(raw, token)
 end
 
 function Log:_stop_paint()
+  theme._set_active_icons(self, nil)
   self.paint_pending, self.repaint = false, nil
   self.paint_delivery.cancel()
   self:_watch_readers(nil)
@@ -818,7 +835,6 @@ function Log:_detach(ctx, restore)
   end
   if not next(self.contexts) then
     self:_stop_paint()
-    theme._set_active_icons(self, nil)
     self.writer = nil
     attempt(errors, release_writer, self.state.bufnr, self.ns, token)
   end
@@ -840,7 +856,6 @@ function Log:attach(ctx)
   self:_claim(ctx)
   local entry = {}
   self.contexts[ctx], self.standalone = entry, false
-  theme._set_active_icons(self, self.opts.icons)
   local ok, err = pcall(function()
     if ctx.on_dispose then
       local unsubscribe = ctx.on_dispose(function()
@@ -936,7 +951,6 @@ function Log:mount(target)
       "raw log mount lost its window, buffer, or writer grant"
     )
     raw.mounting = nil
-    theme._set_active_icons(self, self.opts.icons)
     raw.autocmds[1] = api.nvim_create_autocmd("WinClosed", {
       pattern = tostring(winid),
       callback = function()

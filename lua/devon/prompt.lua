@@ -1,4 +1,5 @@
 local buf = require("devon.buf")
+local chrome = require("devon.chrome")
 local guard = require("devon.guard")
 local style = require("devon.style")
 local text = require("devon.text")
@@ -37,7 +38,7 @@ end
 
 function Prompt:_render_prefix(icons, width)
   icons = icons or theme._measure_icons(self.icon_spec)
-  width = width or buf._text_width(self.winid)
+  width = math.max(1, width or buf._text_width(self.winid))
   local padding = math.min(self.padding, math.floor((width - 1) / 2))
   local prefix = string.rep(" ", padding) .. (self.prefix or icons.prompt)
   local fitted = text.fit({ prefix }, width - 1, { icons = icons })
@@ -52,14 +53,19 @@ end
 function Prompt:_set_title(title)
   if self.lease then
     local surface = self.lease.window
+    local next_title = type(title) == "string" and { title } or vim.deepcopy(title)
+    -- An unchanged slot keeps its identity, including the lease's restore token.
+    if vim.deep_equal(surface.chrome_slots.left, next_title) then
+      return
+    end
     if
       not self.title_overridden or not rawequal(surface.chrome_slots.left, self.title_override)
     then
       self.prior_title = surface.chrome_slots.left
     end
-    self.title_override = type(title) == "string" and { title } or vim.deepcopy(title)
+    self.title_override = next_title
     self.title_overridden = true
-    surface:set_chrome("left", self.title_override)
+    chrome._update_slot(surface, "left", self.title_override)
   else
     self.float:update({ title = title })
   end
@@ -69,7 +75,7 @@ function Prompt:_restore_title()
   if self.title_overridden then
     local surface = self.lease.window
     if rawequal(surface.chrome_slots.left, self.title_override) then
-      surface:set_chrome("left", self.prior_title)
+      chrome._update_slot(surface, "left", self.prior_title)
     end
   end
 end

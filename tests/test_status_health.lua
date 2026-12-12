@@ -159,6 +159,78 @@ do
   end
 end
 
+do
+  local saved = vim.o.ambiwidth
+  vim.o.ambiwidth = "double"
+  local function warnings()
+    local lines = {}
+    for line in health():gmatch("[^\n]+") do
+      if line:find("warn unicode_width_fallback", 1, true) then
+        lines[#lines + 1] = line
+      end
+    end
+    table.sort(lines)
+    return lines
+  end
+  local function reader(log)
+    return api.nvim_open_win(log:bufnr(), false, {
+      relative = "editor",
+      row = 0,
+      col = 0,
+      width = 18,
+      height = 3,
+      border = "none",
+    })
+  end
+  local function loading()
+    local log = devon.log.new({ icons = "unicode", flush_ms = 0 })
+    log:set_state("loading", "abc")
+    return log
+  end
+  local log = loading()
+  assert(#warnings() == 0, "undisplayed log")
+  local id = reader(log)
+  local b = log:bufnr()
+  assert(vim.wait(500, function()
+    return api.nvim_buf_get_lines(b, 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+  end))
+  local direct = warnings()
+  assert(#direct > 0, "direct reader missed visible ASCII fallback")
+  local second = reader(log)
+  local tick = api.nvim_buf_get_changedtick(b)
+  assert(vim.deep_equal(direct, warnings()) and vim.deep_equal(direct, warnings()))
+  assert(api.nvim_buf_get_changedtick(b) == tick)
+  api.nvim_win_close(second, true)
+  api.nvim_win_set_config(id, { hide = true })
+  assert(#warnings() == 0, "hidden reader")
+  api.nvim_win_set_config(id, { hide = false })
+  vim.o.ambiwidth = "single"
+  assert(#warnings() == 0)
+  vim.o.ambiwidth = "double"
+  assert(vim.deep_equal(direct, warnings()))
+  api.nvim_win_close(id, true)
+  assert(#warnings() == 0, "last direct reader closed")
+  id = reader(log)
+  log:mount(id)
+  assert(vim.deep_equal(direct, warnings()), "same diagnostics after explicit mount")
+  local other = loading()
+  local other_id = reader(other)
+  assert(vim.wait(500, function()
+    return api.nvim_buf_get_lines(other:bufnr(), 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+  end))
+  assert(vim.deep_equal(direct, warnings()))
+  log:destroy()
+  assert(vim.deep_equal(direct, warnings()), "keep the other live source")
+  other:destroy()
+  assert(#warnings() == 0, "destroyed logs")
+  for _, winid in ipairs({ id, other_id }) do
+    if api.nvim_win_is_valid(winid) then
+      api.nvim_win_close(winid, true)
+    end
+  end
+  vim.o.ambiwidth = saved
+end
+
 local function main_loop()
   assert(not vim.in_fast_event())
   api.nvim_get_current_win()
