@@ -215,7 +215,7 @@ local function split_anchor(self)
 end
 
 local function available_rect(self)
-  local rect = style._editor_rect(self.tabpage, self.editor_rect)
+  local rect = style._editor_rect(self.tabpage, self.editor_rect, self.resize_update)
   if self.mode == "float" or not rect.height then
     return rect
   end
@@ -1077,6 +1077,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
 
   local lead = plan[1]
   local anchor_pane = member(self, lead.opts.win)
+  local pair = lead.group_size and not anchor_pane
   for i, entry in ipairs(plan) do
     local pane, opts = entry.pane, entry.opts
     local handle = make_window(self, pane)
@@ -1110,6 +1111,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
       -- the actual float is still clamped to the foreground command area.
       if
         pane ~= anchor_pane
+        and not pair
         and (
           not vim.deep_equal(pane.geometry, opts)
           or (
@@ -1146,6 +1148,18 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     if opening or orientation ~= self.orientation_actual then
       handle:set_chrome("left", left_chrome(self, pane, orientation))
     end
+  end
+
+  if pair then
+    local axis, other = lead.axis, plan[2]
+    win._resize_pair(
+      lead.opts.win,
+      axis,
+      lead.pane.win,
+      other.pane.win,
+      lead.opts[axis],
+      other.opts[axis]
+    )
   end
 
   -- Keep the old single pane alive until its replacement fits and opens.
@@ -1226,6 +1240,14 @@ local function needs_resize(self, rect, measure)
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
     local id = live_window(pane)
+    -- A background float's last measured size can itself be clamped. On
+    -- return compare the live inner size with its configured size as well.
+    if id and self.mode == "float" and self.tabpage == api.nvim_get_current_tabpage() then
+      local cfg = api.nvim_win_get_config(id)
+      if cfg.width ~= api.nvim_win_get_width(id) or cfg.height ~= api.nvim_win_get_height(id) then
+        return true
+      end
+    end
     if
       id
       and (
@@ -1472,9 +1494,7 @@ local function watch_layout(self)
   local group = api.nvim_create_augroup("DevonLayout_" .. self.registry_id, { clear = true })
   self.resize_augroup = group
   local generation = self.relayout_gen
-  self.resize_update = win._watch_geometry(group, self.tabpage, function()
-    self.editor_rect = style._editor_rect(self.tabpage, self.editor_rect)
-  end, function(id)
+  self.resize_update = win._watch_geometry(group, self.tabpage, function(id)
     return member(self, id)
       or (
         self.mode == "split"

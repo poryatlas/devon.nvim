@@ -894,6 +894,67 @@ function cases.tree_500_node_noop_and_highlight_only()
   widget:destroy()
 end
 
+function cases.width_rules_reflow_mounted_rows()
+  local events = { event = { "SafeState", "OptionSet" } }
+  local before = api.nvim_get_autocmds(events)
+  for _, kind in ipairs({ "table", "tree" }) do
+    local bufnr = caller_buffer()
+    local first, second = window(bufnr, 8, 0), window(bufnr, 8, 10)
+    local is_table = kind == "table"
+    local widget = is_table and small_table({ padding = 0 }) or tree_widget.new({ padding = 0 })
+    local label = ("·"):rep(is_table and 8 or 6)
+    local rows = {}
+    for i = 1, 30 do
+      local value = i == 10 and label or "ok"
+      rows[i] = is_table and row(tostring(i), value) or { id = tostring(i), label = value }
+    end
+    widget:attach(context(bufnr, first))
+    widget:attach(context(bufnr, second))
+    widget:render(rows)
+    drain(widget)
+    view(first, 10, 7)
+    view(second, 22, 17)
+    api.nvim_buf_set_mark(bufnr, "a", 12, 1, {})
+    local original = lines(bufnr)[10]
+    expect(8, fn.strdisplaywidth(original), kind .. " fills eight cells")
+    local function check(wide)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      local line = lines(bufnr)[10]
+      if wide then
+        assert(
+          fn.strdisplaywidth(line) <= 8 and vim.trim(line):sub(-1) == ">",
+          kind .. ": " .. line
+        )
+      else
+        expect(original, line, kind .. " recovers the entire label")
+      end
+      expect({ 12, 1 }, api.nvim_buf_get_mark(bufnr, "a"), "unmodified row")
+      expect(
+        { 10, 3, 22, 5 },
+        { view(first).lnum, offset(first), view(second).lnum, offset(second) },
+        "independent views"
+      )
+      local unchanged = tick(bufnr)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(bufnr), "unchanged width rules do not write text")
+    end
+    vim.o.ambiwidth = "double"
+    check(true)
+    vim.o.ambiwidth = "single"
+    check(false)
+    fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
+    check(true)
+    fn.setcellwidths({})
+    check(false)
+    widget:destroy()
+    api.nvim_win_close(first, true)
+    api.nvim_win_close(second, true)
+    expect(before, api.nvim_get_autocmds(events), "release width observers")
+  end
+end
+
 function cases.two_windows_preserve_independent_views_and_right_chrome()
   local bufnr = caller_buffer()
   local wide, narrow = window(bufnr, 120, 0), window(bufnr, 60, 10)

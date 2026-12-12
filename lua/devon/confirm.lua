@@ -9,6 +9,7 @@ local api, fn = vim.api, vim.fn
 local M = {}
 local Confirm = {}
 Confirm.__index = Confirm
+local external_bindings, external_serial = {}, 0
 
 local reserved = { "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }
 
@@ -133,6 +134,22 @@ function Confirm:_attempt(callback, ...)
   return ok, value, extra
 end
 
+-- A query may notify observers, recreate the ID and even open a new dialog.
+-- Only invalidate requests that already existed when the query began.
+local function invalidate_external(binding, through, hidden_only)
+  for request, serial in pairs(external_bindings) do
+    local other = request.binding
+    if
+      serial <= through
+      and rawequal(other.widget, binding.widget)
+      and other.id == binding.id
+      and (not hidden_only or other.cancel_on_hidden)
+    then
+      request.target_lost = true
+    end
+  end
+end
+
 function Confirm:_member()
   local binding = self.binding
   if not binding then
@@ -141,18 +158,23 @@ function Confirm:_member()
   if self.target then
     return not self.target.invalid
   end
+  if self.target_lost then
+    return false
+  end
   if self.checking_member then
+    invalidate_external(binding, self.checking_member, false)
     return false -- Reentered before the previous query could establish membership.
   end
-  self.checking_member = true
+  local through = external_serial
+  self.checking_member = through
   local ok, present, visible = self:_attempt(function()
     return binding.widget:_membership(binding.id)
   end)
   self.checking_member = nil
-  return ok
-    and present == true
-    and (not binding.cancel_on_hidden or visible == true)
-    and not self.cancel_requested
+  if not ok or present ~= true or visible ~= true then
+    invalidate_external(binding, through, ok and present == true)
+  end
+  return ok and not self.target_lost and not self.cancel_requested
 end
 
 function Confirm:_authorized()
@@ -167,7 +189,9 @@ function Confirm:_authorized()
       return false
     end
   end
-  return not self.cancel_requested and not (self.target and self.target.invalid)
+  return not self.cancel_requested
+    and not self.target_lost
+    and not (self.target and self.target.invalid)
 end
 
 function Confirm:_observe()
@@ -182,6 +206,8 @@ function Confirm:_observe()
     self.target =
       render._observe_target(binding.widget, binding.id, binding.cancel_on_hidden, changed)
     if not self.target then
+      external_serial = external_serial + 1
+      external_bindings[self] = external_serial
       self.unsubs[#self.unsubs + 1] = binding.widget:_on_model_change(changed)
     end
   end
@@ -210,6 +236,7 @@ end
 
 function Confirm:_unregister()
   self.phase = "closed"
+  external_bindings[self] = nil
   guard.unregister_instance(self.registry)
   self.registry = nil
   if self.target then

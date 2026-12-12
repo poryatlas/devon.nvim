@@ -245,6 +245,7 @@ local function stop_content_watch(state)
     return
   end
   buffer_watches[bufnr][state.winid] = nil
+  theme._watch_widths(state, nil)
   state.coalescer.cancel()
   watch_cursor(state, false)
   state.bufnr, state.coalescer, state.refresh = nil, nil, nil
@@ -426,6 +427,11 @@ local function attach_buffer(bufnr)
   end
 end
 
+local function reflow(state)
+  state.reflow = true
+  state.coalescer.trigger()
+end
+
 local function watch_content(state, bufnr, refresh)
   if state.bufnr == bufnr then
     -- The explicit apply renders immediately and supersedes queued updates.
@@ -439,13 +445,17 @@ local function watch_content(state, bufnr, refresh)
     state.bufnr = bufnr
     state.coalescer = guard.coalesce(function()
       if displays_buffer(state) then
-        state.refresh()
+        local full = state.reflow
+        state.reflow = false
+        state.refresh(full)
       else
         stop_content_watch(state)
       end
     end)
     watches[state.winid] = state
+    theme._watch_widths(state, reflow)
   end
+  state.reflow = false
   state.refresh = refresh
 end
 
@@ -679,8 +689,12 @@ function M.apply(handle, slots, opts)
   end
   state.raw_bufnr = opts._right_only and bufnr or nil
   theme._set_active_icons(state, icon_spec, visible_chrome)
-  watch_content(state, bufnr, function()
-    paint(state, handle, bufnr, slots, opts, false)
+  theme._widths(state)
+  watch_content(state, bufnr, function(full)
+    if full then
+      opts.icons = theme.resolve_icons(icon_spec)
+    end
+    paint(state, handle, bufnr, slots, opts, full)
   end)
   paint(state, handle, bufnr, slots, opts, true)
 end

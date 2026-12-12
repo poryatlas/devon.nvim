@@ -273,13 +273,15 @@ end
 
 -- Older releases expose the foreground cmdheight even inside a background
 -- nvim_win_call. Retain only its last trustworthy sample, never the screen size.
-function M._editor_rect(tab, previous)
+function M._editor_rect(tab, previous, watcher)
   local api = vim.api
   local current = api.nvim_get_current_tabpage()
   tab = tab or current
   local cmdheight
   if api.nvim_get_option_info2("cmdheight", {}).scope == "tab" then
     cmdheight = api.nvim_get_option_value("cmdheight", { tab = tab })
+  elseif watcher and vim.fn.tabpagenr("$") > 1 then
+    cmdheight = watcher.cmdheight
   elseif current == tab then
     cmdheight = vim.o.cmdheight
   elseif previous and previous.tab == tab then

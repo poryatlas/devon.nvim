@@ -1781,10 +1781,11 @@ function RowEngine:_drain()
       #visible > 0
       and (requested or (self:_same_inputs(retry.paint) and self:_owns_writer(retry.paint)))
     then
+      local ambiwidth, cellwidths = theme._widths(self)
       local inputs = {
         icons = theme.resolve_icons(self.opts.icons),
-        ambiwidth = vim.o.ambiwidth,
-        cellwidths = fn.getcellwidths(),
+        ambiwidth = ambiwidth,
+        cellwidths = cellwidths,
       }
       if self.format_inputs and not vim.deep_equal(self.format_inputs, inputs) then
         self.input_version = self.input_version + 1
@@ -2009,6 +2010,7 @@ function RowEngine:_finish_attach(participant)
     })
   self:_register()
   theme._set_active_icons(self, self.opts.icons)
+  theme._watch_widths(self, RowEngine._request_paint)
   local visible, changed = self:_refresh_geometry()
   if participant.visible or changed or (#visible > 0 and not self.projection.state_kind) then
     self:_request_paint()
@@ -2117,6 +2119,7 @@ function RowEngine:_dispose(participant, restore_raw)
       self.tab_autocmd = nil
     end
     theme._set_active_icons(self, nil)
+    theme._watch_widths(self, nil)
     attempt(errors, self._release_writer, self)
   end
   if participant.unsubscribe then

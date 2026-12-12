@@ -139,6 +139,14 @@ local function anchor_window(opts)
   return anchor
 end
 
+local function popup_anchor(opts, origin)
+  local anchor = anchor_window(opts)
+  if not anchor or anchor == 0 then
+    return origin.anchor_win or origin.winid
+  end
+  return anchor
+end
+
 local function validate_tabpage(tabpage, winid)
   if tabpage == nil then
     return
@@ -157,10 +165,7 @@ local function popup_geometry(self, opts, origin)
   local tabpage = self._winid and api.nvim_win_get_tabpage(self._winid)
     or opts.tabpage
     or origin.tabpage
-  local anchor = anchor_window(opts)
-  if not anchor or anchor == 0 then
-    anchor = origin.anchor_win or origin.winid
-  end
+  local anchor = popup_anchor(opts, origin)
   if opts.relative == "win" or opts.relative == "cursor" then
     if not valid_win(anchor) then
       return { fits = false }, anchor
@@ -180,7 +185,7 @@ local function popup_geometry(self, opts, origin)
     owner_zindex = opts.owner_zindex or owner_zindex,
   })
   if not self.layout_managed then
-    local rect = style._editor_rect(tabpage, self.editor_rect)
+    local rect = style._editor_rect(tabpage, self.editor_rect, self.resize_update)
     self.editor_rect = rect
     if opts.relative ~= "win" then
       geo_opts.avail_height = opts.avail_height or rect.height or 0
@@ -519,7 +524,7 @@ end
 
 -- Both layouts and standalone floats coalesce the same editor events. A
 -- topology-only notification must not apply an unrelated, silent screen resize.
-function M._watch_geometry(group, tab, leave, relevant, update)
+function M._watch_geometry(group, tab, relevant, update, sync_enter)
   local force, measure = false, false
   local pending = guard.coalesce(function()
     local full, recheck = force, measure
@@ -528,14 +533,31 @@ function M._watch_geometry(group, tab, leave, relevant, update)
       update(full, recheck)
     end
   end)
-  api.nvim_create_autocmd("TabLeave", {
-    group = group,
-    callback = function()
-      if tab == api.nvim_get_current_tabpage() then
-        leave()
+  -- A non-nested redirect can skip both tab events. On 0.12 remember the
+  -- value at real foreground events, never inside a later nvim_win_call.
+  if api.nvim_get_option_info2("cmdheight", {}).scope ~= "tab" then
+    local active
+    local function sample(ev)
+      local current = tab == api.nvim_get_current_tabpage()
+      if current and (not active or pending.cmdheight ~= vim.o.cmdheight) then
+        pending.cmdheight = vim.o.cmdheight
+        measure = measure or ev ~= nil
+        if ev and ev.event == "SafeState" then
+          pending.trigger()
+        end
       end
-    end,
-  })
+      active = current and (not ev or ev.event ~= "TabLeave")
+    end
+    sample()
+    api.nvim_create_autocmd(
+      { "TabLeave", "TabEnter", "SafeState" },
+      { group = group, callback = sample }
+    )
+    api.nvim_create_autocmd(
+      "OptionSet",
+      { group = group, pattern = "cmdheight", callback = sample }
+    )
+  end
   api.nvim_create_autocmd("OptionSet", {
     group = group,
     pattern = { "cmdheight", "laststatus", "showtabline" },
@@ -561,6 +583,11 @@ function M._watch_geometry(group, tab, leave, relevant, update)
         end
       end
       pending.trigger()
+      if sync_enter and ev.event == "TabEnter" and tab == api.nvim_get_current_tabpage() then
+        -- The stored configuration can be correct while the native window
+        -- is still clamped to the command area of the tab we just left.
+        pending.flush()
+      end
     end,
   })
   return pending
@@ -568,20 +595,15 @@ end
 
 local function watch_float(self, id)
   local tab = api.nvim_win_get_tabpage(id)
-  self.resize_update = M._watch_geometry(self.augroup, tab, function()
-    self.editor_rect = style._editor_rect(tab, self.editor_rect)
-  end, function(changed)
+  self.resize_update = M._watch_geometry(self.augroup, tab, function(changed)
     return changed == id
-      or (
-        self.style.relative == "win"
-        and changed == (anchor_window(self.style) or self.origin.anchor_win or self.origin.winid)
-      )
+      or (self.style.relative == "win" and changed == popup_anchor(self.style, self.origin))
   end, function(force, measure)
     if self:winid() ~= id or not self:is_open() or self.closing or self.retiring then
       return
     end
     local old = self.editor_rect
-    local rect = style._editor_rect(tab, old)
+    local rect = style._editor_rect(tab, old, self.resize_update)
     if not (force or measure or rect.row ~= old.row or rect.reserved ~= old.reserved) then
       return
     end
@@ -605,7 +627,7 @@ local function watch_float(self, id)
       configure_float(id, desired, anchor)
       apply_chrome(self)
     end
-  end)
+  end, true)
 end
 
 local function watch_window(self, winid)
@@ -1529,11 +1551,11 @@ function Win:close()
   end
 end
 
-local function resize_split(self, opts, changes)
+local function resize_split(self, opts, changes, host)
   local winid = self._winid
   local tabpage = api.nvim_win_get_tabpage(winid)
   local anchor, direction, frame =
-    split_neighbor(winid, tabpage, opts.position or "below", self.origin.anchor_win)
+    split_neighbor(winid, tabpage, opts.position or "below", host or self.origin.anchor_win)
   if not anchor then
     return split_geometry(self, opts, winid)
   end
@@ -1591,6 +1613,54 @@ local function resize_split(self, opts, changes)
     end
   end
   return geo
+end
+
+-- Both splits share a divider. Move the outer boundary against the host
+-- for the whole pair, and the internal one only for the far pane's share.
+function M._resize_pair(host, axis, near, far, near_size, far_size)
+  local a, b = near:winid(), far:winid()
+  if not a or not b then
+    return
+  end
+  local tab = api.nvim_win_get_tabpage(a)
+  local kind, siblings, index = split_parent(vim.fn.winlayout(api.nvim_tabpage_get_number(tab)), a)
+  local side = axis == "width"
+  if kind ~= (side and "row" or "col") then
+    return
+  end
+  local step = contains_window(siblings[index + 1], b) and 1 or -1
+  local next_frame = siblings[index + step]
+  if not next_frame or next_frame[1] ~= "leaf" or next_frame[2] ~= b then
+    return
+  end
+  if contains_window(siblings[index + 2 * step], host) then
+    near, far, a, b, near_size, far_size = far, near, b, a, far_size, near_size
+  elseif not contains_window(siblings[index - step], host) then
+    return -- A user split separates us from the host.
+  end
+
+  local size = side and api.nvim_win_get_width or api.nvim_win_get_height
+  if vim.wo[b][side and "winfixwidth" or "winfixheight"] then
+    far_size = size(b)
+  end
+  local function adjust(handle, anchor, target)
+    local opts = { [axis] = target }
+    resize_split(handle, opts, opts, anchor)
+  end
+  -- Release surplus space before shrinking the group. Read back the actual
+  -- size after each change because a fixed edge or minimum can clamp it.
+  if size(b) > far_size then
+    adjust(far, a, far_size)
+  end
+  local target = near_size + far_size - size(b)
+  if size(a) ~= target then
+    adjust(near, host, target)
+  end
+  if size(b) < far_size then
+    adjust(far, a, far_size)
+  end
+  apply_chrome(near)
+  apply_chrome(far)
 end
 
 function Win:update(cfg)

@@ -460,6 +460,52 @@ function cases.literal_title_and_winbar()
   end
 end
 
+function cases.width_rules_reflow_chrome()
+  local title = ("·"):rep(8)
+  local function open(border)
+    local popup = devon.popup({
+      width = 8,
+      height = 5,
+      title = title,
+      border = border,
+      enter = false,
+      help_key = false,
+    })
+    return popup, assert(popup:open())
+  end
+  local framed, first = open("single")
+  local bare, second = open("none")
+  local function check(wide)
+    api.nvim_exec_autocmds("SafeState", {})
+    scheduled_checkpoint()
+    local native = table.concat(vim.tbl_map(function(chunk)
+      return chunk[1]
+    end, api.nvim_win_get_config(first).title))
+    -- Measure the stored bar without Neovim clipping it to the window for us.
+    local bar = vim.trim(
+      api.nvim_eval_statusline(
+        vim.wo[second].winbar,
+        { winid = second, use_winbar = true, maxwidth = 100 }
+      ).str
+    )
+    local expected = wide and ("·"):rep(3) .. ">" or title
+    expect(expected, native, "native title follows cell widths")
+    expect(expected, bar, "winbar follows cell widths")
+    assert(fn.strdisplaywidth(native) <= 8 and fn.strdisplaywidth(bar) <= 8)
+  end
+  check(false)
+  vim.o.ambiwidth = "double"
+  check(true)
+  vim.o.ambiwidth = "single"
+  check(false)
+  fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
+  check(true)
+  fn.setcellwidths({})
+  check(false)
+  framed:destroy()
+  bare:destroy()
+end
+
 function cases.chrome_winbar_counter_tracks_content()
   for _, mode in ipairs(modes) do
     local win = devon.win.new(mode, {
@@ -2817,6 +2863,100 @@ local function with_input(work)
   dofile(tests .. "/helpers/attached_ui.lua").run(work)
 end
 
+function cases.split_pair_resize_roundtrip()
+  with_input(function(ui)
+    for _, equal in ipairs({ false, true }) do
+      for _, position in ipairs({ "right", "left" }) do
+        ui.resize(120, 40)
+        ui.exec(
+          [[
+          local api, d = vim.api, require("devon")
+          local equal, position = ...
+          vim.o.equalalways, vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = equal, 0, 0, 1
+          local t = d.table.new({ show_header = false, columns = { { id = "label", title = "Label" } } })
+          local rows = {}
+          for i = 1, 120 do rows[i] = { id = tostring(i), cells = { label = "row " .. i } } end
+          t:render(rows)
+          local l = d.layout.new({ mode = "split", position = position,
+            panes = { { name = "a", widget = t }, { name = "b" } } })
+          pair = { host = api.nvim_get_current_win(), layout = l, widget = t }
+          assert(l:open() and l:focus("a"))
+          pair.a, pair.b = l:winid("a"), l:winid("b")
+        ]],
+          equal,
+          position
+        )
+        ui.eventually(
+          "table committed",
+          [[
+          return { pair.widget:current_id(pair.a) ~= nil, pair.widget:current_id(pair.a) }
+        ]]
+        )
+        ui.exec([[
+          assert(pair.widget:select_by_id("65", pair.a))
+          vim.fn.winrestview({ lnum = 65, topline = 50 })
+          pair.top = vim.fn.winsaveview().topline
+          pair.height = vim.api.nvim_win_get_height(pair.a)
+          vim.wo[pair.a].winfixheight = true
+        ]])
+        for _, cols in ipairs({ 120, 160, 200, 120 }) do
+          ui.resize(cols, 40)
+          ui.eventually(
+            "two split allocations at " .. cols,
+            [[
+            local api, f, cols = vim.api, pair, ...
+            local width = api.nvim_win_get_width
+            local n = cols * 0.3
+            assert(f.a == f.layout:winid("a") and f.b == f.layout:winid("b"))
+            assert(api.nvim_get_current_win() == f.a and api.nvim_win_get_height(f.a) == f.height)
+            local top = vim.fn.winsaveview().topline
+            return { width(f.a) == n and width(f.b) == n and width(f.host) == cols - n*2 - 2
+              and f.widget:current_id(f.a) == "65" and top == f.top,
+              { width(f.host), width(f.a), width(f.b), top, f.top, f.widget:current_id(f.a) } }
+          ]],
+            cols
+          )
+        end
+        ui.exec("pair.layout:destroy(); pair.widget:destroy()")
+      end
+    end
+  end)
+end
+
+function cases.split_pair_fixed_height()
+  with_input(function(ui)
+    for _, position in ipairs({ "above", "below" }) do
+      ui.resize(120, 40)
+      ui.exec(
+        [[
+        vim.o.equalalways, vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = false, 0, 0, 1
+        local position = ...
+        layout = require("devon").layout.new({ mode = "split", position = position,
+          orientation = "vertical", panes = { {name = "a"}, {name = "b"} } })
+        assert(layout:open())
+        local a, b = layout:winid("a"), layout:winid("b")
+        if position == "above" then near, far = b, a else near, far = a, b end
+        vim.wo[far].winfixheight = true
+      ]],
+        position
+      )
+      for _, rows in ipairs({ 40, 60, 80, 40 }) do
+        ui.resize(120, rows)
+        ui.eventually(
+          "keep fixed outer split",
+          [[
+          local expected = math.floor((... - 1) * 0.3)
+          local size = vim.api.nvim_win_get_height
+          return { size(near) == expected and size(far) == 11, { size(near), size(far) } }
+        ]],
+          rows
+        )
+      end
+      ui.exec("layout:destroy()")
+    end
+  end)
+end
+
 function cases.layout_reservations()
   with_input(function(ui)
     ui.resize(80, 22)
@@ -2947,22 +3087,95 @@ function cases.layout_background_height()
   end)
 end
 
+function cases.relative_popup_tracks_original_anchor()
+  with_input(function(ui)
+    ui.resize(120, 40)
+    ui.exec([[
+      local api, d = vim.api, require("devon")
+      vim.o.equalalways = false
+      local host = api.nvim_get_current_win()
+      vim.cmd("rightbelow vsplit")
+      vim.cmd("vertical resize 80")
+      vim.cmd("belowright split")
+      vim.cmd("resize 16")
+      local anchor = api.nvim_get_current_win()
+      f = { host = host, anchor = anchor, focus = anchor, popups = {} }
+      for _, opts in ipairs({{owner_win = 0}, {anchor = 0}, {owner_win = anchor}, {}}) do
+        local popup = d.popup(vim.tbl_extend("force", opts, {
+          relative = "win", enter = false, border = "none",
+          width = { ratio = 1 }, height = { ratio = 1 },
+        }))
+        table.insert(f.popups, { handle = popup, id = assert(popup:open()) })
+      end
+    ]])
+    local function check(width, height)
+      ui.eventually(
+        "relative popup at " .. width .. "x" .. height,
+        [[
+        local api, w, h = vim.api, ...
+        local sizes = {}
+        assert(api.nvim_get_current_win() == f.focus)
+        assert(api.nvim_win_get_width(f.anchor) == w and api.nvim_win_get_height(f.anchor) == h)
+        local ready = true
+        for _, entry in ipairs(f.popups) do
+          local id = entry.id
+          assert(id == entry.handle:winid() and api.nvim_win_get_config(id).win == f.anchor)
+          local actual = { api.nvim_win_get_width(id), api.nvim_win_get_height(id) }
+          table.insert(sizes, actual)
+          ready = ready and vim.deep_equal(actual, { w, h })
+        end
+        return { ready, sizes }
+      ]],
+        width,
+        height
+      )
+    end
+    check(80, 16)
+    for _, width in ipairs({ 40, 70 }) do
+      ui.exec("vim.cmd('vertical resize ' .. ...)", width)
+      check(width, 16)
+    end
+    ui.exec([[
+      vim.cmd("resize 12")
+      vim.api.nvim_set_current_win(f.host)
+      f.focus = f.host
+    ]])
+    check(70, 12)
+    ui.exec([[
+      vim.cmd("aboveleft split")
+      vim.cmd("resize 8")
+      f.focus = vim.api.nvim_get_current_win()
+    ]])
+    check(70, 12)
+    ui.exec("for _, entry in ipairs(f.popups) do entry.handle:destroy() end")
+  end)
+end
+
 function cases.popup_background_height()
   with_input(function(ui)
     ui.resize(80, 24)
-    for _, route in ipairs({ "title", "explicit", "empty" }) do
+    for _, route in ipairs({
+      "call",
+      "explicit call",
+      "redirect call",
+      "redirect return",
+      "title",
+      "explicit",
+      "empty",
+    }) do
       ui.exec(
         [[
         local api=vim.api
         vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=0,0,1
         local tab=api.nvim_get_current_tabpage()
+        local owner=api.nvim_get_current_win()
         local buffer=api.nvim_create_buf(false,true)
         local lines={}
         for i=1,23 do lines[i]="R"..i end
         api.nvim_buf_set_lines(buffer,0,-1,false,lines)
         local route=...
         local popup=require("devon").popup({
-          tabpage=route=="explicit" and tab or nil,role="code",bufnr=buffer,enter=false,
+          tabpage=route:find("explicit") and tab or nil,role="code",bufnr=buffer,enter=false,
           border="none",height=200,width=40,
         })
         local id=assert(popup:open())
@@ -2975,7 +3188,20 @@ function cases.popup_background_height()
         vim.cmd.tabnew()
         local other=api.nvim_get_current_win()
         vim.o.cmdheight=6
-        popup:update(route=="empty" and {} or {title="updated"})
+        if route:find("redirect") then
+          local target=route=="redirect call" and api.nvim_get_current_tabpage() or tab
+          api.nvim_create_autocmd("User",{pattern="RedirectTab",once=true,callback=function()
+            api.nvim_set_current_tabpage(target)
+          end})
+          if route=="redirect call" then
+            api.nvim_set_current_tabpage(tab)
+            api.nvim_exec_autocmds("User",{pattern="RedirectTab"})
+          end
+        end
+        local function update()
+          popup:update(route=="empty" and {} or {title="updated"})
+        end
+        if route:find("call") then api.nvim_win_call(owner, update) else update() end
         assert(api.nvim_win_get_config(id).height==23,"popup borrowed foreground height")
         assert(api.nvim_win_get_config(id).height==23 and api.nvim_get_current_win()==other)
       ]],
@@ -2992,7 +3218,21 @@ function cases.popup_background_height()
         ]]
         )
       end
-      ui.exec("vim.api.nvim_set_current_tabpage(space.tab)")
+      if route == "redirect return" then
+        ui.exec([[
+          local api=vim.api
+          api.nvim_exec_autocmds("User",{pattern="RedirectTab"})
+          vim.o.cmdheight=4
+          space.popup:update({title="again"})
+          assert(api.nvim_win_get_config(space.id).height==20,"missed return to foreground")
+          vim.o.cmdheight=1
+        ]])
+      else
+        ui.exec([[
+          vim.api.nvim_set_current_tabpage(space.tab)
+          assert(vim.api.nvim_win_get_height(space.id)==23, "wrong height on return to owner")
+        ]])
+      end
       ui.eventually(
         "background popup keeps its frame",
         [[
@@ -3069,6 +3309,67 @@ function cases.layout_native_q_in_unsubscribed_windows()
       end
     end
     ui.exec("assert(keys.borrower:is_open()); keys.layout:destroy(); keys.borrower:destroy()")
+  end)
+end
+
+function cases.actions_redirect_back_to_subscriber()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      r = { host = api.nvim_get_current_win(), closed = 0, recorded = 0 }
+      api.nvim_buf_set_lines(0, 0, -1, false, { "abc" })
+      r.tick = api.nvim_buf_get_changedtick(0)
+      api.nvim_create_autocmd("User", { pattern = "Redirect", callback = function()
+        api.nvim_set_current_win(r.target)
+      end })
+      function r.redirect()
+        api.nvim_exec_autocmds("User", { pattern = "Redirect" })
+      end
+      vim.keymap.set("n", "ZQ", r.redirect, { buffer = true })
+      api.nvim_create_autocmd("RecordingEnter", { callback = function() r.recorded = r.recorded + 1 end })
+      r.layout = require("devon").layout.new({
+        mode = "split", close_keys = { "q" },
+        panes = { { name = "code", role = "code", bufnr = 0 } },
+        on_close = function() r.closed = r.closed + 1 end,
+      })
+    ]])
+    for round = 1, 2 do
+      ui.exec(
+        [[
+        assert(r.layout:open() and r.layout:focus("code"))
+        r.target = r.host
+        if ... == 1 then vim.api.nvim_set_current_win(r.host) else r.redirect() end
+      ]],
+        round
+      )
+      ui.input("qalq")
+      ui.eventually(
+        "unsubscribed key returned",
+        [[
+        return { r.recorded == ... and vim.fn.reg_recording() == "" and vim.fn.maparg("q", "n") == "", r.recorded }
+      ]],
+        round
+      )
+      ui.exec("r.target = r.layout:winid('code')")
+      if round == 1 then
+        ui.exec("r.redirect()")
+        ui.input("q<Esc>")
+      else
+        ui.input("ZQq<Esc>")
+      end
+      ui.eventually(
+        "first key closes only the subscriber",
+        [[
+        return { r.closed == ... and not r.layout:is_open(), { r.closed, r.recorded, vim.fn.mode(1) } }
+      ]],
+        round
+      )
+    end
+    ui.exec([[
+      r.layout:destroy()
+      assert(r.recorded == 2 and vim.api.nvim_buf_get_changedtick(0) == r.tick)
+      assert(vim.fn.maparg("q", "n") == "" and vim.fn.maparg("ZQ", "n", false, true).callback == r.redirect)
+    ]])
   end)
 end
 
@@ -3916,6 +4217,31 @@ function cases.actions_detach_uses_the_original_localleader()
   expect(1, original_calls, "the restored original leader mapping runs")
   expect(1, later_calls, "the new leader mapping still runs")
   expect(1, action_calls, "neither leader dispatches the detached action")
+end
+
+function cases.actions_help_needs_space()
+  local origin = api.nvim_get_current_win()
+  local buffers = api.nvim_list_bufs()
+  local specs = { action("zX", function() end) }
+  expect_silent_refusal(function()
+    local handle = devon.actions.attach(0, specs, { avail_height = 0 })
+    expect(nil, handle:open_help(), "no space for help")
+    handle:detach()
+  end)
+  expect(buffers, api.nvim_list_bufs(), "refused help allocates no scratch buffer")
+  expect({}, mapping(0, "g?"), "detach releases the help binding after refusal")
+
+  devon.setup()
+  local watchers = api.nvim_get_autocmds({})
+  local handle = devon.actions.attach(0, specs, { avail_height = 6 })
+  local help = assert(handle:open_help(), "six rows fit help")
+  assert(help:is_open() and api.nvim_win_is_valid(help:winid()))
+  help:destroy()
+  handle:detach()
+  scheduled_checkpoint()
+  expect(origin, api.nvim_get_current_win(), "help restores focus")
+  expect(buffers, api.nvim_list_bufs(), "help releases its scratch buffer")
+  expect(watchers, api.nvim_get_autocmds({}), "help releases its observers")
 end
 
 function cases.actions_help_window_and_focus()

@@ -377,7 +377,7 @@ devon.nvim/
 
 ---@class DevonActionsHandle
 ---@field detach fun(self: DevonActionsHandle)
----@field open_help fun(self: DevonActionsHandle): DevonWin
+---@field open_help fun(self: DevonActionsHandle): DevonWin | nil -- 成功时返回已打开的帮助窗口，空间不足时返回 nil
 
 ---@class DevonWin
 ---@field open fun(self: DevonWin): integer | nil

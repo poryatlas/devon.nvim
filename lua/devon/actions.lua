@@ -65,6 +65,7 @@ local M = {}
 local slots = {}
 local wipeouts = {}
 local focus_watcher
+local synced_win, synced_buf
 local dispatchers, next_generation = {}, 0
 
 -- Expand combined native modes so overlapping bindings share the same slots.
@@ -327,6 +328,7 @@ local function suspend(bufnr, mode, slot)
   end
   restore_mapping(bufnr, mode, slot)
   retire(slot)
+  synced_win, synced_buf = nil, nil
 end
 
 -- <expr> runs under textlock. Return a command for a live subscription
@@ -415,8 +417,11 @@ local function activate(bufnr, mode, slot)
   end
 end
 
-local function sync_current()
+local function sync_current(check_focus)
   local bufnr, winid = api.nvim_get_current_buf(), api.nvim_get_current_win()
+  if check_focus and synced_win == winid and synced_buf == bufnr then
+    return
+  end
   for mode, group in pairs(slots[bufnr] or {}) do
     for _, slot in pairs(group) do
       if slot.subscribers[winid] or slot.subscribers[0] then
@@ -426,6 +431,7 @@ local function sync_current()
       end
     end
   end
+  synced_win, synced_buf = winid, bufnr
 end
 
 local function watch_focus()
@@ -433,9 +439,16 @@ local function watch_focus()
     return
   end
   local pending, closed = false, {}
-  focus_watcher = api.nvim_create_autocmd({ "WinEnter", "BufEnter", "WinClosed" }, {
+  local events = { "WinEnter", "BufEnter", "WinClosed", "CursorMoved", "SafeState" }
+  focus_watcher = api.nvim_create_autocmd(events, {
     desc = "Select Devon actions for the active window",
     callback = function(event)
+      -- A non-nested redirect may skip both enter events. CursorMoved also
+      -- runs between a user mapping and the next key of the same input burst.
+      if event.event == "CursorMoved" or event.event == "SafeState" then
+        sync_current(true)
+        return
+      end
       local id = event.event == "WinClosed" and tonumber(event.match)
       if id then
         closed[id] = true
@@ -489,6 +502,7 @@ local function clear_slots(bufnr)
   if not next(slots) and focus_watcher then
     api.nvim_del_autocmd(focus_watcher)
     focus_watcher = nil
+    synced_win, synced_buf = nil, nil
   end
 end
 

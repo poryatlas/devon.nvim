@@ -177,8 +177,8 @@ owned by the matching caller. These operations return no value.
 ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle
     Binds a list of action specs (key, desc and fn) to a buffer. opts.winid
     scopes the actions to one window, and opts.source supplies a selection
-    source for action context. The handle's :detach() releases the mappings
-    and :open_help() displays the cheat sheet. The default help key is g?
+    source for action context. The handle's :detach() releases the mappings.
+    Use :open_help() to display the cheat sheet. The default help key is g?
     in display panes. Set opts.help_key to choose a mapping for a code pane.
     An unconfigured borrowed code pane leaves q and g? to the editor. To
     restore the old close shortcut, set close_keys = { "q" } on the layout.
@@ -192,6 +192,9 @@ ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle
     This includes ?x. The help key g? is allowed. Do not use <leader> or
     <SID>. The default nowait is false.
     ui.help.attach(bufnr, specs, opts?) is an alias for this call.
+handle:open_help() -> DevonWin?
+    Returns the open help window for the attached actions, or nil if there
+    is no room to display it. Call :destroy() on the window when done.
 ui.actions.hints(specs, opts?) -> DevonFragment[] builds compact styled key
 hints. opts.max limits the number and opts.icons sets the separators.
 ui.help(specs, opts?) -> DevonWin?

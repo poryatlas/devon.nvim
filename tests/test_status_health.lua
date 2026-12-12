@@ -373,6 +373,7 @@ end
 for _, signature in ipairs({
   "ui.chrome.fit(slots, width, opts?) -> ChromeFitResult",
   "ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle",
+  "handle:open_help() -> DevonWin?",
   "ui.help(specs, opts?) -> DevonWin?",
   "ui.help.attach(bufnr, specs, opts?)",
   "ui.render.apply(bufnr, ns, doc, opts?)",

@@ -1672,6 +1672,113 @@ function cases.confirm_loss_precedes_reentrant_replacement()
   rows:destroy()
 end
 
+function cases.confirm_external_loss_precedes_reentrant_replacement()
+  local owner = api.nvim_get_current_win()
+  for _, route in ipairs({
+    "remove",
+    "hide",
+    "fold",
+    "other source",
+    "other id",
+    "recursive",
+    "error",
+    "new during query",
+  }) do
+    local listeners, answers = {}, {}
+    local present, visible = true, true
+    local model = {}
+    local on_loss
+    function model:_membership(id)
+      if self ~= model or id ~= "x" then
+        return true, true
+      end
+      if not present and on_loss then
+        local callback = on_loss
+        on_loss = nil
+        return callback()
+      end
+      return present, visible
+    end
+    function model:_on_model_change(callback)
+      listeners[#listeners + 1] = callback
+      return function()
+        for i, fn in ipairs(listeners) do
+          if fn == callback then
+            return table.remove(listeners, i)
+          end
+        end
+        error("duplicate unsubscribe")
+      end
+    end
+    local function publish(exists, shown)
+      present, visible = exists, shown
+      for _, changed in ipairs(vim.list_slice(listeners)) do
+        changed()
+      end
+    end
+    local function open(widget, id, hidden, done)
+      return confirm({
+        title = "Review",
+        owner_win = owner,
+        bind = { widget = widget, id = id, cancel_on_hidden = hidden },
+      }, done)
+    end
+    local first = open(model, "x", true, function(ok)
+      assert(answers.first == nil)
+      answers.first = ok
+      assert(#listeners >= 1, "unsubscribe after delivery")
+      publish(true, true)
+      keys("l<CR>")
+    end)
+    local second = open(
+      route == "other source" and vim.tbl_extend("force", {}, model) or model,
+      route == "other id" and "y" or "x",
+      route == "hide",
+      function(ok)
+        assert(answers.second == nil)
+        answers.second = ok
+      end
+    )
+    publish(true, true)
+    assert(first:is_open() and second:is_open())
+    if route == "error" then
+      on_loss = function()
+        error("membership unavailable")
+      end
+      fails(function()
+        publish(false, false)
+      end, "membership unavailable")
+    else
+      if route == "recursive" or route == "new during query" then
+        on_loss = function()
+          publish(true, true)
+          if route == "new during query" then
+            open(model, "x", true, function(ok)
+              answers.during = ok
+            end)
+            return false, false
+          end
+          return true, true
+        end
+      end
+      publish(route == "hide" or route == "fold", false)
+    end
+    local survives = route == "fold" or route == "other source" or route == "other id"
+    local expected = { first = false, second = survives }
+    if route == "new during query" then
+      expected.during = true
+    end
+    expect(expected, answers, route)
+    assert(not first:is_open() and not second:is_open())
+    local replacement = open(model, "x", true, function(ok)
+      answers.new = ok
+    end)
+    keys("l<CR>")
+    assert(answers.new and not replacement:is_open())
+    expect(0, #listeners, "external subscriptions released")
+  end
+end
+
 function cases.confirm_final_authorization()
   attached(function(ui)
     for _, fixture in ipairs({

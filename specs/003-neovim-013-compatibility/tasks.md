@@ -299,3 +299,13 @@ description: "规格 003 的分故事实施与验证清单，覆盖 Neovim 0.13 
 | VI 分层与演进 | T012–T014、T031–T035、T074–T090。依赖只向下，保留第 1 级和至少一个完整能力等级的废弃窗口。候选项须有具名消费方承诺。 |
 
 按[贡献指南](../../CONTRIBUTING.md)和[仓库规则](../../AGENTS.md)执行洁净室 MIT 开发。提交前复核作者、提交者和有效邮箱规则，使用 Conventional Commits，禁止强推、改动已发布标签或在主分支或分离 HEAD 上提交。保持日志、会话、临时工具和生成的帮助索引在 Git 之外。
+
+## Phase 10: Convergence
+
+- [X] T096 CRITICAL [US1] 在 `tests/test_prompt_confirm.lua` 增加同步逐次通知的外部来源双请求回归。两个请求绑定同一来源和 ID，删除目标后在首个取消回调中重建同名目标并对第二个请求输入 `l<CR>`，两者都须恰好完成一次且返回 `false`。修复 `lua/devon/confirm.lua` 的外部观察，在交付任一结果前按来源、ID 和隐藏策略使同批受影响的旧请求全部失效。对照正常更新、仅折叠、新请求、不同来源同 ID 与退订顺序，保留内置行引擎的预先失效语义。依据宪法 V、FR-001、FR-002、US1/AC4、SC-001、T011–T014 (contradicts)
+- [X] T097 CRITICAL [US2] 在 `lua/devon/actions.lua` 修复同一缓冲区从普通窗经非嵌套自动命令切回订阅窗时首键未按活动窗口分发的问题。在 `tests/test_win_chrome_actions_layout.lua` 用真实附着输入覆盖两个方向。先正常切到普通窗并等待映射挂起，再由非嵌套 `User` 回调切回显式配置 `close_keys = { "q" }` 的借用窗格，首个 `q` 须只关闭一次。未命中、默认借用及卸载后仍保留原生录制、搜索、跟随和用户映射，后续换绑不能覆盖用户修改。依据宪法 IV、FR-003、FR-004、US2/AC3、SC-002、T019–T022 (partial)
+- [X] T098 [US3] 修复 `lua/devon/layout.lua` 与 `lua/devon/win.lua` 对已打开双分屏的整组尺寸和内部共享分隔线调整，核对计划与实际内径，避免把错误尺寸记作稳定值。在 `tests/test_win_chrome_actions_layout.lua` 通过真实附着界面将默认双分屏从 120×40 调至 160×40、200×40 再回到 120×40。两窗应由各 36 列恢复至各 36 列，首窗不得缩至 1 列。覆盖 `equalalways` 开关、固定轴、窗口身份、焦点、业务选择和视口。依据 FR-005、FR-006、US3/AC5、SC-003、T034–T035 (partial)
+- [X] T099 [US3] 修复 `lua/devon/style.lua` 与 `lua/devon/win.lua` 在 0.12 跨页 `nvim_win_call` 内误把前台 `cmdheight` 当作目标页有效采样的问题。在 `tests/test_win_chrome_actions_layout.lua` 使用 80×24、无两栏、目标页命令行高 1 和前台页高 6，对照直接更新与借目标页普通窗只改浮窗标题，覆盖显式和推断归属。配置高度和切回时实测内径均须为 23 行，不得先缩至 18 行再异步修正，前台焦点保持不变。依据 FR-005、US3/AC3、SC-003、T031、T033 (partial)
+- [X] T100 [US4] 在 `lua/devon/render.lua` 和 `lua/devon/chrome.lua` 处理窗口尺寸不变时 `ambiwidth` 与 `setcellwidths()` 改变及还原后的排版失效，合并刷新已挂载的表、树、原生标题与窗栏，无需调用方重发模型或标题，不引入轮询或逐帧回调。在 `tests/test_table_tree.lua` 和 `tests/test_win_chrome_actions_layout.lua` 用 8 格宽及歧义字符 `·` 验证实际格数、截断、恢复、未改行标记和独立视口，未变化时正文零写入。依据 FR-008、US4/AC1、SC-004、T040–T042、T052–T053 (partial)
+- [X] T101 [US3] 在 `lua/devon/win.lua` 统一相对浮窗打开和 `WinResized` 过滤时对零值锚窗的解析，跟踪打开时确定的真实窗口。在 `tests/test_win_chrome_actions_layout.lua` 对照 `relative = "win"` 下的 `owner_win = 0`、`anchor = 0`、显式窗口号和省略锚点。以真实分屏调整验证满宽浮窗随锚窗从 80 列变为 40 列再到 70 列，另测高度和无关窗口变化，保持原窗口与焦点。依据 FR-005、US3/AC5、SC-003、T033 (partial)
+- [X] T102 [US4] 按 `lua/devon/actions.lua` 的实际行为，在 `lua/devon/types.lua`、`docs/DESIGN.md`、`docs/DESIGN.zh-CN.md` 和 `doc/devon.txt` 同步说明 `DevonActionsHandle:open_help()` 打开成功返回 `DevonWin`，无可用空间时返回 `nil`。在 `tests/test_win_chrome_actions_layout.lua` 和 `tests/test_status_health.lua` 对照可用高度 0 与 6，验证两类返回值、失败清理及帮助签名。依据 FR-013、SC-007、T057、T092 (contradicts)
