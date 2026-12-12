@@ -918,13 +918,13 @@ function cases.width_rules_reflow_mounted_rows()
     api.nvim_buf_set_mark(bufnr, "a", 12, 1, {})
     local original = lines(bufnr)[10]
     expect(8, fn.strdisplaywidth(original), kind .. " fills eight cells")
-    local function check(wide)
+    local function check(wide, available)
       api.nvim_exec_autocmds("SafeState", {})
       drain(widget)
       local line = lines(bufnr)[10]
       if wide then
         assert(
-          fn.strdisplaywidth(line) <= 8 and vim.trim(line):sub(-1) == ">",
+          fn.strdisplaywidth(line) <= (available or 8) and vim.trim(line):sub(-1) == ">",
           kind .. ": " .. line
         )
       else
@@ -941,6 +941,11 @@ function cases.width_rules_reflow_mounted_rows()
       drain(widget)
       expect(unchanged, tick(bufnr), "unchanged width rules do not write text")
     end
+    vim.wo[first].number = true
+    check(true, 4)
+    expect(4, fn.getwininfo(first)[1].textoff, "keep number column")
+    vim.wo[first].number = false
+    check(false)
     vim.o.ambiwidth = "double"
     devon.theme.resolve_icons("nerd")
     local diagnostics = devon.theme.diagnostics()
@@ -1032,6 +1037,21 @@ function cases.mounted_width_preserves_host_chrome()
       diagnostics = devon.theme.diagnostics()
       assert(#diagnostics > 0)
       check(true)
+      if layout and gap == 8 then
+        local columns = vim.o.columns
+        for _, cols in ipairs({ columns + 20, columns }) do
+          local before = api.nvim_win_get_config(id).col
+          vim.cmd("noautocmd set columns=" .. cols)
+          api.nvim_exec_autocmds("VimResized", {})
+          assert(
+            vim.wait(1000, function()
+              return api.nvim_win_get_config(id).col ~= before
+            end, 1),
+            "layout moved after resize"
+          )
+          check(true)
+        end
+      end
       vim.o.ambiwidth = "single"
       check(false)
       fn.setcellwidths({ { 0xb7, 0xb7, 2 } })

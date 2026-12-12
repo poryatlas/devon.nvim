@@ -205,7 +205,7 @@ function Confirm:_model_changed(binding)
     self:_member(self.batch.through)
     return
   end
-  local batch = { through = external_serial }
+  local batch = { through = external_serial, accepted = {} }
   local peers = {}
   for request in pairs(external_bindings) do
     if not request.batch and rawequal(request.binding.widget, binding.widget) then
@@ -233,8 +233,10 @@ function Confirm:_model_changed(binding)
   end
   -- A failed listener must not keep a sibling subscribed or hide a query error.
   for _, request in ipairs(peers) do
-    if request.target_lost or request.cancel_requested then
-      local ok, err = pcall(request.cancel, request)
+    local cancelled = request.target_lost or request.cancel_requested
+    local accepted = batch.accepted[request]
+    if cancelled or accepted then
+      local ok, err = pcall(cancelled and request.cancel or request._finish, request, accepted)
       if not ok and not batch.failure then
         batch.failure = { err = err }
       end
@@ -317,13 +319,24 @@ function Confirm:_finish(accepted, external)
     self.cancel_requested = true
   end
   if self.batch then
-    self.cancel_requested = true
+    -- Enter can arrive while a peer is being checked. Keep the original
+    -- wording for final validation, without letting a later Enter replace it.
+    if accepted then
+      local pending = self.batch.accepted
+      pending[self] = pending[self] or accepted
+    else
+      self.cancel_requested = true
+    end
     return
   end
   self.finish_delivery.run(accepted)
 end
 
 function Confirm:_settle(accepted)
+  if self.batch then
+    -- A delivery deferred under textlock can resume inside a model query.
+    return self:_finish(accepted)
+  end
   local external = self.native_closed
   if self.float and not self.float:is_open() and not external then
     self.float:_reconcile_modal_close()

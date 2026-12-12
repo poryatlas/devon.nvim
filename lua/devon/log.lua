@@ -411,14 +411,53 @@ function Log:_standalone_buffer()
   end
 end
 
-local function view_width(windows)
-  local width
+local function view_width(windows, closing)
+  local current = api.nvim_get_current_tabpage()
+  local width, background
   for _, winid in ipairs(windows) do
-    local info = fn.getwininfo(winid)[1]
-    local available = api.nvim_win_get_width(winid) - (info and info.textoff or 0)
-    width = math.min(width or available, available)
+    if
+      winid ~= closing
+      and api.nvim_win_is_valid(winid)
+      and not api.nvim_win_get_config(winid).hide
+    then
+      local available = buf._text_width(winid)
+      if api.nvim_win_get_tabpage(winid) == current then
+        width = math.min(width or available, available)
+      else
+        background = math.min(background or available, available)
+      end
+    end
   end
-  return math.max(1, width or vim.o.columns)
+  return math.max(1, width or background or vim.o.columns)
+end
+
+-- A reader may simply display log:bufnr() without mounting a widget.
+-- Observe the shared width once per log, including native hide/reveal.
+function Log:_watch_readers(width)
+  self.reader_width = width
+  if not width then
+    if self.reader_watch then
+      pcall(api.nvim_del_autocmd, self.reader_watch)
+      self.reader_watch = nil
+    end
+  elseif not self.reader_watch then
+    self.reader_watch = api.nvim_create_autocmd(
+      { "WinResized", "VimResized", "WinClosed", "TabEnter", "SafeState" },
+      {
+        callback = function(ev)
+          local bufnr = self.state.bufnr
+          if not live_grant(bufnr, self.ns, self.writer) then
+            self:_stop_paint()
+            return
+          end
+          local closing = ev.event == "WinClosed" and tonumber(ev.match)
+          if view_width(fn.win_findbuf(bufnr), closing) ~= self.reader_width then
+            self:_request_paint()
+          end
+        end,
+      }
+    )
+  end
 end
 
 local function overlay_line(kind, message, icons_spec, width)
@@ -460,12 +499,9 @@ function Log:_draw()
   local old_count = ready_source and api.nvim_buf_line_count(bufnr) or 0
   local old_records = was_ready and projection.records
   local old_tail = old_records and (old_records[#old_records] or 0) or old_count
-  local visible_windows, views = {}, {}
-  for _, winid in ipairs(fn.win_findbuf(bufnr)) do
+  local windows, views = fn.win_findbuf(bufnr), {}
+  for _, winid in ipairs(windows) do
     if shows(winid, bufnr) then
-      if not api.nvim_win_get_config(winid).hide then
-        visible_windows[#visible_windows + 1] = winid
-      end
       local saved = ready and self.ready_views[winid]
       if not saved then
         local view = save_view(winid)
@@ -485,7 +521,7 @@ function Log:_draw()
   end
 
   local padding = self.opts.padding or 0
-  local width = (not ready or padding > 0) and view_width(visible_windows)
+  local width = (not ready or padding > 0) and view_width(windows)
   if padding > 0 and width <= 2 * padding then
     padding = 0
   end
@@ -520,6 +556,7 @@ function Log:_draw()
   -- Only overlays contain fitted text. Their reflow must not replace the
   -- saved views of readers who were following or reviewing the real log.
   theme._watch_widths(self, not ready and Log._request_paint or nil)
+  self:_watch_readers(width)
   self.projection = { kind = kind, records = ready and records or nil, revision = revision }
   if not ready then
     if ready_source then
@@ -760,6 +797,7 @@ end
 function Log:_stop_paint()
   self.paint_pending, self.repaint = false, nil
   self.paint_delivery.cancel()
+  self:_watch_readers(nil)
   theme._watch_widths(self, nil)
 end
 
@@ -908,14 +946,6 @@ function Log:mount(target)
     raw.unwatch = buf._watch_raw_window(winid, bufnr, function()
       self:_detach(ctx, false)
     end)
-    raw.autocmds[2] = api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
-      callback = function(event)
-        local resized = vim.v.event.windows
-        if event.event == "VimResized" or (resized and vim.tbl_contains(resized, winid)) then
-          self:on_resize(ctx)
-        end
-      end,
-    })
     if self.has_content then
       self:_request_paint()
     end

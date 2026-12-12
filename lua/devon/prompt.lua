@@ -35,9 +35,9 @@ function Prompt:_read()
   return table.concat(api.nvim_buf_get_lines(self.bufnr, 0, -1, true), self.join_newlines)
 end
 
-function Prompt:_render_prefix(icons)
+function Prompt:_render_prefix(icons, width)
   icons = icons or theme._measure_icons(self.icon_spec)
-  local width = api.nvim_win_get_width(self.winid)
+  width = width or buf._text_width(self.winid)
   local padding = math.min(self.padding, math.floor((width - 1) / 2))
   local prefix = string.rep(" ", padding) .. (self.prefix or icons.prompt)
   local fitted = text.fit({ prefix }, width - 1, { icons = icons })
@@ -359,9 +359,9 @@ end
 function Prompt:_watch()
   local group = api.nvim_create_augroup("DevonPrompt" .. self.bufnr, { clear = true })
   self.augroup = group
-  self.stop_reflow = win._watch_width(group, self.winid, function()
+  self.stop_reflow = win._watch_width(group, self.winid, function(width)
     if self:is_open() then
-      self:_render_prefix()
+      self:_render_prefix(nil, width)
     end
   end)
   if self.lease then

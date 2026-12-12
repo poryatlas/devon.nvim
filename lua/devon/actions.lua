@@ -417,8 +417,17 @@ local function activate(bufnr, mode, slot)
   end
 end
 
+-- Deleting the only unnamed buffer can reset its contents, mappings and
+-- buffer-local variables in place. A rename or veto keeps the same lifetime.
+local function current_buffer(bufnr)
+  return api.nvim_buf_is_valid(bufnr) and vim.b[bufnr][wipeouts[bufnr].key] == true
+end
+
 local function sync_current(check_focus)
   local bufnr, winid = api.nvim_get_current_buf(), api.nvim_get_current_win()
+  if slots[bufnr] and not current_buffer(bufnr) then
+    return
+  end
   if check_focus and synced_win == winid and synced_buf == bufnr then
     return
   end
@@ -434,28 +443,28 @@ local function sync_current(check_focus)
   synced_win, synced_buf = winid, bufnr
 end
 
--- A User callback can redirect without any enter/cursor event between
--- keys of one insert mapping. Run after all handlers (including lazy ones)
--- but before the next key is mapped. Never consume or replay the user key.
-local queued_insert
-function M._sync_insert(watcher)
-  if watcher == focus_watcher and watcher == queued_insert then
-    queued_insert = nil
-    sync_current(true)
-  end
-end
-
-local function queue_insert_sync()
-  local groups = slots[api.nvim_get_current_buf()]
-  if queued_insert or not groups or not groups.i or vim.fn.mode(1) ~= "i" then
+-- Later non-nested handlers can redirect before the next key, with no
+-- intervening enter/cursor event. Arm the shared insert slots for this
+-- burst only. Their expression checks the actual window at dispatch time.
+-- Feeding a sync command here would leak it into a host's getcharstr().
+local function prepare_insert()
+  local bufnr = api.nvim_get_current_buf()
+  local groups = slots[bufnr]
+  if not groups or not groups.i or not current_buffer(bufnr) then
     return
   end
-  if #vim.fn.win_findbuf(api.nvim_get_current_buf()) < 2 then
+  local mode = vim.fn.mode(1)
+  if mode ~= "i" and mode ~= "R" and mode ~= "Rv" then
     return
   end
-  queued_insert = focus_watcher
-  local command = ("<Cmd>lua require('devon.actions')._sync_insert(%d)<CR>"):format(focus_watcher)
-  api.nvim_feedkeys(api.nvim_replace_termcodes(command, true, true, true), "in", false)
+  if #vim.fn.win_findbuf(bufnr) < 2 then
+    return
+  end
+  for _, slot in pairs(groups.i) do
+    activate(bufnr, "i", slot)
+  end
+  synced_win, synced_buf = nil, nil
+  return true
 end
 
 local function clear_slots(bufnr)
@@ -464,13 +473,16 @@ local function clear_slots(bufnr)
       retire(slot)
     end
   end
-  local autocmd = wipeouts[bufnr]
+  local watch = wipeouts[bufnr]
+  if current_buffer(bufnr) then
+    vim.b[bufnr][watch.key] = nil
+  end
   slots[bufnr], wipeouts[bufnr] = nil, nil
 
-  pcall(api.nvim_del_autocmd, autocmd)
+  pcall(api.nvim_del_autocmd, watch.id)
   if not next(slots) and focus_watcher then
     api.nvim_del_autocmd(focus_watcher)
-    focus_watcher, queued_insert = nil, nil
+    focus_watcher = nil
     synced_win, synced_buf = nil, nil
   end
 end
@@ -480,7 +492,7 @@ end
 local function prune_subscriptions()
   local stale = {}
   for bufnr, groups in pairs(slots) do
-    if not api.nvim_buf_is_valid(bufnr) then
+    if not current_buffer(bufnr) then
       clear_slots(bufnr)
     else
       for _, group in pairs(groups) do
@@ -509,16 +521,18 @@ local function watch_focus()
     "BufEnter",
     "WinClosed",
     "User",
+    "OptionSet",
     "CursorMoved",
     "SafeState",
   }
   focus_watcher = api.nvim_create_autocmd(events, {
     desc = "Select Devon actions for the active window",
     callback = function(event)
-      if event.event == "User" then
-        queue_insert_sync()
+      if event.event == "User" or event.event == "OptionSet" then
+        if not prepare_insert() and event.event == "OptionSet" then
+          return
+        end
       elseif event.event == "SafeState" then
-        queued_insert = nil
         prune_subscriptions()
       end
       -- A non-nested redirect may skip both enter events. CursorMoved also
@@ -548,7 +562,8 @@ local function watch_focus()
 end
 
 local function watch_wipeout(bufnr, buffer_slots)
-  wipeouts[bufnr] = api.nvim_create_autocmd("BufWipeout", {
+  local watch = wipeouts[bufnr] or {}
+  watch.id = api.nvim_create_autocmd("BufWipeout", {
     buffer = bufnr,
     desc = "Clear Devon action slots",
     callback = function()
@@ -556,7 +571,7 @@ local function watch_wipeout(bufnr, buffer_slots)
         if slots[bufnr] ~= buffer_slots then
           return
         end
-        if not api.nvim_buf_is_valid(bufnr) then
+        if not current_buffer(bufnr) then
           clear_slots(bufnr)
           return
         end
@@ -572,7 +587,7 @@ local function watch_wipeout(bufnr, buffer_slots)
           return
         end
         for _, autocmd in ipairs(api.nvim_get_autocmds({ event = "BufWipeout", buffer = bufnr })) do
-          if autocmd.id == wipeouts[bufnr] then
+          if autocmd.id == watch.id then
             return
           end
         end
@@ -582,6 +597,14 @@ local function watch_wipeout(bufnr, buffer_slots)
       vim.schedule(verify)
     end,
   })
+  if not watch.key then
+    watch.key = "_devon_actions_" .. watch.id
+    while vim.b[bufnr][watch.key] ~= nil do
+      watch.key = watch.key .. "_"
+    end
+    vim.b[bufnr][watch.key] = true
+    wipeouts[bufnr] = watch
+  end
 end
 
 local function key_fragments(spec)

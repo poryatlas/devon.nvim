@@ -441,6 +441,19 @@ local function reflow(state)
   state.coalescer.trigger()
 end
 
+-- Standalone splits follow the user's divider, without moving it back.
+function M._resize_split(handle, winid)
+  local state = windows[winid] and windows[winid].chrome
+  if state and state.owner == handle.chrome_owner and displays_buffer(state) then
+    if
+      api.nvim_win_get_width(winid) ~= state.width
+      or api.nvim_win_get_height(winid) ~= state.height
+    then
+      reflow(state)
+    end
+  end
+end
+
 local function watch_content(state, bufnr, refresh)
   if state.bufnr == bufnr then
     -- The explicit apply renders immediately and supersedes queued updates.
@@ -545,12 +558,50 @@ local modal_roles = {
   composer = true,
 }
 
+local function owns_surface(state, cfg, name)
+  local pos = name .. "_pos"
+  return cfg[pos] == state[pos] and vim.deep_equal(cfg[name], state[name])
+end
+
+-- Neovim drops both native surfaces when removing a border. Retain only
+-- host overrides across fit rescue. A cleared surface stays distinct from
+-- the last Devon write, so later reflows continue to respect that choice.
+function M._prepare_resize(handle, live, desired)
+  if (live.border == "none") == (desired.border == "none") then
+    return
+  end
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if not state or state.owner ~= handle.chrome_owner or not displays_buffer(state) then
+    return
+  end
+  if desired.border == "none" then
+    state.parked = {}
+    for _, name in ipairs({ "title", "footer" }) do
+      local pos = name .. "_pos"
+      if owns_surface(state, live, name) then
+        state[name], state[pos] = nil, nil
+      else
+        state.parked[name], state.parked[pos] = live[name], live[pos]
+      end
+    end
+  elseif state.parked then
+    for _, name in ipairs({ "title", "footer" }) do
+      if not live[name] and state.parked[name] then
+        local pos = name .. "_pos"
+        desired[name], desired[pos] = state.parked[name], state.parked[pos]
+      end
+    end
+    state.parked = nil
+  end
+end
+
 local function apply_bordered(state, cfg, edges, slots, opts, width, title_width, refresh)
   local update = {}
   -- A host can replace one surface while the others still belong to Devon.
   local function write(name, chunks, pos)
     local key = name .. "_pos"
-    if refresh and (cfg[key] ~= state[key] or not vim.deep_equal(cfg[name], state[name])) then
+    if refresh and not owns_surface(state, cfg, name) then
       return
     end
     set_surface(update, cfg, name, chunks, pos)
@@ -576,7 +627,10 @@ local function apply_bordered(state, cfg, edges, slots, opts, width, title_width
       state.modal[key] = value
     end
   end
-  restore_option(state, "winbar")
+  local restored = restore_option(state, "winbar")
+  if not refresh or restored then
+    state.last_bar = get_local(state.winid, "winbar")
+  end
 end
 
 local function winbar_part(region, highlights, counter_format)
@@ -640,7 +694,7 @@ local function paint(state, handle, bufnr, slots, opts, refresh)
   local edges = style.border_edges(cfg.border)
   local bordered = is_float and (edges.top > 0 or edges.bottom > 0)
 
-  state.line_count, state.height = total, height
+  state.line_count, state.width, state.height = total, width, height
   state.has_footer = bordered and edges.bottom > 0
   watch_cursor(state, state.has_footer and total > height)
   opts.height = height
@@ -661,10 +715,13 @@ local function paint(state, handle, bufnr, slots, opts, refresh)
   else
     if opts._right_only then
       restore_footer(state)
-    elseif not refresh and is_float and (cfg.title or cfg.footer) then
+    elseif not refresh and is_float then
       local update = {}
-      set_surface(update, cfg, "title", {}, opts.title_pos)
-      set_surface(update, cfg, "footer", {}, opts.footer_pos)
+      for _, name in ipairs({ "title", "footer" }) do
+        local pos = name .. "_pos"
+        set_surface(update, cfg, name, {}, opts[pos])
+        state[name], state[pos] = nil, nil
+      end
       configure(winid, update)
     end
     local live = get_local(winid, "winbar")
@@ -709,6 +766,7 @@ function M.apply(handle, slots, opts)
   end
   local state = window.chrome or { winid = winid, augroup = window.augroup, owner = owner }
   window.chrome = state
+  state.parked = nil
   state.highlight_override = overrides.highlights
   if role == "prompt" or role == "confirm" then
     state.modal = state.modal or { bufnr = bufnr }
@@ -725,22 +783,29 @@ function M.apply(handle, slots, opts)
   paint(state, handle, bufnr, slots, opts, opts._right_only and "width" or nil)
 end
 
-function M._update_right(handle, right)
-  if vim.deep_equal(handle.chrome_slots.right, right) then
+-- Geometry changes must not reclaim surfaces that a host has replaced.
+function M._refresh(handle)
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if state and state.owner == handle.chrome_owner and displays_buffer(state) then
+    state.coalescer.cancel()
+    state.reflow = false
+    state.refresh(true)
+  end
+end
+
+function M._update_slot(handle, slot, value)
+  if vim.deep_equal(handle.chrome_slots[slot], value) then
     return
   end
   local window = windows[window_id(handle)]
   local state = window and window.chrome
   if not state or not state.refresh or handle.role == "code" then
-    handle:set_chrome("right", right)
+    handle:set_chrome(slot, value)
     return
   end
-  handle.chrome_slots.right = right
-  if state.owner == handle.chrome_owner and displays_buffer(state) then
-    state.coalescer.cancel()
-    state.reflow = false
-    state.refresh(true)
-  end
+  handle.chrome_slots[slot] = value
+  M._refresh(handle)
 end
 
 -- Bind right chrome on a raw window without replacing managed window chrome.

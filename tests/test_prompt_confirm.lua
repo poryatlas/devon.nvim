@@ -1586,6 +1586,10 @@ function cases.prompt_attached_prefix_width()
         )
       end
       local full = ("·"):rep(7)
+      check("vim.wo[p.id].number = true", "··>")
+      check("vim.o.ambiwidth = 'double'", "·>")
+      check("vim.o.ambiwidth = 'single'", "··>")
+      check("vim.wo[p.id].number = false", full)
       check("vim.o.ambiwidth = 'double'", "···>")
       check("vim.o.ambiwidth = 'single'", full)
       check("vim.fn.setcellwidths({ { 183, 183, 2 } })", "···>")
@@ -1910,6 +1914,86 @@ function cases.confirm_batch_external_loss()
       expect(
         { x = false, y = route == "fold" or route == "only x", releases = 2 },
         ui.exec("return DevonBatch"),
+        route
+      )
+    end
+  end)
+end
+
+function cases.confirm_input_during_peer_query()
+  attached(function(ui)
+    for _, route in ipairs({
+      "outside",
+      "refresh",
+      "remove x",
+      "replace y",
+      "revoke",
+      "edit",
+      "failure",
+    }) do
+      ui.exec(
+        [[
+        local route = ...
+        local api, d = vim.api, require("devon")
+        local owner = api.nvim_get_current_win()
+        local model, listeners, rows = {}, {}, { x = true, y = true }
+        local token, armed, y = d.guard.token()
+        local events = {}
+        batchResult = { events = events }
+        function model:_membership(id)
+          if id == "x" and armed then
+            armed = false
+            if route ~= "outside" then
+              -- Drain the actual Enter that arrived with F4, without injecting a key.
+              api.nvim_feedkeys("", "mx", false)
+              assert(#events == 0, "peer delivered before membership checks finished")
+            end
+            if route == "revoke" then token:cancel() end
+            if route == "edit" then y:update({ title = "Changed" }) end
+          end
+          if id == "y" and route == "failure" and batchResult.started then error("query", 0) end
+          return rows[id] == true, rows[id] == true
+        end
+        function model:_on_model_change(fn)
+          listeners[#listeners + 1] = fn
+          return function()
+            if fn == listeners[2] then table.insert(events, "release") end
+          end
+        end
+        x = d.confirm({ title = "x", owner_win = owner, bind = { widget = model, id = "x" } },
+          function(ok) assert(not ok) end)
+        y = d.confirm({ title = "y", owner_win = owner, cancel_on = token,
+          bind = { widget = model, id = "y" } }, function(ok)
+          table.insert(events, "done " .. tostring(ok))
+        end)
+        for _, event in ipairs({ "confirm", "cancel" }) do
+          y:on(event, function() table.insert(events, event) end)
+        end
+        y:on("close", function(ok) table.insert(events, "close " .. tostring(ok)) end)
+        vim.keymap.set("n", "<F4>", function()
+          if route == "remove x" then rows.x = nil end
+          if route == "replace y" then rows.y = nil end
+          armed, batchResult.started = true, true
+          local ok, err = pcall(listeners[1])
+          if not ok then batchResult.failure = err end
+          listeners[2]()
+          if route == "replace y" then rows.y = true; listeners[1](); listeners[2]() end
+        end, { buffer = true })
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually(route, "return { #batchResult.events >= 4, batchResult }")
+      local yes = route == "outside" or route == "refresh" or route == "remove x"
+      expect({
+        yes and "confirm" or "cancel",
+        "close " .. tostring(yes),
+        "done " .. tostring(yes),
+        "release",
+      }, ui.exec("x:cancel(); return batchResult.events"), route)
+      expect(
+        route == "failure" and "query" or "",
+        ui.exec("return batchResult.failure or ''"),
         route
       )
     end

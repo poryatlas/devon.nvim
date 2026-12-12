@@ -528,7 +528,7 @@ local function update_right(pane, binding)
       pane.right_dirty = nil
       pane.win:set_chrome("right", right)
     else
-      chrome._update_right(pane.win, right)
+      chrome._update_slot(pane.win, "right", right)
     end
   end
 end
@@ -541,7 +541,7 @@ local function detach(pane, errors, binding)
   pane.binding = nil
   if binding.right_applied and pane.win then
     if context_is_live(pane, binding.ctx) then
-      attempt(errors, chrome._update_right, pane.win, pane.slots.right)
+      attempt(errors, chrome._update_slot, pane.win, "right", pane.slots.right)
     else
       -- The next managed binding starts with base chrome. Leave the native
       -- successor's current chrome alone.
@@ -1111,7 +1111,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
           or { win = lead.pane.winid, ["avail_" .. entry.axis] = entry.group_size }
       )
       if i == 2 and not lead.opened then
-        lead.pane.win:update({ [entry.axis] = entry.group_size })
+        lead.pane.win:_resize({ [entry.axis] = entry.group_size })
       end
     end
     local id
@@ -1134,7 +1134,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
           )
         )
       then
-        handle:update(opts)
+        handle:_resize(opts)
       end
       id = handle:winid()
     end
@@ -1156,8 +1156,10 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     end
     pane.bufnr, pane.attachment = handle:bufnr(), handle.attachment
     pane.geometry = entry.opts
-    if opening or orientation ~= self.orientation_actual then
+    if opening then
       handle:set_chrome("left", left_chrome(self, pane, orientation))
+    elseif orientation ~= self.orientation_actual then
+      chrome._update_slot(handle, "left", left_chrome(self, pane, orientation))
     end
   end
 
@@ -1375,7 +1377,7 @@ local function hand_back_entry(self, pane, id)
   return {
     winid = id,
     handle = pane.win,
-    tabpage = api.nvim_win_get_tabpage(id),
+    tabpage = self.tabpage,
     retiring_bufnr = pane.bufnr,
     host_buf = self.origin and self.origin.bufnr,
     is_borrowed_code = pane_role(pane) == "code",
@@ -1425,7 +1427,8 @@ local function retire(self, entry)
   self.retiring_windows[id] = nil
   if valid_win(id) then
     local tab = api.nvim_win_get_tabpage(id)
-    if ordinary(id) and #ordinary_windows(tab) == 1 then
+    -- The host may have moved the surviving split since WinClosed.
+    if tab ~= entry.tabpage or (ordinary(id) and #ordinary_windows(tab) == 1) then
       pcall(hand_back, entry)
     else
       retain_buffer(api.nvim_win_get_buf(id), api.nvim_win_close, id, true)
@@ -1630,11 +1633,12 @@ local function close_layout(self, notify)
     local handle = pane.win
     local id = handle and handle:winid()
     if
-      external
-      and id
+      id
       and valid_win(id)
-      and ordinary(id)
-      and #ordinary_windows(api.nvim_win_get_tabpage(id)) == 1
+      and (
+        api.nvim_win_get_tabpage(id) ~= self.tabpage
+        or (external and ordinary(id) and #ordinary_windows(self.tabpage) == 1)
+      )
     then
       local lease, keep = take_close_snapshot(pane)
       attempt(errors, hand_back, hand_back_entry(self, pane, id))

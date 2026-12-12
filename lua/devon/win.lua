@@ -162,16 +162,23 @@ local function validate_tabpage(tabpage, winid)
   assert(not winid or api.nvim_win_get_tabpage(winid) == tabpage, "cannot retarget a live float")
 end
 
-local function popup_geometry(self, opts, origin)
+local function popup_geometry(self, opts, origin, observed_tab)
   local tabpage = self._winid and api.nvim_win_get_tabpage(self._winid)
     or opts.tabpage
     or origin.tabpage
   local anchor = popup_anchor(opts, origin)
+  if observed_tab and observed_tab ~= tabpage then
+    return { fits = false }, anchor
+  end
   if opts.relative == "win" or opts.relative == "cursor" then
     if not valid_win(anchor) then
       return { fits = false }, anchor
     end
-    assert(api.nvim_win_get_tabpage(anchor) == tabpage, "float anchor is outside its tabpage")
+    if api.nvim_win_get_tabpage(anchor) ~= tabpage then
+      -- Automatic resize can race a host moving the anchor to another tab.
+      assert(observed_tab, "float anchor is outside its tabpage")
+      return { fits = false }, anchor
+    end
   end
   local owner_zindex
   if valid_win(anchor) then
@@ -442,17 +449,17 @@ end
 -- Refit inline content on either a window resize or a change to cell widths.
 -- The owner disposes the event group and cancels queued work on close.
 function M._watch_width(group, winid, refresh)
-  local width = api.nvim_win_get_width(winid)
+  local width = buf._text_width(winid)
   local pending = guard.coalesce(function()
     if valid_win(winid) then
-      width = api.nvim_win_get_width(winid)
+      width = buf._text_width(winid)
       refresh(width)
     end
   end)
   api.nvim_create_autocmd({ "VimResized", "WinResized", "SafeState" }, {
     group = group,
     callback = function()
-      if valid_win(winid) and api.nvim_win_get_width(winid) ~= width then
+      if valid_win(winid) and buf._text_width(winid) ~= width then
         pending.trigger()
       end
     end,
@@ -642,7 +649,7 @@ local function watch_float(self, id)
     if not (force or measure or rect.row ~= old.row or rect.reserved ~= old.reserved) then
       return
     end
-    local geo, anchor = popup_geometry(self, self.style, self.origin)
+    local geo, anchor = popup_geometry(self, self.style, self.origin, tab)
     if not geo.fits then
       return
     end
@@ -659,8 +666,9 @@ local function watch_float(self, id)
       or cfg.col ~= desired.col
       or borderless ~= (desired.border == "none")
     then
+      chrome._prepare_resize(self, cfg, desired)
       configure_float(id, desired, anchor)
-      apply_chrome(self)
+      chrome._refresh(self)
     end
   end, true)
 end
@@ -707,7 +715,7 @@ local function watch_window(self, winid)
   self.augroup = api.nvim_create_augroup("DevonWin" .. winid, { clear = false })
   if self.reflow_width then
     self.stop_reflow = M._watch_width(self.augroup, winid, self.reflow_width)
-    self.reflow_width(api.nvim_win_get_width(winid))
+    self.reflow_width(buf._text_width(winid))
   end
   if not self.layout_managed then
     M._watch_close(self.augroup, function()
@@ -716,6 +724,15 @@ local function watch_window(self, winid)
   end
   if self.mode == "float" and not self.layout_managed then
     watch_float(self, winid)
+  elseif self.mode == "split" and not self.layout_managed then
+    api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+      group = self.augroup,
+      callback = function(ev)
+        if ev.event == "VimResized" or vim.tbl_contains(vim.v.event.windows or {}, winid) then
+          chrome._resize_split(self, winid)
+        end
+      end,
+    })
   end
   buf._track_window(winid, function(bufnr)
     return self._bufnr == bufnr or self.swapping == bufnr or self.retiring == true
@@ -1761,8 +1778,8 @@ function M._resize_pair(host, axis, near, far, near_size, far_size)
       if size(a) ~= saved then
         resize(a, saved)
       end
-      apply_chrome(near)
-      apply_chrome(far)
+      chrome._refresh(near)
+      chrome._refresh(far)
     end
     return
   end
@@ -1782,11 +1799,11 @@ function M._resize_pair(host, axis, near, far, near_size, far_size)
   if size(b) < far_size then
     adjust(far, a, far_size)
   end
-  apply_chrome(near)
-  apply_chrome(far)
+  chrome._refresh(near)
+  chrome._refresh(far)
 end
 
-function Win:update(cfg)
+local function update(self, cfg, automatic)
   if self.state == "destroyed" or self.closing then
     return
   end
@@ -1802,6 +1819,9 @@ function Win:update(cfg)
       geo, anchor = popup_geometry(self, opts, self.origin)
       if not geo.fits then
         return
+      end
+      if automatic then
+        chrome._prepare_resize(self, api.nvim_win_get_config(self._winid), geo.config)
       end
       configure_float(self._winid, geo.config, anchor)
     else
@@ -1825,8 +1845,20 @@ function Win:update(cfg)
     apply_options(self, geo and geo.win_opts or resolve_options(self))
   end
   if self:is_open() then
-    apply_chrome(self)
+    if automatic then
+      chrome._refresh(self)
+    else
+      apply_chrome(self)
+    end
   end
+end
+
+function Win:_resize(cfg)
+  update(self, cfg, true)
+end
+
+function Win:update(cfg)
+  update(self, cfg, false)
 end
 
 function Win:set_buf(bufnr, opts)

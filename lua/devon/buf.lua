@@ -374,6 +374,14 @@ function M._track_window(winid, is_expected_buffer)
   window_bindings[winid] = is_expected_buffer
 end
 
+-- Text excludes the number, fold and sign columns. Chrome still spans the
+-- entire window, even when the host changes these gutters without a resize.
+function M._text_width(winid)
+  local info = vim.fn.getwininfo(winid)[1]
+  local width = api.nvim_win_get_width(winid)
+  return math.max(1, width - (info and info.textoff or 0)), width
+end
+
 function M._watch_raw_window(winid, bufnr, on_lost, on_visibility)
   local active, pending = true, false
   local function lost()

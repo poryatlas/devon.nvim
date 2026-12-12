@@ -1470,9 +1470,8 @@ function RowEngine:_refresh_geometry(tabpage)
     end
     if participating then
       local winid = participant.winid
-      local info = fn.getwininfo(winid)[1]
-      local win_width = api.nvim_win_get_width(winid)
-      local width = math.max(1, win_width - (info and info.textoff or 0))
+      local width, win_width = buf._text_width(winid)
+      participant.text_width = width
       min_width = math.min(min_width or width, width)
       visible[#visible + 1] = participant
       if self.opts.padding == nil and api.nvim_win_get_config(winid).relative == "" then
@@ -1959,7 +1958,9 @@ function RowEngine:_watch(participant)
   })
   local function refresh_visibility(visible)
     local in_tab = visible and api.nvim_win_get_tabpage(winid) == api.nvim_get_current_tabpage()
-    if participant.visible ~= in_tab then
+    if
+      participant.visible ~= in_tab or (in_tab and participant.text_width ~= buf._text_width(winid))
+    then
       self:on_resize(participant.kind == "pane" and participant.key or nil)
     end
   end
@@ -1967,10 +1968,10 @@ function RowEngine:_watch(participant)
     participant.unwatch_raw = buf._watch_raw_window(winid, participant.bufnr, function()
       self:_dispose(participant, false)
     end, refresh_visibility)
-  elseif api.nvim_win_is_valid(winid) and api.nvim_win_get_config(winid).relative ~= "" then
+  else
     participant.visibility_autocmd = api.nvim_create_autocmd("SafeState", {
       callback = function()
-        -- Native hide/reveal can leave the layout binding and dimensions intact.
+        -- Hide/reveal and gutter changes can leave physical dimensions intact.
         refresh_visibility(is_visible(participant) == true)
       end,
     })
