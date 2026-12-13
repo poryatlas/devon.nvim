@@ -1262,7 +1262,7 @@ local function split_roundtrip(background, routes, opts)
               })
             end
             local height = route:match("^height")~=nil
-            local scroll = route=="height_scroll" and 15 or route=="height_repeat" and 19
+            local scroll = route:match("^height.*scroll$") and 15 or route=="height_repeat" and 19
             local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or height
             local rows = roomy and 20 or vertical and 3 or 8
             local ok,err = pcall(resize,cols,rows,function()
@@ -1280,7 +1280,8 @@ local function split_roundtrip(background, routes, opts)
               elseif route=="nested" then resize(52,12,function() end,{notify=false})
               elseif height then
                 if route=="height_repeat" then vim.o.cmdheight=3 end
-                vim.o.cmdheight=2
+                if route:match("^height_silent") then vim.cmd("noautocmd set cmdheight=2")
+                else vim.o.cmdheight=2 end
                 if scroll then
                   set_view(w,20,scroll)
                   vim.cmd("redraw!")
@@ -1360,6 +1361,8 @@ function cases.foreground_split_roundtrip()
     "height",
     "height_scroll",
     "height_repeat",
+    "height_silent",
+    "height_silent_scroll",
     "close",
   })
 end
@@ -1379,6 +1382,8 @@ function cases.background_split_roundtrip()
     "height",
     "height_scroll",
     "height_repeat",
+    "height_silent",
+    "height_silent_scroll",
     "close",
   })
 end

@@ -321,6 +321,32 @@ local function focus_growth(before, after, axis, goal, minimum)
     and (size == goal or (size < goal and peers_at_min))
 end
 
+-- A silent cmdheight write can skip our OptionSet sample. In a plain
+-- viewport, retaining the cursor's relative position can move the top
+-- only by the change in height. Be conservative about folds and reflow.
+local function height_scroll(win, previous, current)
+  local delta = current.size[1] - (previous.observed_height or previous.size[1])
+  if delta == 0 then
+    return false
+  end
+  local before, after = previous.view, current.view
+  local first, last = math.min(before.topline, after.topline), after.lnum
+  if
+    math.abs(before.topline - after.topline) <= math.abs(delta)
+    or previous.buf ~= current.buf
+    or previous.tick ~= current.tick
+    or vim.wo[win].scrolloff > 0
+    or before.skipcol ~= 0
+    or after.skipcol ~= 0
+    or last < first
+    or last - first >= math.max(previous.size[1], current.size[1])
+  then
+    return true
+  end
+  local height = api.nvim_win_text_height(win, { start_row = first - 1, end_row = last - 1 })
+  return height.all ~= last - first + 1 or height.fill ~= 0
+end
+
 -- A callback may change a divider or scroll without moving the cursor.
 -- Preserve changes made after Neovim first clamped each temporary view.
 local function keep_frame_changes(tab, frames, temporary)
@@ -373,11 +399,7 @@ local function keep_frame_changes(tab, frames, temporary)
       local auto_scroll = current.view.lnum == previous.view.lnum
         and (
           (vim.o.splitkeep == "screen" and shift ~= 0 and current.view.topline == first + shift)
-          or (
-            not rows
-            and vim.o.splitkeep == "cursor"
-            and (previous.observed_height or previous.size[1]) ~= current.size[1]
-          )
+          or (not rows and vim.o.splitkeep == "cursor" and height_scroll(win, previous, current))
         )
       if not auto_cursor and not auto_scroll then
         saved.view = current.view
