@@ -210,7 +210,7 @@ do
   assert(vim.deep_equal(direct, warnings()))
   api.nvim_win_close(id, true)
   assert(#warnings() == 0, "last direct reader closed")
-  local function mixed_readers(route, mode)
+  local function mixed_readers(route, mode, late)
     local display
     if mode == "lent_display" then
       display = api.nvim_create_buf(false, false)
@@ -219,11 +219,15 @@ do
     end
     local mixed =
       devon.log.new({ bufnr = display, attachment = mode, icons = "unicode", flush_ms = 0 })
-    mixed:set_state("loading", "abcdefgh")
+    if not late then
+      mixed:set_state("loading", "abcdefgh")
+    end
     local target = mixed:bufnr()
-    assert(vim.wait(500, function()
-      return devon.buf.record(target).writer_token ~= nil
-    end))
+    if not late then
+      assert(vim.wait(500, function()
+        return devon.buf.record(target).writer_token ~= nil
+      end))
+    end
     assert(#warnings() == 0, "standalone writer has no visible reader")
     local wide, narrow = reader(mixed), reader(mixed)
     api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
@@ -238,6 +242,9 @@ do
       assert(panel:open())
     end
     mixed:mount(narrow)
+    if late then
+      mixed:set_state("loading", "abcdefgh")
+    end
     assert(vim.deep_equal(direct, warnings()), "mixed readers")
     if route == "layout" then
       panel:close()
@@ -282,9 +289,11 @@ do
     end
   end
   for _, route in ipairs({ "close", "replace", "layout", "raw-first" }) do
-    mixed_readers(route)
-    mixed_readers(route, "lent_display")
-    mixed_readers(route, "owned_display")
+    for _, late in ipairs({ false, true }) do
+      mixed_readers(route, nil, late)
+      mixed_readers(route, "lent_display", late)
+      mixed_readers(route, "owned_display", late)
+    end
   end
   id = reader(log)
   log:mount(id)

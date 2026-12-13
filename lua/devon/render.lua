@@ -1823,8 +1823,8 @@ end
 ---@field winid? integer
 ---@field set_right_chrome? fun(fragments: DevonFragment[] | nil)
 ---@field saved_ready_view? table
----@field prev_raw_buf? integer
----@field prev_raw_view? table
+---@field previous? integer
+---@field view? table
 ---@field cursor_autocmd? integer
 ---@field resize_autocmd? integer
 ---@field close_autocmd? integer
@@ -2054,6 +2054,9 @@ function RowEngine:_finish_attach(participant)
 end
 
 local function rollback_claim(self, prior, registered)
+  if self.pending_restores then
+    return
+  end
   if self.scratch_bufnr and self.scratch_bufnr ~= prior and not next(self.participants) then
     if pcall(buf._release_display, self.scratch_bufnr, self) then
       self.scratch_bufnr = nil
@@ -2134,7 +2137,7 @@ function RowEngine:on_resize(ctx)
 end
 
 function RowEngine:_restore_raw(participant, token)
-  local winid, previous = participant.winid, participant.prev_raw_buf
+  local winid, previous = participant.winid, participant.previous
   if not (previous and api.nvim_buf_is_valid(previous) and displays(participant)) then
     return
   end
@@ -2144,7 +2147,7 @@ function RowEngine:_restore_raw(participant, token)
     end
   end
   local rec = buf.record(participant.bufnr)
-  if rec and rec.writer_token and not rawequal(rec.writer_token, token) then
+  if token and rec and rec.writer_token and not rawequal(rec.writer_token, token) then
     return
   end
   if previous ~= participant.bufnr then
@@ -2152,7 +2155,7 @@ function RowEngine:_restore_raw(participant, token)
   end
   if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == previous then
     api.nvim_win_call(winid, function()
-      fn.winrestview(participant.prev_raw_view)
+      fn.winrestview(participant.view)
     end)
   end
 end
@@ -2187,9 +2190,14 @@ function RowEngine:_dispose(participant, restore_raw)
     attempt(errors, participant.set_right_chrome, nil)
   end
   if restore_raw and participant.kind == "raw" then
-    attempt(errors, self._restore_raw, self, participant, token)
+    attempt(errors, buf._restore_display, self, participant, token)
   end
-  if self.display_holds and not self.destroyed and not next(self.participants) then
+  if
+    self.display_holds
+    and not self.pending_restores
+    and not self.destroyed
+    and not next(self.participants)
+  then
     attempt(errors, buf._sync_displays, self, nil)
     guard._set_owned_scratch(
       self.registry_id,
@@ -2214,6 +2222,7 @@ function RowEngine:detach(ctx)
     return
   end
   local errors = {}
+  attempt(errors, buf._retry_restores, self)
   for _, participant in pairs(vim.tbl_extend("force", {}, self.participants)) do
     attempt(errors, self._dispose, self, participant, true)
   end
@@ -2250,8 +2259,8 @@ function RowEngine:mount(target)
     winid = winid,
     mounting = true,
     visible = false,
-    prev_raw_buf = api.nvim_win_get_buf(winid),
-    prev_raw_view = api.nvim_win_call(winid, fn.winsaveview),
+    previous = api.nvim_win_get_buf(winid),
+    view = api.nvim_win_call(winid, fn.winsaveview),
   }
   local prior, registered = self.scratch_bufnr, self.registry_id
   local ok, err = pcall(function()
@@ -2271,14 +2280,14 @@ function RowEngine:mount(target)
       assert(not self.destroyed, "row widget was destroyed during raw mount")
     end
     assert(
-      api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.prev_raw_buf,
+      api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.previous,
       "raw mount window changed during setup"
     )
     participant.bufnr = bufnr
     self:_claim(participant, { bufnr = bufnr })
     local token = self.writer_token
     if not displays(participant) then
-      buf._swap_display_buffer(winid, participant.prev_raw_buf, bufnr)
+      buf._swap_display_buffer(winid, participant.previous, bufnr)
     end
     if not participant.disposed and self.adapter.raw_chrome and displays(participant) then
       local setter = self.adapter.raw_chrome(winid, bufnr, participant.key)
@@ -2296,6 +2305,9 @@ function RowEngine:mount(target)
       "raw mount lost its window, buffer, or writer grant"
     )
     self:_finish_attach(participant)
+    if not participant.disposed then
+      buf._inherit_restore(participant)
+    end
   end)
   if not ok then
     self.creating_scratch = nil
@@ -2307,7 +2319,10 @@ end
 
 function RowEngine:destroy()
   local first = not self.destroyed
-  if self.destroying or not (first or self.scratch_bufnr or self.display_holds) then
+  if
+    self.destroying
+    or not (first or self.scratch_bufnr or self.display_holds or self.pending_restores)
+  then
     return
   end
   self.destroying, self.destroyed = true, true
@@ -2322,14 +2337,16 @@ function RowEngine:destroy()
   self.drain_delivery.cancel()
   local errors = {}
   attempt(errors, self.detach, self)
-  if self.scratch_bufnr then
+  if self.scratch_bufnr and not self.pending_restores then
     attempt(errors, function()
       buf._release_display(self.scratch_bufnr, self)
       self.scratch_bufnr = nil
     end)
   end
-  attempt(errors, buf._sync_displays, self, nil)
-  if not self.scratch_bufnr and not self.display_holds then
+  if not self.pending_restores then
+    attempt(errors, buf._sync_displays, self, nil)
+  end
+  if not self.scratch_bufnr and not self.display_holds and not self.pending_restores then
     guard.unregister_instance(self.registry_id)
     self.registry_id = nil
   end

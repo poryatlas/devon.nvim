@@ -162,7 +162,13 @@ end
 -- An error in a query, event or cleanup must not prevent the remaining steps.
 function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
-  self:_check_owner()
+  -- External queries can hide the dialog without a window event. After
+  -- intentional teardown only the owner is still part of authorization.
+  if self.phase == "open" then
+    self:is_open()
+  else
+    self:_check_owner()
+  end
   if not ok and not self.failure then
     self.failure = { err = value }
     if self.batch and not self.batch.failure then

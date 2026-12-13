@@ -320,6 +320,82 @@ local function note_replacement(slot, current)
   return slot.remap or (current and current.mode_bits)
 end
 
+-- A key can already have distinct native positions in multiple modes.
+-- Interleave equally ranked dispatchers, then put new modes after native
+-- ones. The surviving siblings distinguish an expansion in place from a
+-- deletion followed by a wider rebind, even for the oldest original key.
+local function arrange_separate_modes(active, keys, maps, head, family, count)
+  local n = 0
+  for _, s in pairs(active) do
+    if s.nowait or (s.original_mask and s.original_mask ~= mode_bits[s.mode]) then
+      return
+    end
+    if s.original_mask then
+      n = n + 1
+    end
+  end
+  if n <= count then
+    return
+  end
+  local group =
+    { family = family, active = active, keys = keys, rank = {}, hosts = {}, count = count }
+  local live, sequence = {}, {}
+  for i, map in ipairs(maps) do
+    local s = active[map.callback]
+    if s then
+      live[s] = map
+      if s.original_mask then
+        group.rank[s] = i
+      end
+    elseif map.lhsraw:sub(1, 1) == head then
+      if map.lhsrawalt or map.lhsraw:find("[%c\128]") or map.mode_bits ~= mode_bits[map.mode] then
+        return
+      end
+      -- Preserve only the position of a host prefix displaced by this group.
+      for key in pairs(keys) do
+        if key:sub(1, #map.lhsraw) ~= map.lhsraw then
+          return
+        end
+      end
+      if map.nowait == 1 then
+        local earlier = false
+        for prior in pairs(live) do
+          if prior.mode == map.mode then
+            earlier = true
+            break
+          end
+        end
+        if not earlier then
+          return
+        end
+      end
+      group.hosts[map.mode] = group.hosts[map.mode] or {}
+      group.hosts[map.mode][map.lhsraw] = i
+    end
+  end
+  for _, s in pairs(active) do
+    if not live[s] then
+      return
+    end
+  end
+  -- Keep a fixed order of keys inside each interleaved row.
+  for lhs, peers in pairs(keys) do
+    peers.before = #sequence
+    sequence[#sequence + 1] = lhs
+    table.sort(peers, function(a, b)
+      return (group.rank[a] or math.huge) < (group.rank[b] or math.huge)
+    end)
+  end
+  for row = #keys[sequence[1]], 1, -1 do
+    for i = #sequence, 1, -1 do
+      local s = keys[sequence[i]][row]
+      s.order = group
+      vim.fn.mapset(s.mode, false, live[s])
+    end
+  end
+  return true
+end
+
 -- A combined rebind reuses the first matching entry in Neovim's list.
 -- Put the dispatchers standing in for native entries first, followed by
 -- their extra modes in the same order. If the host deletes a single-mode
@@ -384,6 +460,9 @@ local function arrange_dispatchers(slot)
     end
   end
   local maps = api.nvim_buf_get_keymap(slot.bufnr, family)
+  if arrange_separate_modes(active, keys, maps, head, family, count) then
+    return
+  end
   local native, live, primary = {}, {}, {}
   for i = #maps, 1, -1 do
     local map = maps[i]
@@ -525,6 +604,48 @@ local function sibling_priority(maps, index, ahead, active)
   end
 end
 
+local function restore_separate_modes(group, maps)
+  local higher, changed, rank, other = {}, nil, nil, 0
+  for _, map in ipairs(maps) do
+    if group.active[map.callback] then
+      other = other + 1
+    elseif group.keys[map.lhsraw] then
+      if changed or map.mode ~= (group.family == "" and " " or group.family) then
+        return
+      end
+      changed = map.lhsraw
+      local peers = group.keys[changed]
+      -- Removing the changed key leaves count - 1 slots per row.
+      local row = (other - peers.before) / (group.count - 1) + 1
+      if not peers[row] then
+        return
+      end
+      rank = group.rank[peers[row]] or 0
+    elseif group.hosts[map.mode] and group.hosts[map.mode][map.lhsraw] then
+      higher[#higher + 1] = map
+    end
+  end
+  if not changed then
+    return
+  end
+  for s, pos in pairs(group.rank) do
+    if s.lhs ~= changed then
+      s.before_split[changed] = rank < pos
+      for _, m in ipairs(higher) do
+        if m.mode == s.mode then
+          s.before_split[m.lhsraw] = group.hosts[m.mode][m.lhsraw] < pos
+        end
+      end
+    end
+  end
+  for i = #higher, 1, -1 do
+    local m = higher[i]
+    if group.hosts[m.mode][m.lhsraw] < rank then
+      vim.fn.mapset(m.mode, false, m)
+    end
+  end
+end
+
 -- Read the list once before any sibling can split a host replacement.
 local function observe_rebind(slot)
   local group = slot.order
@@ -536,6 +657,9 @@ local function observe_rebind(slot)
   end
   local rank, extra, replacements = {}, math.huge, {}
   local maps = api.nvim_buf_get_keymap(slot.bufnr, group.family)
+  if group.rank then
+    return restore_separate_modes(group, maps)
+  end
   local last = 0
   for i, map in ipairs(maps) do
     local current = group.active[map.callback]
@@ -1093,6 +1217,8 @@ local function watch_focus()
     "BufEnter",
     "BufAdd",
     "BufNew",
+    "BufFilePost",
+    "FocusGained",
     "QuickFixCmdPost",
     "DiagnosticChanged",
     "RecordingEnter",
@@ -1130,7 +1256,6 @@ local function watch_focus()
           input_mode = mode
         end
       end
-      local recording = name == "RecordingEnter" or name == "RecordingLeave"
       if name == "SafeState" then
         prune_subscriptions()
       end
@@ -1142,11 +1267,7 @@ local function watch_focus()
       end
       if name == "WinEnter" or name == "BufEnter" then
         sync_current()
-      elseif
-        not prepare_input(recording and input_mode)
-        and name ~= "User"
-        and name ~= "WinClosed"
-      then
+      elseif not prepare_input(input_mode) and name ~= "User" and name ~= "WinClosed" then
         -- Even an unrelated buffer, UI or directory change can redirect the
         -- remaining input. Only User and WinClosed always need a late check.
         return

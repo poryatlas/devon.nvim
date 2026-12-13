@@ -569,8 +569,16 @@ end
 function M._watch_geometry(group, tab, relevant, update, sync_enter)
   local force, measure = false, false
   local row, status = style._tabline_rows(), vim.o.laststatus
+  local scoped = api.nvim_get_option_info2("cmdheight", {}).scope == "tab"
+  local function tab_height()
+    if scoped and api.nvim_tabpage_is_valid(tab) then
+      return api.nvim_get_option_value("cmdheight", { tab = tab })
+    end
+  end
+  local height = tab_height()
   local pending = guard.coalesce(function()
     row, status = style._tabline_rows(), vim.o.laststatus
+    height = tab_height()
     local full, recheck = force, measure
     force, measure = false, false
     -- Lost tabs still need the owner's external-close reconciliation.
@@ -579,7 +587,7 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
   -- A non-nested redirect can skip both tab events. On 0.12 remember the
   -- value at real foreground events, never inside a later nvim_win_call.
   local sample
-  if api.nvim_get_option_info2("cmdheight", {}).scope ~= "tab" then
+  if not scoped then
     local active
     function sample(ev)
       local current = tab == api.nvim_get_current_tabpage()
@@ -611,7 +619,7 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
       if sample then
         sample(ev)
       end
-      if row ~= style._tabline_rows() or status ~= vim.o.laststatus then
+      if row ~= style._tabline_rows() or status ~= vim.o.laststatus or height ~= tab_height() then
         pending.trigger()
       end
     end,
@@ -688,8 +696,16 @@ local function watch_float(self, id)
       or cfg.col ~= desired.col
       or borderless ~= (desired.border == "none")
     then
+      -- Changing the height can scroll even an unfocused float by a row.
+      local buffer = api.nvim_win_get_buf(id)
+      local view = cfg.height ~= desired.height and api.nvim_win_call(id, vim.fn.winsaveview)
       chrome._prepare_resize(self, cfg, desired)
       configure_float(id, desired, anchor)
+      if view and self:winid() == id and api.nvim_win_get_buf(id) == buffer then
+        api.nvim_win_call(id, function()
+          vim.fn.winrestview(view)
+        end)
+      end
       chrome._refresh(self)
     end
   end, true)

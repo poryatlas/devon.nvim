@@ -22,6 +22,7 @@ local api = vim.api
 ---@type table<integer, { record?: BufferOwnership, wipeout: integer, holders?: table<table,boolean> }>
 local tracked = {}
 local attaching
+local allocating
 local scratch_id = 0
 local borrow_guard_ns
 
@@ -184,6 +185,29 @@ local function next_scratch_name(role)
   return name
 end
 
+-- BufNew can expose the display before nvim_create_buf returns its id.
+-- Keep readers provisional until the native call confirms the buffer.
+local function pending_display(bufnr)
+  local scope = allocating
+  while scope do
+    if not scope.target and bufnr > scope.previous then
+      -- Nested events replace <abuf> and can create unrelated buffers.
+      -- The allocator's buffer precedes all of them, even after a wipe
+      -- has left gaps in the buffer numbers.
+      scope.target = bufnr
+      for _, id in ipairs(api.nvim_list_bufs()) do
+        if id > scope.previous and id < scope.target then
+          scope.target = id
+        end
+      end
+    end
+    if scope.target == bufnr then
+      return scope.readers
+    end
+    scope = scope.outer
+  end
+end
+
 ---@param opts? DevonScratchOpts
 ---@return integer
 function M.create_scratch(opts)
@@ -196,7 +220,13 @@ function M.create_scratch(opts)
 
   local role, client = read_metadata(opts)
   role = role or "scratch"
-  local bufnr = api.nvim_create_buf(opts.listed or false, true)
+  local scope = { outer = allocating, previous = vim.fn.bufnr("$"), readers = {} }
+  allocating = scope
+  local created, bufnr = pcall(api.nvim_create_buf, opts.listed or false, true)
+  allocating = scope.outer
+  if not created then
+    error(bufnr, 0)
+  end
   local created_track = false
   local mutated_owned = false
 
@@ -216,7 +246,9 @@ function M.create_scratch(opts)
     -- Every managed display must hold its allocation before
     -- BufFilePost or FileType can hand it to another display or writer.
     if opts._owner and mode == "owned_display" then
-      tracked[bufnr].holders = { [opts._owner] = true }
+      local holders = scope.target == bufnr and scope.readers or {}
+      holders[opts._owner] = true
+      tracked[bufnr].holders = holders
     end
 
     local bo = vim.bo[bufnr]
@@ -271,8 +303,9 @@ end
 -- client. A writer grant alone never transfers ownership of a lent buffer.
 function M._hold_display(bufnr, widget)
   local entry = tracked[bufnr]
-  if entry and entry.holders then
-    entry.holders[widget] = true
+  local holders = entry and entry.holders or pending_display(bufnr)
+  if holders then
+    holders[widget] = true
     return bufnr
   end
 end
@@ -288,8 +321,15 @@ end
 
 function M._release_display(bufnr, widget)
   local entry = tracked[bufnr]
-  local holders = entry and entry.holders
-  if not holders or not holders[widget] then
+  if not (entry and entry.holders) then
+    local pending = pending_display(bufnr)
+    if pending then
+      pending[widget] = nil
+    end
+    return
+  end
+  local holders = entry.holders
+  if not holders[widget] then
     return
   end
   holders[widget] = nil
@@ -383,6 +423,7 @@ end
 ---@return table token
 function M.attach(bufnr, mode, opts)
   bufnr = assert(resolve_bufnr(bufnr), "invalid buffer number")
+  assert(not pending_display(bufnr), "cannot acquire a buffer during scratch allocation")
   opts = opts or {}
   local rec = get_record(bufnr)
 
@@ -711,6 +752,50 @@ function M._retain_buffer(bufnr, action, ...)
     vim.bo[bufnr].bufhidden = hidden
   end
   return ok, result
+end
+
+-- A blocked hand-back belongs to one host window, not to every reader
+-- of the display. Only a new mount in that window inherits the old view.
+local blocked = setmetatable({}, { __mode = "v" })
+
+function M._inherit_restore(raw)
+  local prior = blocked[raw.winid]
+  if prior and raw.previous == prior.bufnr then
+    raw.previous, raw.view = prior.previous, prior.view
+    blocked[raw.winid] = nil
+  end
+end
+
+function M._restore_display(owner, raw, token)
+  local ok, err = pcall(owner._restore_raw, owner, raw, token)
+  if not ok then
+    owner.pending_restores = owner.pending_restores or {}
+    owner.pending_restores[raw.winid] = raw
+    blocked[raw.winid] = raw
+    error(err, 0)
+  end
+end
+
+function M._retry_restores(owner)
+  local pending = owner.pending_restores
+  if not pending then
+    return
+  end
+  owner.pending_restores = nil
+  local failure
+  for winid, raw in pairs(pending) do
+    if blocked[winid] == raw then
+      blocked[winid] = nil
+      -- A successor in another window can write without owning this one.
+      local ok, err = pcall(M._restore_display, owner, raw)
+      if not ok and not failure then
+        failure = { err }
+      end
+    end
+  end
+  if failure then
+    error(failure[1], 0)
+  end
 end
 
 function M._swap_display_buffer(winid, previous, target)

@@ -1370,44 +1370,63 @@ function cases.raw_mount_retains_destructive_hidden_buffers()
   widget:destroy()
 end
 
-function cases.raw_rows_shared_during_naming()
+function cases.raw_restore_after_unlock()
   for _, make in ipairs({ small_table, tree_widget.new }) do
-    for _, route in ipairs({ "retain", "release", "cancel" }) do
-      local host = caller_buffer()
-      local w = window(host, 25, 0, { height = 5 })
-      local rows = make({ client = "A" })
-      local b, other, id
-      api.nvim_create_autocmd("BufFilePost", {
-        once = true,
-        callback = function(ev)
-          b = ev.buf
-          other = devon.win.new(
-            "float",
-            { client = "B", bufnr = b, attachment = "owned_display", enter = false }
-          )
-          id = assert(other:open())
-          if route ~= "retain" then
-            devon.close_all({ client = route == "release" and "B" or "A" })
-          end
-        end,
-      })
-      local ok, err = pcall(rows.mount, rows, w)
-      assert(ok == (route ~= "cancel"), tostring(err))
-      if ok then
-        assert(api.nvim_win_get_buf(w) == b and buf.record(b).writer_token)
+    local host = caller_buffer({ "host" })
+    local w = window(host, 25, 0, { height = 5 })
+    local rows = make({ client = "locked" })
+    rows:mount(w)
+    local b = api.nvim_win_get_buf(w)
+    vim.wo[w].winfixbuf = true
+    assert(not pcall(rows.destroy, rows))
+    assert(api.nvim_win_is_valid(w) and vim.wo[w].winfixbuf)
+    vim.wo[w].winfixbuf = false
+    devon.close_all({ client = "locked" })
+    assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
+function cases.raw_rows_shared_during_naming()
+  for _, event in ipairs({ "BufNew", "BufFilePost" }) do
+    for _, make in ipairs({ small_table, tree_widget.new }) do
+      for _, route in ipairs({ "retain", "release", "cancel" }) do
+        local host = caller_buffer()
+        local w = window(host, 25, 0, { height = 5 })
+        local rows = make({ client = "A" })
+        local b, other, id
+        api.nvim_create_autocmd(event, {
+          once = true,
+          callback = function(ev)
+            b = ev.buf
+            other = devon.win.new(
+              "float",
+              { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+            )
+            id = assert(other:open())
+            if route ~= "retain" then
+              devon.close_all({ client = route == "release" and "B" or "A" })
+            end
+          end,
+        })
+        local ok, err = pcall(rows.mount, rows, w)
+        assert(ok == (route ~= "cancel"), tostring(err))
+        if ok then
+          assert(api.nvim_win_get_buf(w) == b and buf.record(b).writer_token)
+        end
+        devon.close_all({ client = "A" })
+        assert(api.nvim_win_get_buf(w) == host)
+        if route ~= "release" then
+          assert(api.nvim_win_is_valid(id) and api.nvim_win_get_buf(id) == b)
+          assert(not buf.record(b).writer_token)
+          other:close()
+          assert(other:open())
+          devon.close_all({ client = "B" })
+        end
+        assert(not api.nvim_buf_is_valid(b))
+        api.nvim_win_close(w, true)
+        api.nvim_buf_delete(host, { force = true })
       end
-      devon.close_all({ client = "A" })
-      assert(api.nvim_win_get_buf(w) == host)
-      if route ~= "release" then
-        assert(api.nvim_win_is_valid(id) and api.nvim_win_get_buf(id) == b)
-        assert(not buf.record(b).writer_token)
-        other:close()
-        assert(other:open())
-        devon.close_all({ client = "B" })
-      end
-      assert(not api.nvim_buf_is_valid(b))
-      api.nvim_win_close(w, true)
-      api.nvim_buf_delete(host, { force = true })
     end
   end
 end

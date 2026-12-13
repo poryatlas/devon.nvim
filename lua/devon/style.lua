@@ -373,12 +373,13 @@ function M._win_call_thread(skip, watch_commands)
       end
       return borrowed, caller, native
     end
-    -- A typed :call win_execute(..., "lua ...") has no enclosing Lua
-    -- caller. There is no return frame for a Lua debug hook to observe.
+    -- Vimscript can enter through :lua, luaeval() or a v:lua function
+    -- defined in any source file. No outer Lua return hook sees the exit
+    -- from win_execute in these cases.
     if
       not skip
       and not borrowed
-      and frame.source == ":lua"
+      and (frame.source == ":lua" or frame.source == "luaeval()" or frame.what == "Lua")
       and not debug.getinfo(level + 1, "S")
     then
       borrowed, native = watch_commands or M._mismatched_height(), true

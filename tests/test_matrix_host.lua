@@ -375,6 +375,8 @@ local function health_report(start, timeout)
   for _, buf in ipairs(api.nvim_list_bufs()) do
     old[buf] = api.nvim_buf_get_changedtick(buf)
   end
+  -- Synchronous startup and nested event loops consume the same budget.
+  local deadline = vim.uv.hrtime() + (timeout or 2000) * 1e6
   if start then
     start()
   else
@@ -387,7 +389,7 @@ local function health_report(start, timeout)
       and api.nvim_buf_get_name(buf) == "health://"
       and vim.bo[buf].buftype == "nofile"
   end
-  local complete = vim.wait(timeout or 2000, function()
+  local function observe()
     if
       not report_buffer()
       or not api.nvim_win_is_valid(win)
@@ -404,7 +406,10 @@ local function health_report(start, timeout)
       and not last.modifiable
       and last.report:find("Devon UI kernel", 1, true)
       and last.report:find("on_status_change:", 1, true)
-  end, 5)
+  end
+  local remaining = math.ceil((deadline - vim.uv.hrtime()) / 1e6)
+  local complete = observe() or (remaining > 0 and vim.wait(remaining, observe, 5))
+  local expired = vim.uv.hrtime() > deadline
   if not old[buf] and report_buffer() then
     api.nvim_buf_delete(buf, { force = true })
   end
@@ -414,7 +419,7 @@ local function health_report(start, timeout)
   if last.invalid then
     fail("invalidated")
   end
-  if not complete then
+  if expired or not complete then
     fail("timeout")
   end
   -- Neovim supplies the section header and version-dependent severity icons.
@@ -449,13 +454,27 @@ local function check_report_reader(sample)
     vim.bo[buf].filetype = complete and "checkhealth" or ""
     vim.bo[buf].modifiable = not complete
   end
-  local function reject(reason, start)
-    local ok, err = pcall(health_report, start, 50)
+  local function reject(reason, start, use_default)
+    local ok, err = pcall(health_report, start, not use_default and 50 or nil)
     assert(not ok and tostring(err):find(reason, 1, true), reason .. ": " .. tostring(err))
     assert(tostring(err):find("last observation", 1, true), tostring(err))
   end
   write(sample, true)
   reject("timeout", function() end) -- Old text with matching markers is not a new check.
+  reject("timeout", function()
+    vim.schedule(function()
+      vim.wait(2110)
+      write(sample, true)
+    end)
+  end, true)
+  reject("timeout", function()
+    vim.wait(120)
+    write(sample, true)
+  end)
+  assert(api.nvim_win_get_buf(win) == buf and not vim.bo[buf].modifiable)
+  assert(health_report(function()
+    write(sample, true)
+  end) == sample)
   reject("timeout", function()
     write("", false)
   end)
@@ -792,36 +811,39 @@ do
   assert(not api.nvim_buf_is_valid(b))
 end
 -- A display may already have readers at naming time, even without FileType.
-for _, kind in ipairs({ "float", "split", "layout", "log" }) do
+for _, kind in ipairs({ "float", "split", "layout", "log", "early" }) do
   for _, route in ipairs({ "retain", "release", "rollback" }) do
     local b, successor, winid
     local valid = api.nvim_buf_is_valid
-    api.nvim_create_autocmd(kind == "log" and "BufFilePost" or "FileType", {
-      pattern = kind == "log" and "*" or "devoncase",
-      once = true,
-      callback = function(ev)
-        b = ev.buf
-        successor = ui.win.new(
-          "float",
-          { client = "B", bufnr = b, attachment = "owned_display", enter = false }
-        )
-        winid = assert(successor:open())
-        if route == "release" then
-          ui.close_all({ client = "B" })
-        elseif route == "rollback" then
-          -- Reject the creator's final validity check after B has opened.
-          -- A callback error alone need not fail the native operation.
-          api.nvim_buf_is_valid = function(id)
-            if id == b then
-              error("reject creator")
+    api.nvim_create_autocmd(
+      kind == "early" and "BufNew" or kind == "log" and "BufFilePost" or "FileType",
+      {
+        pattern = (kind == "log" or kind == "early") and "*" or "devoncase",
+        once = true,
+        callback = function(ev)
+          b = ev.buf
+          successor = ui.win.new(
+            "float",
+            { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+          )
+          winid = assert(successor:open())
+          if route == "release" then
+            ui.close_all({ client = "B" })
+          elseif route == "rollback" then
+            -- Reject the creator's final validity check after B has opened.
+            -- A callback error alone need not fail the native operation.
+            api.nvim_buf_is_valid = function(id)
+              if id == b then
+                error("reject creator")
+              end
+              return valid(id)
             end
-            return valid(id)
           end
-        end
-      end,
-    })
+        end,
+      }
+    )
     local ok, creator = pcall(function()
-      if kind == "log" then
+      if kind == "log" or kind == "early" then
         local log = ui.log.new({ client = "A" })
         assert(log:bufnr() == b)
         return log
@@ -838,7 +860,7 @@ for _, kind in ipairs({ "float", "split", "layout", "log" }) do
     assert(b and api.nvim_buf_is_valid(b), kind)
     if route == "release" then
       assert(not api.nvim_win_is_valid(winid))
-      if kind == "log" then
+      if kind == "log" or kind == "early" then
         assert(creator:bufnr() == b)
       else
         assert(creator:open())
@@ -975,6 +997,97 @@ for _, kind in ipairs({ "table", "tree", "log" }) do
   assert(not mounted and not pcall(widget.set_state, widget, "loading", "late"), kind)
   assert(not api.nvim_buf_is_valid(allocated) and api.nvim_win_get_buf(w) == host)
   api.nvim_win_close(w, true)
+end
+-- A native split remains the host's window even when restoring its buffer fails.
+for _, kind in ipairs({ "log", "table", "tree" }) do
+  for _, route in ipairs({
+    "owned",
+    "lent",
+    "rebind",
+    "successor",
+    "another",
+    "successor_rebind",
+    "normal",
+  }) do
+    local host = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_lines(host, 0, -1, false, vim.fn["repeat"]({ "HOST" }, 120))
+    local w = api.nvim_open_win(host, false, { split = "right", win = 0, width = 25 })
+    api.nvim_win_call(w, function()
+      vim.fn.winrestview({ lnum = 44, topline = 40 })
+    end)
+    local view = api.nvim_win_call(w, vim.fn.winsaveview)
+    local opts = { client = "A", columns = { { id = "x", title = "X" } } }
+    if route == "lent" then
+      opts.bufnr, opts.attachment = api.nvim_create_buf(false, true), "lent_display"
+    end
+    local widget = ui[kind].new(opts)
+    widget:mount(w)
+    widget:set_state("loading", "abc")
+    local display = api.nvim_win_get_buf(w)
+    assert(display ~= host)
+    local function cleanup()
+      ui.close_all({ client = "A" })
+    end
+    if route ~= "normal" then
+      vim.wo[w].winfixbuf = true
+      for _ = 1, 2 do
+        local ok, err = pcall(cleanup)
+        assert(not ok and tostring(err):find("E1513", 1, true), tostring(err))
+        assert(api.nvim_win_is_valid(w) and vim.wo[w].winfixbuf, kind .. " closed host split")
+        assert(api.nvim_win_get_buf(w) == display)
+      end
+      vim.wo[w].winfixbuf = false
+    end
+    local expected, successor, second, second_host = host, nil, nil, nil
+    if route == "rebind" then
+      expected = api.nvim_create_buf(false, true)
+      api.nvim_win_set_buf(w, expected)
+    elseif route:match("^successor") or route == "another" then
+      if route == "another" then
+        second_host = api.nvim_create_buf(false, true)
+        second = api.nvim_open_win(second_host, false, { split = "left", win = 0, width = 25 })
+      else
+        expected = display
+      end
+      local next_kind = kind == "log" and "table" or "log"
+      successor = ui[next_kind].new({ client = "B", bufnr = display, columns = opts.columns })
+      successor:mount(second or w)
+      successor:set_state("loading", "new")
+    end
+    cleanup()
+    cleanup()
+    assert(api.nvim_win_get_buf(w) == expected)
+    if expected == host then
+      local restored = api.nvim_win_call(w, vim.fn.winsaveview)
+      assert(restored.lnum == view.lnum and restored.topline == view.topline)
+    end
+    assert(api.nvim_buf_get_lines(host, 0, 1, false)[1] == "HOST")
+    assert(api.nvim_buf_is_valid(display) == (opts.bufnr ~= nil or successor ~= nil))
+    if successor then
+      assert(ui.buf.record(display).writer_token)
+      assert(api.nvim_win_get_buf(second or w) == display)
+      if route == "successor_rebind" then
+        api.nvim_win_set_buf(w, host)
+      end
+      ui.close_all({ client = "B" })
+      assert(api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == host, kind .. " " .. route)
+      if route ~= "successor_rebind" then
+        local restored = api.nvim_win_call(w, vim.fn.winsaveview)
+        assert(restored.lnum == view.lnum and restored.topline == view.topline)
+      end
+      if second then
+        assert(api.nvim_win_get_buf(second) == second_host)
+        api.nvim_win_close(second, true)
+        api.nvim_buf_delete(second_host, { force = true })
+      end
+      assert(not api.nvim_buf_is_valid(display))
+    end
+    api.nvim_win_close(w, true)
+    if opts.bufnr then
+      api.nvim_buf_delete(display, { force = true })
+    end
+    api.nvim_buf_delete(host, { force = true })
+  end
 end
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then

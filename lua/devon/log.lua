@@ -393,7 +393,8 @@ function Log:_claim(info)
   -- The first pane or raw mount can share an existing standalone grant.
   -- Keep its identity across subsequent mounts, in either disposal order.
   if self.standalone then
-    self.standalone_writer = rawequal(previous_token, token) and token or nil
+    local shared = rawequal(previous_token, token) or self.reader_bufnr == info.bufnr
+    self.standalone_writer = shared and token or nil
   end
   if previous ~= info.bufnr then
     self.projection, self.ready_views = nil, {}
@@ -830,6 +831,11 @@ function Log:bufnr()
   assert(not vim.in_fast_event(), "log:bufnr() requires the main loop")
   local previous = self.state.bufnr
   local bufnr = assert(self:_standalone_buffer(), "log requires a live display buffer")
+  -- A caller can display this buffer before the first paint acquires a
+  -- writer. Remember the buffer, but still require a live reader on detach.
+  if self.standalone then
+    self.reader_bufnr = bufnr
+  end
   if previous ~= bufnr and self.has_content then
     self:_request_paint()
   end
@@ -847,7 +853,7 @@ function Log:_restore_raw(raw, token)
     end
   end
   local record = buf.record(raw.bufnr)
-  if record and record.writer_token and not rawequal(record.writer_token, token) then
+  if token and record and record.writer_token and not rawequal(record.writer_token, token) then
     return
   end
   if raw.previous ~= raw.bufnr then
@@ -859,7 +865,7 @@ function Log:_restore_raw(raw, token)
 end
 
 function Log:_stop_paint()
-  self.standalone_writer = nil
+  self.standalone_writer, self.reader_bufnr = nil, nil
   theme._set_active_icons(self, nil)
   self.paint_pending, self.repaint = false, nil
   self.paint_delivery.cancel()
@@ -907,9 +913,14 @@ function Log:_detach(ctx, restore)
     attempt(errors, entry.unsubscribe)
   end
   if restore and entry.raw then
-    attempt(errors, self._restore_raw, self, entry.raw, token)
+    attempt(errors, buf._restore_display, self, entry.raw, token)
   end
-  if self.display_holds and not self.state.destroyed and not next(self.contexts) then
+  if
+    self.display_holds
+    and not self.pending_restores
+    and not self.state.destroyed
+    and not next(self.contexts)
+  then
     attempt(errors, buf._sync_displays, self, nil)
     guard._set_owned_scratch(self.registry_id, self.scratch ~= nil or self.display_holds ~= nil)
   end
@@ -930,7 +941,7 @@ local function prior_claim(self)
 end
 
 local function rollback_claim(self, prior)
-  if self.state.destroyed or next(self.contexts) then
+  if self.state.destroyed or self.pending_restores or next(self.contexts) then
     return
   end
   -- A failed implicit mount must not redirect subsequent standalone output.
@@ -997,6 +1008,7 @@ function Log:detach(ctx)
     return self:_detach(ctx, true)
   end
   local errors = {}
+  attempt(errors, buf._retry_restores, self)
   for _, bound in ipairs(vim.tbl_keys(self.contexts)) do
     attempt(errors, self._detach, self, bound, true)
   end
@@ -1078,6 +1090,7 @@ function Log:mount(target)
     raw.unwatch = buf._watch_raw_window(winid, bufnr, function()
       self:_detach(ctx, false)
     end)
+    buf._inherit_restore(raw)
     if self.has_content then
       self:_request_paint()
     end
@@ -1091,7 +1104,15 @@ end
 
 function Log:destroy()
   local state = self.state
-  if self.destroying or (state.destroyed and not self.scratch and not self.display_holds) then
+  if
+    self.destroying
+    or (
+      state.destroyed
+      and not self.scratch
+      and not self.display_holds
+      and not self.pending_restores
+    )
+  then
     return
   end
   self.destroying, state.destroyed = true, true
@@ -1104,6 +1125,10 @@ function Log:destroy()
   self.ready_views, self.projection, self.message = {}, nil, nil
   attempt(errors, self.detach, self)
   state.bufnr = nil
+  if self.pending_restores then
+    self.destroying = nil
+    error(errors[1], 0)
+  end
   if self.scratch then
     attempt(errors, function()
       buf._release_display(self.scratch, self)

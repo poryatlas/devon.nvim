@@ -123,6 +123,10 @@ function Prompt:_stop_work()
     self.commit_observer()
     self.commit_observer = nil
   end
+  if self.enter_observer then
+    self.enter_observer()
+    self.enter_observer = nil
+  end
   if self.exit_observer then
     vim.on_key(nil, self.exit_observer)
     self.exit_observer = nil
@@ -285,7 +289,11 @@ function Prompt:_begin_finish(value)
         once = true,
         callback = vim.schedule_wrap(resume),
       })
-      vim.schedule(resume)
+      if ignored("modechanged") and ignored("safestate") then
+        self.enter_observer = guard._after_input(resume)
+      else
+        vim.schedule(resume)
+      end
     end
     return
   end
@@ -332,13 +340,10 @@ function Prompt:_begin_finish(value)
       end)
     end
     vim.cmd.stopinsert()
-    if no_leave and ignored("safestate") then
-      -- No exit event can fire. Check once after returning to the input loop.
-      vim.defer_fn(function()
-        if self.phase == "finishing" and fn.mode():sub(1, 1) ~= "i" then
-          self:_finish(nil)
-        end
-      end, 0)
+    if no_leave and ignored("safestate") and fn.state("m") == "" then
+      -- A nested wait can drain timers before stopinsert takes effect.
+      -- Wake the existing exit observer once input processing resumes.
+      api.nvim_feedkeys(vim.keycode("<Ignore>"), "n", false)
     end
     return
   end

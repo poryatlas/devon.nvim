@@ -1711,7 +1711,16 @@ end
 
 function cases.prompt_cancel_during_insert_enter()
   for _, embedded in ipairs({ false, true }) do
-    for _, route in ipairs({ "client", "direct", "burst", "stable", "redirect", "insert" }) do
+    for _, route in ipairs({
+      "client",
+      "direct",
+      "burst",
+      "stable",
+      "redirect",
+      "insert",
+      "nested_enter",
+      "nested_exit",
+    }) do
       attached(function(ui)
         ui.exec(
           [[
@@ -1738,12 +1747,15 @@ function cases.prompt_cancel_during_insert_enter()
           if route=="redirect" then
             other=api.nvim_open_win(api.nvim_create_buf(false,true),false,{split="right",win=host})
           end
-          if route~="stable" and route~="insert" then
+          observers=vim.on_key()
+          if route=="nested_enter" then vim.o.eventignore="SafeState,ModeChanged" end
+          if route~="stable" and route~="insert" and route~="nested_exit" then
             api.nvim_create_autocmd("InsertEnter",{once=true,callback=function()
               assert(vim.fn.mode()=="n")
               if route=="redirect" then api.nvim_set_current_win(other) end
               if route=="direct" then h:cancel() else d.close_all({client="draft"}) end
               if route=="burst" then h:cancel(); vim.wait(5) end
+              if route=="nested_enter" then vim.wait(10) end
             end})
           end
           local function open()
@@ -1757,9 +1769,28 @@ function cases.prompt_cancel_during_insert_enter()
         )
         if route == "burst" then
           ui.input("<F4>j")
+        elseif route == "nested_exit" then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec([[
+            vim.o.eventignore="SafeState,ModeChanged,InsertLeave"
+            d.close_all({client="draft"})
+            vim.wait(20)
+          ]])
         elseif route == "stable" or route == "insert" then
           ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
           ui.exec("d.close_all({client='draft'})")
+        end
+        if route:match("^nested") then
+          vim.wait(300)
+          local ignored = route == "nested_enter" and "SafeState,ModeChanged"
+            or "SafeState,ModeChanged,InsertLeave"
+          expect(
+            { { "nil" }, "closed", false, true, ignored },
+            ui.exec([[
+            return {results,h.phase,api.nvim_buf_is_valid(b),vim.on_key()==observers,vim.o.eventignore}
+          ]]),
+            route
+          )
         end
         ui.eventually("prompt cancelled", "return {#results>0, h.phase}")
         vim.wait(30)
@@ -3135,6 +3166,65 @@ function cases.confirm_hidden_burst()
       local allowed = route == "visible"
       expect({ allowed }, ui.exec("return calls"), route)
       expect({ allowed, allowed }, ui.exec("return queries"), route .. " visibility")
+    end)
+  end
+end
+
+function cases.confirm_hidden_during_membership()
+  for _, route in ipairs({ "dialog", "owner", "visible", "error", "reenter" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(a.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        local notify,target,checking
+        results={}
+        local function record(s) results[#results+1]=s end
+        local source={
+          _on_model_change=function(_,cb)
+            notify=cb
+            return function() record("off") end
+          end,
+          _membership=function()
+            if checking then
+              checking=false
+              if route~="visible" then a.nvim_win_set_config(target,{hide=true}) end
+              if route=="error" then error("membership failed") end
+              if route=="reenter" then notify() end
+            end
+            return true,true
+          end,
+        }
+        local h=require("devon").confirm({title="Approve?",owner_win=owner,bind={widget=source,id="x"}},
+          function(v)record("done "..tostring(v))end)
+        target=route=="owner" and owner or a.nvim_get_current_win()
+        h:on("confirm",function() record("confirm") end)
+        h:on("cancel",function() record("cancel") end)
+        h:on("close",function(v) record("close "..tostring(v)) end)
+        vim.keymap.set("n","<F4>",function()
+          checking=true
+          local ok,err=pcall(notify)
+          checked=not checking and (route=="error" and not ok and tostring(err):find("membership failed",1,true)~=nil
+            or route~="error" and ok)
+        end,{buffer=true})
+        vim.keymap.set("n","<F5>",function()
+          assert(a.nvim_win_get_config(target).hide==(route~="visible"))
+          a.nvim_win_set_config(target,{hide=false})
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input("l<F4><F5><CR>")
+      ui.eventually("membership result", "return {#results>=4,results}")
+      assert(ui.exec("return checked"))
+      local allowed = route == "visible"
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+        "off",
+      }, ui.exec("return results"), route)
     end)
   end
 end
