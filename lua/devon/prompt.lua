@@ -32,9 +32,19 @@ function Prompt:_owns_buffer()
 end
 
 function Prompt:is_open()
-  return not self.cancel_requested
-    and self:_active()
-    and (vim.in_fast_event() or self:_owns_buffer())
+  if self.cancel_requested or not self:_active() then
+    return false
+  end
+  if
+    vim.in_fast_event() or (self:_owns_buffer() and (not self.owner_win or visible(self.owner_win)))
+  then
+    return true
+  end
+  self.cancel_requested = true
+  vim.schedule(function()
+    self:_finish(nil)
+  end)
+  return false
 end
 
 function Prompt:_read()
@@ -376,6 +386,13 @@ end
 function Prompt:_watch()
   local group = api.nvim_create_augroup("DevonPrompt" .. self.bufnr, { clear = true })
   self.augroup = group
+  -- TextChangedI and SafeState can run after a hidden prompt has already
+  -- been shown again. Observe the edit itself without settling in textlock.
+  assert(api.nvim_buf_attach(self.bufnr, false, {
+    on_lines = function()
+      return not self:is_open()
+    end,
+  }))
   self.stop_reflow = win._watch_width(group, self.winid, function(width)
     if self:is_open() then
       self:_render_prefix(nil, width)

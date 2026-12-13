@@ -196,11 +196,37 @@ local function win_call_thread()
   end
 end
 
+local function select_page(tab)
+  vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
+end
+
+-- Inside win_call the alternate tab can name the current page itself.
+-- Preserve that history as well as the live option loaded by a round trip.
+local function reload_page(current, previous)
+  local tabs = api.nvim_list_tabpages()
+  if #tabs < 2 then
+    return
+  end
+  local other = previous and previous ~= current and previous
+    or (current == tabs[1] and tabs[2] or tabs[1])
+  select_page(other)
+  select_page(current)
+  if not previous then
+    clear_alternate()
+  elseif previous == current then
+    local live = vim.o.cmdheight
+    api.nvim_win_call(0, function()
+      select_page(other)
+    end)
+    vim.cmd("noautocmd set cmdheight=" .. live)
+  end
+end
+
 -- In 0.12 win_call changes the current tab pointer but not the shared
 -- cmdheight. Equal heights can make a cross-tab call indistinguishable
 -- from a same-tab call. Only the caller's real tab resolves that ambiguity.
 -- Observe the return before its first API read, including on a thrown error.
-local function reload_after_call(loaded, pages, thread)
+local function reload_after_call(thread)
   local can_sample = require("devon.style")._can_sample_height
   local hook, mask, count = debug.gethook()
   if hook and type(hook) ~= "function" then
@@ -215,18 +241,70 @@ local function reload_after_call(loaded, pages, thread)
       and can_sample(event == "call" and 2 or 1)
     then
       debug.sethook(hook, mask, count)
-      local actual = api.nvim_get_current_tabpage()
-      local target = pages[actual] and pages[actual].target
-      if actual ~= loaded and target and vim.o.cmdheight ~= target then
-        -- # can now name the foreground itself. A tab round trip would
-        -- either do nothing or change the caller's navigation history.
-        vim.cmd("noautocmd set cmdheight=" .. target)
-      end
+      -- The host may have selected a different height after with_size
+      -- returned. Load the page itself, never the helper's earlier snapshot.
+      reload_page(api.nvim_get_current_tabpage(), api.nvim_list_tabpages()[vim.fn.tabpagenr("#")])
     end
     if hook and (event == "count" or mask:find(event:sub(1, 1), 1, true)) then
       return hook(event, line)
     end
   end, "cr" .. mask, count)
+end
+
+-- A page entered and left at the temporary size may keep a stale frame
+-- after win_call restores the foreground. Save ordinary splits only.
+local function save_frames(tab)
+  local layout = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
+  local frames = { layout = layout, views = {} }
+  local function collect(node)
+    if node[1] == "leaf" then
+      local win = node[2]
+      api.nvim_win_call(win, function()
+        frames.anchor = frames.anchor or win
+        frames.command = frames.command or vim.fn.winrestcmd()
+        frames.views[win] = {
+          buf = api.nvim_win_get_buf(win),
+          tick = api.nvim_buf_get_changedtick(0),
+          view = vim.fn.winsaveview(),
+        }
+      end)
+    else
+      for _, child in ipairs(node[2]) do
+        collect(child)
+      end
+    end
+  end
+  collect(layout)
+  return frames
+end
+
+local function restore_frames(tab, frames, target)
+  if not vim.deep_equal(frames.layout, vim.fn.winlayout(api.nvim_tabpage_get_number(tab))) then
+    return
+  end
+  api.nvim_win_call(frames.anchor, function()
+    if vim.fn.winrestcmd() ~= frames.command then
+      -- Equalizing recalculates the available width before replaying ratios.
+      vim.cmd("noautocmd wincmd =")
+      vim.cmd("noautocmd " .. frames.command)
+    end
+    if vim.o.cmdheight ~= target then
+      vim.cmd("noautocmd set cmdheight=" .. target)
+    end
+    for win, saved in pairs(frames.views) do
+      local pos = api.nvim_win_get_cursor(win)
+      if
+        api.nvim_win_get_buf(win) == saved.buf
+        and api.nvim_buf_get_changedtick(saved.buf) == saved.tick
+        and pos[1] == saved.view.lnum
+        and pos[2] == saved.view.col
+      then
+        api.nvim_win_call(win, function()
+          vim.fn.winrestview(saved.view)
+        end)
+      end
+    end
+  end)
 end
 
 ---@param cols integer
@@ -258,11 +336,12 @@ function testing.with_size(cols, lines, fn, opts)
     tabs = { api.nvim_get_current_tabpage() }
   end
   local function each_page(visit_page)
-    local current, previous = api.nvim_get_current_tabpage(), vim.fn.tabpagenr("#")
+    local current = api.nvim_get_current_tabpage()
+    local previous = api.nvim_list_tabpages()[vim.fn.tabpagenr("#")]
     local switched = false
     local function select_tab(tab)
       if visit and tab ~= api.nvim_get_current_tabpage() then
-        vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
+        select_page(tab)
         switched = true
       end
     end
@@ -275,80 +354,35 @@ function testing.with_size(cols, lines, fn, opts)
       end
     end)
     if switched then
-      if previous > 0 then
-        vim.cmd("noautocmd tabnext " .. previous)
-      end
-      select_tab(current)
-      if previous == 0 then
-        clear_alternate()
-      end
+      reload_page(current, previous)
     end
     if not ok then
       error(err, 0)
     end
   end
-  local entered, foreground_height = api.nvim_get_current_tabpage(), vim.o.cmdheight
-  local previous = tabs[vim.fn.tabpagenr("#")]
+  local entered = api.nvim_get_current_tabpage()
   each_page(function(tab)
     pages[tab] = { original = height(tab) }
   end)
   -- In a borrowed 0.12 context the first reading can belong to another
   -- page. Only the round trip above has loaded the entered page's value.
-  -- Equal heights hide the switch. In a win_call the alternate tab can
-  -- still name the entered tab, which cannot be the actual foreground.
   local in_call, thread
   if visit and #tabs > 1 then
-    in_call, thread = win_call_thread()
-  end
-  local borrowed = visit
-    and (vim.o.cmdheight ~= foreground_height or (previous == entered and in_call))
-  if borrowed then
     pages[entered].original = vim.o.cmdheight
   end
+  if #tabs > 1 then
+    in_call, thread = win_call_thread()
+  end
+  if in_call and (cols ~= orig_cols or lines ~= orig_lines) then
+    for tab, page in pairs(pages) do
+      if tab ~= entered then
+        page.frames = save_frames(tab)
+      end
+    end
+  end
   local function restore_foreground()
-    if not visit then
-      return
-    end
-    local loaded = api.nvim_get_current_tabpage()
-    if in_call and (loaded ~= entered or (not borrowed and (#tabs > 2 or not previous))) then
-      -- The body can finish on a third page. A restore listener can also
-      -- choose a new height on the caller's page before returning here.
-      if notify then
-        each_page(function(tab, page)
-          page.target = height(tab)
-        end)
-      end
-      for tab, page in pairs(pages) do
-        if tab ~= loaded and api.nvim_tabpage_is_valid(tab) and page.target ~= vim.o.cmdheight then
-          reload_after_call(loaded, pages, thread)
-          break
-        end
-      end
-      return
-    end
-    if not borrowed or loaded ~= entered then
-      return
-    end
-    -- win_call restores the window, but leaves the shared option loaded.
-    -- Reload the original height without writing it to the borrowed page.
-    for _, tab in ipairs(tabs) do
-      if
-        tab ~= entered
-        and tab ~= previous
-        and api.nvim_tabpage_is_valid(tab)
-        and pages[tab].original == foreground_height
-      then
-        api.nvim_win_call(0, function()
-          if previous and api.nvim_tabpage_is_valid(previous) then
-            vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(previous))
-          end
-          vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
-          if not previous or not api.nvim_tabpage_is_valid(previous) then
-            clear_alternate()
-          end
-        end)
-        break
-      end
+    if visit and in_call then
+      reload_after_call(thread)
     end
   end
   local function resize(width, rows)
@@ -371,6 +405,9 @@ function testing.with_size(cols, lines, fn, opts)
       local current = api.nvim_get_current_tabpage()
       if ev.event == "TabLeave" then
         leaving = current
+        if pages[current] then
+          pages[current].departed = true
+        end
       elseif ev.event == "WinEnter" then
         leaving = nil
       elseif ev.match == "cmdheight" then
@@ -395,13 +432,20 @@ function testing.with_size(cols, lines, fn, opts)
       end)
       resize(orig_cols, orig_lines)
       each_page(function(tab, page)
-        if height(tab) ~= page.target then
-          if tab == api.nvim_get_current_tabpage() then
-            vim.cmd("noautocmd set cmdheight=" .. page.target)
-          else
-            api.nvim_set_option_value("cmdheight", page.target, { tab = tab })
+        local function set_height(value)
+          if height(tab) ~= value then
+            if tab == api.nvim_get_current_tabpage() then
+              vim.cmd("noautocmd set cmdheight=" .. value)
+            else
+              api.nvim_set_option_value("cmdheight", value, { tab = tab })
+            end
           end
         end
+        if page.departed and page.frames then
+          set_height(page.original)
+          restore_frames(tab, page.frames, page.target)
+        end
+        set_height(page.target)
       end)
       resized()
     end)

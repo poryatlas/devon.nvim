@@ -669,6 +669,69 @@ do
   assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
   api.nvim_win_close(w, true)
 end
+-- A raw window may adopt a closed panel's scratch as a writable display.
+for _, kind in ipairs({ "tree", "table" }) do
+  local creator = ui.layout.new({ client = "producer", panes = { { name = "output" } } })
+  assert(creator:open())
+  local b = creator:pane("output"):bufnr()
+  creator:close()
+  local host = api.nvim_get_current_buf()
+  local w = api.nvim_open_win(
+    host,
+    false,
+    { relative = "editor", row = 0, col = 0, width = 25, height = 4, border = "none" }
+  )
+  local opts = { client = "reader", bufnr = b }
+  if kind == "table" then
+    opts.columns = { { id = "name", title = "Name" } }
+  end
+  local rows = ui[kind].new(opts)
+  rows:mount(w)
+  ui.close_all({ client = "producer" })
+  assert(api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == b, kind)
+  ui.close_all({ client = "reader" })
+  assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
+  api.nvim_win_close(w, true)
+end
+
+-- Rebinding after construction must acquire the same lifetime as an initial pane.
+for _, kind in ipairs({ "log", "tree" }) do
+  for _, closed in ipairs({ false, true }) do
+    local source = ui.log.new({ client = "source" })
+    local b = source:bufnr()
+    source:detach()
+    local sink = ui[kind].new({ client = "target", flush_ms = 0 })
+    local panel =
+      ui.layout.new({ client = "target", panes = { { name = "output", widget = sink } } })
+    assert(panel:open())
+    local pane = panel:pane("output")
+    local original = pane:bufnr()
+    assert(pane:set_buf(b, { attachment = "owned_display" }))
+    if kind == "log" then
+      sink:append("successor\n")
+    else
+      sink:set_state("loading", "successor")
+    end
+    assert(vim.wait(500, function()
+      return table.concat(api.nvim_buf_get_lines(b, 0, -1, false)):find("successor", 1, true) ~= nil
+    end))
+    assert(not pane:set_buf(-1))
+    if closed then
+      panel:close()
+    end
+    ui.close_all({ client = "source" })
+    assert(api.nvim_buf_is_valid(b))
+    if closed then
+      assert(panel:open())
+    end
+    assert(api.nvim_win_get_buf(pane:winid()) == b)
+    assert(pane:set_buf(original, { attachment = "owned_display" }))
+    assert(not api.nvim_buf_is_valid(b))
+    ui.close_all({ client = "target" })
+    assert(not api.nvim_buf_is_valid(original))
+  end
+end
+
 -- An implicit pane writer can be detached while its layout is closed.
 do
   local log = ui.log.new({ client = "producer" })

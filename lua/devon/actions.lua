@@ -54,6 +54,7 @@ local M = {}
 ---@field ownership ActionOwnership
 ---@field saved_primary? table
 ---@field before_split? table<string, boolean>
+---@field split_mode? boolean
 ---@field alias? { key: string, saved?: table, primary?: table }
 ---@field mode string
 ---@field bufnr integer
@@ -61,7 +62,7 @@ local M = {}
 ---@field dispatcher? fun(): string
 ---@field gate? boolean
 ---@field generation? integer
----@field pending? { winid: integer, entry: DevonActionEntry }
+---@field pending? { winid: integer, entry: DevonActionEntry, alias?: string }
 ---@field subscribers table<integer, DevonActionEntry>
 
 ---@type table<integer, table<string, table<string, ActionSlot>>>
@@ -229,6 +230,30 @@ local function restore_key(bufnr, mode, key, saved, paired)
   vim.fn.mapset(mode, false, restored)
 end
 
+-- Two actions can displace overlapping native mappings. A split of a
+-- combined mode moves one key to the front, so the order visible to the
+-- second action is no longer the order the host established.
+local function remember_order(slot, lhs, higher)
+  slot.before_split = slot.before_split or {}
+  slot.before_split[lhs] = higher
+end
+
+local function prefix_peers(slot, visit)
+  local saved = slot.ownership.saved
+  if not saved then
+    return
+  end
+  for _, peer in pairs((slots[slot.bufnr] or {})[slot.mode] or {}) do
+    local other = peer.ownership.saved
+    if peer ~= slot and peer.generation and other then
+      local length = math.min(#saved.lhsraw, #other.lhsraw)
+      if saved.lhsraw:sub(1, length) == other.lhsraw:sub(1, length) then
+        visit(peer, other)
+      end
+    end
+  end
+end
+
 -- mapset prepends the restored key. If that would reverse a <nowait>
 -- decision, put just the higher-priority part of that prefix back in
 -- order. Read the live definitions here, including keys added by the host
@@ -249,10 +274,16 @@ local function input_priority(bufnr, mode, slot)
       before = false
     elseif
       map.callback ~= slot.dispatcher
-      and (before or prior[lhs])
+      and ((before and (not prior or prior[lhs] ~= false)) or (prior and prior[lhs]))
       and lhs:sub(1, 1) == key:sub(1, 1)
     then
-      if map.nowait == 1 and key:sub(1, #lhs) == lhs and (not prefix or #lhs < #prefix) then
+      local peer = ((slots[bufnr] or {})[mode] or {})[lhs]
+      local displaced = peer
+        and peer.generation
+        and map.callback == peer.dispatcher
+        and peer.ownership.saved
+      local immediate = map.nowait == 1 or (displaced and displaced.nowait == 1)
+      if immediate and key:sub(1, #lhs) == lhs and (not prefix or #lhs < #prefix) then
         prefix = lhs
       elseif not prefix and saved.nowait == 1 and lhs:sub(1, #key) == key then
         prefix = key
@@ -284,6 +315,21 @@ local function restore_mapping(bufnr, mode, slot)
     if not owns_key then
       slot.ownership.replaced = true
     end
+    -- A host remap of a combined binding would itself have split it
+    -- and taken precedence. Account for either order of detachment.
+    prefix_peers(slot, function(peer)
+      local changed, sibling = slot, peer
+      if owns_key then
+        changed, sibling = peer, slot
+      end
+      local saved = changed.ownership.saved
+      if saved.mode_bits ~= mode_bits[mode] then
+        local current = local_mapping(changed.key, mode)
+        if current and current.callback ~= changed.dispatcher then
+          remember_order(sibling, saved.lhsraw, true)
+        end
+      end
+    end)
     local priority = owns_key and input_priority(bufnr, mode, slot)
     local paired_key
     local alias = slot.alias
@@ -382,6 +428,10 @@ function M._dispatch(generation)
       and api.nvim_get_current_buf() == bufnr
       and subscriber(slot, winid) == entry
       and (local_mapping(slot.key, slot.mode) or {}).callback == slot.dispatcher
+      and (
+        not pending.alias
+        or (local_mapping(pending.alias, slot.mode) or {}).callback == slot.dispatcher
+      )
   end
 
   local spec = entry.spec_by_slot[slot]
@@ -441,12 +491,12 @@ local function activate(bufnr, mode, slot)
 
   -- Splitting a combined mapping puts one mode at the front. Remember which
   -- keys preceded it before the split, without retaining their callbacks.
-  slot.before_split = nil
+  slot.before_split, slot.split_mode = nil, false
   local saved = slot.saved_primary or slot.ownership.saved
   if
     saved and (slot.saved_primary or local_mapping(slot.key, mode).mode_bits ~= mode_bits[mode])
   then
-    slot.before_split = {}
+    slot.before_split, slot.split_mode = {}, true
     for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, mode)) do
       if map.lhsraw == saved.lhsraw or map.lhsrawalt == saved.lhsraw then
         break
@@ -456,6 +506,13 @@ local function activate(bufnr, mode, slot)
       end
     end
   end
+  prefix_peers(slot, function(peer, other)
+    -- A single-mode peer only knows about the keys it inherited. Missing
+    -- entries imply lower priority only for a full pre-split snapshot.
+    if peer.split_mode and (local_mapping(peer.key, mode) or {}).callback == peer.dispatcher then
+      remember_order(slot, other.lhsraw, not peer.before_split[saved.lhsraw])
+    end
+  end)
   next_generation = next_generation + 1
   local generation = next_generation
   slot.generation = generation
@@ -492,7 +549,15 @@ local function activate(bufnr, mode, slot)
       end
       return ignore .. replay:gsub(escaped, "\128")
     end
-    slot.pending = { winid = winid, entry = entry }
+    -- Only the physical keys still paired when this input arrived belong
+    -- to the dispatch. An independently mapped Tab remains independent.
+    local alias = slot.alias and slot.alias.key
+    slot.pending = {
+      winid = winid,
+      entry = entry,
+      alias = alias and (local_mapping(alias, mode) or {}).callback == slot.dispatcher and alias
+        or nil,
+    }
     return command
   end
   vim.keymap.set(mode, slot.key, slot.dispatcher, {
@@ -505,6 +570,7 @@ local function activate(bufnr, mode, slot)
     desc = slot.desc,
   })
   -- A separately mapped <Tab> may coexist with <C-I> on newer versions.
+  slot.alias = nil
   if
     slot.ownership.alternate
     and local_mapping(slot.key, mode).lhsrawalt
@@ -723,6 +789,7 @@ local function watch_focus()
     "BufUnload",
     "BufDelete",
     "BufWipeout",
+    "DirChanged",
     "WinClosed",
     "User",
     "OptionSet",
@@ -734,23 +801,7 @@ local function watch_focus()
     desc = "Select Devon actions for the active window",
     callback = function(event)
       local name = event.event
-      if name == "User" or name == "WinClosed" then
-        -- These events also require the deferred lifetime check below.
-        prepare_input()
-      elseif
-        name == "OptionSet"
-        or name == "ModeChanged"
-        or name == "BufAdd"
-        or name == "BufDelete"
-        or name == "BufUnload"
-        or name == "BufWipeout"
-      then
-        -- Even the lifecycle of an unrelated buffer may redirect the next
-        -- key. Leave mappings untouched until the event actually starts.
-        if not prepare_input() then
-          return
-        end
-      elseif name == "SafeState" then
+      if name == "SafeState" then
         prune_subscriptions()
       end
       -- A non-nested redirect may skip both enter events. CursorMoved also
@@ -761,6 +812,10 @@ local function watch_focus()
       end
       if name == "WinEnter" or name == "BufEnter" then
         sync_current()
+      elseif not prepare_input() and name ~= "User" and name ~= "WinClosed" then
+        -- Even an unrelated buffer or directory change can redirect the
+        -- remaining input. Only User and WinClosed always need a late check.
+        return
       end
       if pending then
         return

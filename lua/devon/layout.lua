@@ -536,6 +536,34 @@ local function update_right(pane, binding)
   end
 end
 
+local function sync_display(pane)
+  local current = pane.bufnr
+  if pane.lease and current == pane.lease.temp_bufnr then
+    current = pane.lease.orig_bufnr
+  end
+  local had = pane.display_holds ~= nil
+  buf._sync_displays(pane, current, pane.binding and pane.binding.ctx.bufnr)
+  if had ~= (pane.display_holds ~= nil) then
+    local layout = pane.public._layout
+    layout.owned_scratch = false
+    for _, other in pairs(layout.panes) do
+      if other.owned_bufnr or other.display_holds then
+        layout.owned_scratch = true
+        break
+      end
+    end
+    guard._set_owned_scratch(layout.registry_id, layout.owned_scratch)
+  end
+end
+
+local function set_pane_buffer(pane, bufnr, attachment)
+  local changed = pane.bufnr ~= bufnr
+  pane.bufnr, pane.attachment = bufnr, attachment
+  if changed then
+    sync_display(pane)
+  end
+end
+
 local function detach(pane, errors, binding)
   binding = binding or pane.binding
   if not binding or not rawequal(pane.binding, binding) then
@@ -559,6 +587,9 @@ local function detach(pane, errors, binding)
   if binding.widget then
     attempt(errors, binding.widget.detach, binding.widget, binding.ctx)
   end
+  if pane.display_holds and binding.ctx.bufnr ~= pane.bufnr then
+    attempt(errors, sync_display, pane)
+  end
 end
 
 local function sync_live_buffer(pane, check_attachment)
@@ -575,7 +606,7 @@ local function sync_live_buffer(pane, check_attachment)
   if pane.win ~= handle or live_window(pane) ~= id or api.nvim_win_get_buf(id) ~= handle._bufnr then
     return false
   end
-  pane.bufnr, pane.attachment = handle._bufnr, handle.attachment
+  set_pane_buffer(pane, handle._bufnr, handle.attachment)
   return true
 end
 
@@ -957,11 +988,12 @@ local function make_window(self, pane)
       setup_opts = self.setup_opts,
       client = self.client,
       enter = false,
+      _layout_managed = true,
       on_buf_change = function(changed)
         if pane.win ~= changed or not live_window(pane) then
           return
         end
-        pane.bufnr, pane.attachment = changed:bufnr(), changed.attachment
+        set_pane_buffer(pane, changed:bufnr(), changed.attachment)
         local generation = self.relayout_gen
         local function refresh()
           if
@@ -988,7 +1020,6 @@ local function make_window(self, pane)
       end,
     })
   )
-  handle.layout_managed = true
   handle:set_chrome("left", pane.slots.left)
   handle:set_chrome("center", pane.slots.center)
   handle:set_chrome("right", pane.slots.right)
@@ -1027,7 +1058,7 @@ local function take_close_snapshot(pane)
         and pane.attachment == "owned_editable"
   end
   local current = attachment_info(pane)
-  pane.bufnr, pane.attachment = current.bufnr, current.attachment
+  set_pane_buffer(pane, current.bufnr, current.attachment)
   return lease, current.bufnr == lease.temp_bufnr and current.attachment == "owned_editable"
 end
 
@@ -1037,7 +1068,7 @@ local function close_lease(lease, keep, errors, pending)
   end
   local pane = lease.pane
   if pane.bufnr == lease.temp_bufnr then
-    pane.bufnr, pane.attachment = lease.orig_bufnr, lease.orig_attachment
+    set_pane_buffer(pane, lease.orig_bufnr, lease.orig_attachment)
   end
   if keep and not pane.widget then
     pane.widget = lease.orig_widget
@@ -1178,7 +1209,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     if self.plan_closed or self.destroy_requested then
       return false
     end
-    pane.bufnr, pane.attachment = handle:bufnr(), handle.attachment
+    set_pane_buffer(pane, handle:bufnr(), handle.attachment)
     pane.geometry = entry.opts
     if opening then
       handle:set_chrome("left", left_chrome(self, pane, orientation))
@@ -1815,25 +1846,19 @@ function Layout:destroy()
   local deletion_error, remaining
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
-    if pane.shared_display then
-      local ok, err = pcall(buf._release_display, pane.shared_display, pane)
-      if ok then
-        pane.shared_display = nil
-      else
+    if pane.display_holds then
+      local ok, err = pcall(buf._sync_displays, pane, nil)
+      if not ok then
         remaining, deletion_error = true, deletion_error or err
       end
     end
     if pane.owned_bufnr then
-      local ok, err = pcall(buf.destroy, pane.owned_bufnr)
-      if api.nvim_buf_is_valid(pane.owned_bufnr) then
-        remaining = true
-        if ok then
-          err = "failed to delete owned pane buffer " .. pane.owned_bufnr
-        end
-      else
+      local ok, err = pcall(buf._release_owned, pane.owned_bufnr, pane)
+      if ok then
         pane.owned_bufnr = nil
+      else
+        remaining, deletion_error = true, deletion_error or err
       end
-      deletion_error = deletion_error or err
     end
   end
   stop_watching(self)
@@ -2172,7 +2197,7 @@ function Pane:set_buf(bufnr, opts)
       return false
     end
   else
-    pane.bufnr, pane.attachment = handle._bufnr, handle.attachment
+    set_pane_buffer(pane, handle._bufnr, handle.attachment)
   end
   if swapped and not lease then
     pane.binding_suspended = nil
@@ -2341,9 +2366,13 @@ function M.new(spec)
       }
       -- A closed layout can reopen this standalone display without
       -- keeping a writer (or even a window) attached in the meantime.
-      pane.shared_display = buf._hold_display(bufnr, pane)
-      if pane.shared_display then
-        self.owned_scratch = true
+      if owned_bufnr then
+        buf._hold_display(bufnr, pane, true)
+      else
+        buf._sync_displays(pane, bufnr)
+        if pane.display_holds then
+          self.owned_scratch = true
+        end
       end
       pane.public = setmetatable({ name = pane.name, _pane = pane, _layout = self }, Pane)
       self.panes[pane.name], self.pane_order[index] = pane, pane.name
@@ -2358,11 +2387,11 @@ function M.new(spec)
   end)
   if not ok then
     for _, pane in pairs(self.panes) do
-      if pane.shared_display then
-        pcall(buf._release_display, pane.shared_display, pane)
+      if pane.display_holds then
+        pcall(buf._sync_displays, pane, nil)
       end
       if pane.owned_bufnr then
-        pcall(buf.destroy, pane.owned_bufnr)
+        pcall(buf._release_owned, pane.owned_bufnr, pane)
       end
     end
     error(err, 0)

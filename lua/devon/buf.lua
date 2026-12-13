@@ -253,17 +253,25 @@ function M.create_scratch(opts)
   return bufnr
 end
 
--- Only standalone displays share their scratch lifetime. A pane's buffer
--- remains owned by the pane, and an independent writer grant gives no
--- permission to delete a lent buffer. Detach releases the writer alone.
+-- Displays created by widgets, windows and layouts can outlive their first
+-- client. A writer grant alone never transfers ownership of a lent buffer.
 function M._hold_display(bufnr, widget, created)
   local entry = tracked[bufnr]
-  if created then
+  if created and entry.record.mode == "owned_display" then
     entry.holders = {}
   end
   if entry and entry.holders then
     entry.holders[widget] = true
     return bufnr
+  end
+end
+
+function M._release_owned(bufnr, owner)
+  local entry = tracked[bufnr]
+  if entry and entry.holders then
+    M._release_display(bufnr, owner)
+  else
+    M.destroy(bufnr)
   end
 end
 
@@ -280,6 +288,40 @@ function M._release_display(bufnr, widget)
     holders[widget] = true
     assert(not entry.record.writer_token, "cannot release a display with an active writer")
     M.destroy(bufnr)
+  end
+end
+
+-- Acquire the accepted display before releasing its predecessor. A pane may
+-- still be detaching the previous writer. Keep failed releases for destroy().
+function M._sync_displays(owner, current, retiring)
+  local held = owner.display_holds
+  if
+    current
+    and current ~= owner.owned_bufnr
+    and not (held and held[current])
+    and M._hold_display(current, owner)
+  then
+    held = held or {}
+    owner.display_holds = held
+    held[current] = true
+  end
+  if held then
+    local generation = (owner.display_generation or 0) + 1
+    owner.display_generation = generation
+    for b in pairs(held) do
+      if b ~= current and b ~= retiring then
+        M._release_display(b, owner)
+        held[b] = nil
+        -- BufWipeout can synchronously commit a different binding. Its
+        -- release pass already accounted for the surviving holders.
+        if generation ~= owner.display_generation then
+          return
+        end
+      end
+    end
+    if not next(held) then
+      owner.display_holds = nil
+    end
   end
 end
 

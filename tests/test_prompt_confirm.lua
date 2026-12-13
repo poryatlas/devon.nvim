@@ -1755,6 +1755,68 @@ function cases.prompt_enter_without_more_input()
   end)
 end
 
+function cases.prompt_hidden_burst()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({ "query", "edit", "insert", "visible" }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          api.nvim_set_current_line("line1")
+          host=api.nvim_get_current_win()
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+        ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec(
+          [[
+          local route=...
+          results,seen={},{}
+          local h=d.prompt({default="draft",pane=form and form:pane("entry")},function(v)
+            results[#results+1]=tostring(v)
+          end)
+          local id=api.nvim_get_current_win()
+          for _,n in ipairs({4,5}) do
+            vim.keymap.set("i","<F"..n..">",function()
+              if route~="visible" then api.nvim_win_set_config(id,{hide=n==4}) end
+              if route~="edit" then seen[#seen+1]={h:is_open(),vim.fn.getline(1)} end
+            end,{buffer=true})
+          end
+        ]],
+          route
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        ui.input("<F4>j<F5><CR>")
+        ui.eventually("prompt burst", "return {#results>0,results}")
+        local valid = route == "visible"
+        expect({ valid and "draftj" or "nil" }, ui.exec("return results"), route)
+        if route ~= "edit" then
+          expect({ { valid, "draft" }, { valid, "draftj" } }, ui.exec("return seen"), route)
+        end
+        ui.eventually(
+          "host input",
+          "return {api.nvim_get_current_win()==host and vim.fn.mode()==...}",
+          route == "insert" and "i" or "n"
+        )
+        ui.input("x")
+        ui.eventually(
+          "next key",
+          "return {api.nvim_get_current_line()==...}",
+          route == "insert" and "xline1" or "ine1"
+        )
+      end)
+    end
+  end
+end
+
 function cases.prompt_hidden_input()
   attached(function(ui)
     for _, embedded in ipairs({ false, true }) do
@@ -2556,6 +2618,83 @@ function cases.confirm_hidden_input()
       else
         assert(ui.exec("return not other or api.nvim_get_current_win()==other"))
       end
+    end)
+  end
+end
+
+function cases.confirm_owner_during_teardown()
+  for _, restore in ipairs({ "visible", "hidden", "WinEnter", "BufWipeout" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local api,restore=vim.api,...
+        local owner=api.nvim_open_win(api.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        results={}
+        local function record(event) results[#results+1]=event end
+        local h=require("devon").confirm({title="Approve?",owner_win=owner},
+          function(value) record("done "..tostring(value)) end)
+        h:on("confirm",function() record("confirm") end)
+        h:on("cancel",function() record("cancel") end)
+        h:on("close",function(value) record("close "..tostring(value)) end)
+        local dialog=api.nvim_get_current_win()
+        api.nvim_create_autocmd("WinClosed",{pattern=tostring(dialog),once=true,callback=function()
+          if restore~="visible" then api.nvim_win_set_config(owner,{hide=true}) end
+        end})
+        api.nvim_create_autocmd("BufWinLeave",{buffer=0,once=true,callback=function()
+          left=api.nvim_win_get_config(owner).hide
+        end})
+        if restore=="WinEnter" or restore=="BufWipeout" then
+          api.nvim_create_autocmd(restore,{once=true,callback=function()
+            api.nvim_win_set_config(owner,{hide=false})
+            restored=true
+          end})
+        end
+      ]],
+        restore
+      )
+      ui.input("l<CR>")
+      ui.eventually("owner during close", "return {#results==3,results}")
+      local allowed = restore == "visible"
+      expect(not allowed, ui.exec("return left"), "owner visibility at BufWinLeave")
+      if restore == "WinEnter" or restore == "BufWipeout" then
+        assert(ui.exec("return restored"))
+      end
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+      }, ui.exec("return results"), restore)
+    end)
+  end
+end
+
+function cases.confirm_hidden_burst()
+  for _, route in ipairs({ "dialog", "owner", "visible" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local api,route=vim.api,...
+        local owner=api.nvim_open_win(0,false,{relative="editor",row=0,col=0,width=22,height=4,border="none"})
+        calls,queries={},{}
+        local handle=require("devon").confirm({title="Approve?",owner_win=owner},function(value)
+          calls[#calls+1]=value
+        end)
+        local target=route=="owner" and owner or api.nvim_get_current_win()
+        for _,n in ipairs({4,5}) do
+          vim.keymap.set("n","<F"..n..">",function()
+            if route~="visible" then api.nvim_win_set_config(target,{hide=n==4}) end
+            queries[#queries+1]=handle:is_open()
+          end,{buffer=true})
+        end
+      ]],
+        route
+      )
+      ui.input("l<F4><F5><CR>")
+      ui.eventually("confirm burst", "return {#calls>0,calls}")
+      local allowed = route == "visible"
+      expect({ allowed }, ui.exec("return calls"), route)
+      expect({ allowed, allowed }, ui.exec("return queries"), route .. " visibility")
     end)
   end
 end

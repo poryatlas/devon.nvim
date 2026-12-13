@@ -296,11 +296,10 @@ end
 
 function Log:_register()
   local owned = self.scratch ~= nil
-  if self.registry_id and owned == self.registry_owned then
+  if self.registry_id then
+    guard._set_owned_scratch(self.registry_id, owned)
     return
   end
-  guard.unregister_instance(self.registry_id)
-  self.registry_owned = owned
   self.registry_id = guard.register_instance({
     client = self.opts.client,
     owned_scratch = owned,
@@ -740,6 +739,7 @@ function Log:append(chunks)
   end
   -- A partial line or escape sequence is already client-owned work,
   -- even though it requires neither a timer nor a buffer yet.
+  self.stream_started = true
   self:_register()
   parse(state, chunks)
   if state.queue_count > 0 then
@@ -752,6 +752,7 @@ function Log:clear()
   if state.destroyed then
     return
   end
+  self:_register()
   self:_cancel_flush()
   empty_queue(state)
   state.ring_lines, state.record_numbers, state.last_record = {}, {}, 0
@@ -789,7 +790,10 @@ function Log:set_state(kind, message)
     state.state_kind, self.message = kind, message
     self.has_content = true
   end
-  self.paint_delivery.run()
+  if self.has_content then
+    self:_register()
+    self.paint_delivery.run()
+  end
 end
 
 function Log:bufnr()
@@ -849,7 +853,9 @@ function Log:_detach(ctx, restore)
     end
   end
   if not next(self.contexts) then
-    if
+    if entry.prior_writer and entry.prior_writer == token and not self.state.destroyed then
+      self.standalone = true
+    elseif
       entry.raw
       and not restore
       and not self.state.destroyed
@@ -877,12 +883,53 @@ function Log:_detach(ctx, restore)
   end
 end
 
+local function prior_claim(self)
+  return {
+    bufnr = self.state.bufnr,
+    attachment = self.state.attachment,
+    standalone = self.standalone,
+    scratch = self.scratch,
+    registered = self.registry_id,
+    writer = self.standalone and self.writer,
+  }
+end
+
+local function rollback_claim(self, prior)
+  if self.state.destroyed or next(self.contexts) then
+    return
+  end
+  -- A failed implicit mount must not redirect subsequent standalone output.
+  self.standalone = prior.standalone
+  if self.state.bufnr ~= prior.bufnr then
+    self.projection, self.ready_views = nil, {}
+  end
+  self.state.bufnr, self.state.attachment = prior.bufnr, prior.attachment
+  if self.scratch and self.scratch ~= prior.scratch then
+    -- If deletion is vetoed, keep both the claim and its cleanup registration.
+    buf._release_display(self.scratch, self)
+    self.scratch = prior.scratch
+  end
+  if prior.writer and not self.writer and self:_attachment_for(prior) then
+    self:_claim(prior)
+    if self.has_content then
+      self:_request_paint()
+    end
+  end
+  if prior.registered or self.has_content or self.stream_started then
+    self:_register()
+  else
+    guard.unregister_instance(self.registry_id)
+    self.registry_id = nil
+  end
+end
+
 function Log:attach(ctx)
   if self.contexts[ctx] then
     return self:on_resize(ctx)
   end
+  local prior = prior_claim(self)
+  local entry = { prior_writer = prior.writer }
   self:_claim(ctx)
-  local entry = {}
   self.contexts[ctx], self.standalone = entry, false
   local ok, err = pcall(function()
     if ctx.on_dispose then
@@ -901,7 +948,12 @@ function Log:attach(ctx)
   end)
   if not ok then
     pcall(self._detach, self, ctx, false)
+    pcall(rollback_claim, self, prior)
     error(err, 0)
+  end
+  entry.prior_writer = nil
+  if self.contexts[ctx] ~= entry then
+    rollback_claim(self, prior)
   end
 end
 
@@ -952,7 +1004,7 @@ function Log:mount(target)
   local bufnr = self.preferred_bufnr or (next(self.contexts) and state.bufnr) or previous_scratch
   local previous = api.nvim_win_get_buf(winid)
   assert(previous == bufnr or not vim.wo[winid].winfixbuf, "raw log window has winfixbuf enabled")
-  local ctx, standalone = { winid = winid }, self.standalone
+  local ctx, prior = { winid = winid }, prior_claim(self)
   local ok, err = pcall(function()
     if
       not self.preferred_bufnr
@@ -997,15 +1049,7 @@ function Log:mount(target)
   end)
   if not ok then
     pcall(self._detach, self, ctx, true)
-    if not self.state.destroyed and not next(self.contexts) then
-      self.standalone = standalone
-      if self.scratch and self.scratch ~= previous_scratch then
-        if pcall(buf._release_display, self.scratch, self) then
-          self.scratch = nil
-          self:_register()
-        end
-      end
-    end
+    pcall(rollback_claim, self, prior)
     error(err, 0)
   end
 end

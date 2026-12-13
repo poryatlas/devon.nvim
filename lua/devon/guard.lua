@@ -467,6 +467,14 @@ function guard.register_instance(entry)
   return last_instance_id
 end
 
+-- A previously lent-only window can take on a managed scratch (and return it).
+function guard._set_owned_scratch(id, owned)
+  local entry = registry.instances[id]
+  if entry then
+    entry.owned_scratch = owned
+  end
+end
+
 ---@param id? integer
 function guard.unregister_instance(id)
   if id ~= nil then

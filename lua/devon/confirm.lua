@@ -128,9 +128,19 @@ function Confirm:_visible()
 end
 
 function Confirm:is_open()
-  return self.phase == "open"
-    and not self.cancel_requested
-    and (vim.in_fast_event() or self:_visible())
+  if self.phase ~= "open" or self.cancel_requested then
+    return false
+  end
+  if vim.in_fast_event() or self:_visible() then
+    return true
+  end
+  -- A host can hide and show the window in a single input burst.
+  -- Latch the observation now, but never close a window inside a query.
+  self.cancel_requested = true
+  vim.schedule(function()
+    self:_finish()
+  end)
+  return false
 end
 
 -- An error in a query, event or cleanup must not prevent the remaining steps.
@@ -292,16 +302,16 @@ end
 function Confirm:_dispose_ui()
   self.finish_delivery.cancel()
   self.updates.cancel()
-  if self.augroup then
-    pcall(api.nvim_del_augroup_by_id, self.augroup)
-    self.augroup = nil
-  end
   if self.float then
     self:_attempt(self.float.destroy, self.float)
     self.float = nil
   end
   if self.bufnr then
     self:_attempt(buf.destroy, self.bufnr)
+  end
+  if self.augroup then
+    pcall(api.nvim_del_augroup_by_id, self.augroup)
+    self.augroup = nil
   end
 end
 
@@ -506,16 +516,21 @@ end
 
 function Confirm:_watch()
   self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.bufnr, { clear = true })
+  -- Closing our own window can run several host callbacks before destroy
+  -- returns. Only the owner's visibility matters during this transition.
+  api.nvim_create_autocmd({ "WinClosed", "BufWinLeave", "WinEnter", "BufEnter" }, {
+    group = self.augroup,
+    callback = function()
+      if self.phase == "finishing" and not visible(self.opts.owner_win) then
+        self.cancel_requested = true
+      end
+    end,
+  })
   -- Native hide leaves the handle valid and may leave keyboard focus on it.
   api.nvim_create_autocmd("SafeState", {
     group = self.augroup,
     callback = function()
-      if self.phase == "open" and not self:_visible() then
-        -- Invalidate now, then let startinsert take effect outside SafeState.
-        self.cancel_requested = true
-        vim.schedule(function()
-          self:_finish()
-        end)
+      if self.phase == "open" and not self:is_open() then
         return true
       end
     end,
@@ -524,6 +539,9 @@ function Confirm:_watch()
     group = self.augroup,
     buffer = self.bufnr,
     callback = function()
+      if self.phase ~= "open" then
+        return
+      end
       vim.schedule(function()
         if self.phase == "open" and not self:_owns_buffer() then
           self:cancel()

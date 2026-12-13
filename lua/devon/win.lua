@@ -385,6 +385,11 @@ end
 local function publish_binding(self, binding)
   self._binding = binding
   self._bufnr, self.attachment, self.role = binding.bufnr, binding.attachment, binding.role
+  if not self.layout_managed then
+    buf._sync_displays(self, binding.bufnr)
+    self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
+    guard._set_owned_scratch(self.registry_id, self.owned_scratch)
+  end
 end
 
 local function activate_binding(self, binding)
@@ -1350,7 +1355,7 @@ function M.new(mode, opts)
     _bufnr = bufnr,
     -- Buffer swaps preserve the constructor's scratch allocation for disposal.
     owned_bufnr = owned_bufnr,
-    owned_scratch = owned_bufnr ~= nil,
+    layout_managed = opts._layout_managed,
     attachment = attachment,
     role = attachment == "borrowed_readonly" and "code" or base_role,
     base_role = base_role,
@@ -1362,6 +1367,12 @@ function M.new(mode, opts)
     chrome_slots = { left = opts.title, center = opts.center, right = opts.footer },
     applied_options = {},
   }, Win)
+  if owned_bufnr then
+    buf._hold_display(owned_bufnr, self, true)
+  elseif not self.layout_managed then
+    buf._sync_displays(self, bufnr)
+  end
+  self.owned_scratch = owned_bufnr ~= nil or self.display_holds ~= nil
   self.registry_id = guard.register_instance({
     client = opts.client,
     owned_scratch = self.owned_scratch,
@@ -1940,8 +1951,9 @@ function Win:destroy()
   local closed, close_error = pcall(self.close, self)
   local disposed, dispose_error = true, nil
   if self.state == "closed" then
-    if self.owned_bufnr then
-      disposed, dispose_error = pcall(buf.destroy, self.owned_bufnr)
+    disposed, dispose_error = pcall(buf._sync_displays, self, nil)
+    if disposed and self.owned_bufnr then
+      disposed, dispose_error = pcall(buf._release_owned, self.owned_bufnr, self)
     end
     if disposed then
       guard.unregister_instance(self.registry_id)
