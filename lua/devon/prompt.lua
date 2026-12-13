@@ -247,7 +247,13 @@ function Prompt:_finish(value, external)
 end
 
 local function ignored(event)
-  local events = "," .. vim.o.eventignore:lower() .. ","
+  local events = vim.o.eventignore
+  -- InsertLeave belongs to the window leaving Insert mode. ModeChanged
+  -- and SafeState are outside window scope, even for eventignorewin=all.
+  if event == "insertleave" then
+    events = events .. "," .. vim.wo.eventignorewin
+  end
+  events = "," .. events:lower() .. ","
   return events:find(",all,", 1, true) or events:find("," .. event .. ",", 1, true)
 end
 

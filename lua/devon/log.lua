@@ -835,6 +835,13 @@ function Log:bufnr()
   -- writer. Remember the buffer, but still require a live reader on detach.
   if self.standalone then
     self.reader_bufnr = bufnr
+  elseif
+    (bufnr == self.preferred_bufnr or bufnr == self.scratch)
+    and live_grant(bufnr, self.ns, self.writer)
+  then
+    -- A direct reader can arrive after a mount acquired the writer. Keep
+    -- only this grant eligible for continuation, never a successor's.
+    self.standalone_writer = self.writer
   end
   if previous ~= bufnr and self.has_content then
     self:_request_paint()
@@ -912,8 +919,8 @@ function Log:_detach(ctx, restore)
   if entry.unsubscribe then
     attempt(errors, entry.unsubscribe)
   end
-  if restore and entry.raw then
-    attempt(errors, buf._restore_display, self, entry.raw, token)
+  if entry.raw then
+    attempt(errors, buf._restore_display, self, entry.raw, token, restore)
   end
   if
     self.display_holds
@@ -1073,6 +1080,7 @@ function Log:mount(target)
     self:_claim(ctx)
     self.contexts[ctx], self.standalone = { raw = raw }, false
     local token = self.writer
+    buf._link_restore(raw)
     if previous ~= bufnr then
       buf._swap_display_buffer(winid, previous, bufnr)
     end

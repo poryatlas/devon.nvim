@@ -401,6 +401,15 @@ function M._tabline_rows()
   return (tabs == 2 or (tabs == 1 and vim.fn.tabpagenr("$") > 1)) and 1 or 0
 end
 
+function M._status_rows(tab)
+  local status = vim.o.laststatus
+  if status == 1 and vim.api.nvim_tabpage_is_valid(tab) then
+    local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
+    return layout[1] == "leaf" and 0 or 1
+  end
+  return status >= 2 and 1 or 0
+end
+
 -- Older releases expose the foreground cmdheight even inside a background
 -- nvim_win_call. Retain only its last trustworthy sample, never the screen size.
 function M._editor_rect(tab, previous, watcher)
@@ -418,11 +427,7 @@ function M._editor_rect(tab, previous, watcher)
     cmdheight = previous.cmdheight
   end
   local row = M._tabline_rows()
-  local status = vim.o.laststatus >= 2
-  if vim.o.laststatus == 1 then
-    status = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1] ~= "leaf"
-  end
-  local reserved = cmdheight and cmdheight + row + (status and 1 or 0)
+  local reserved = cmdheight and cmdheight + row + M._status_rows(tab)
   return {
     tab = tab,
     cmdheight = cmdheight,

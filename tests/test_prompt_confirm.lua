@@ -2129,7 +2129,10 @@ end
 
 function cases.prompt_missed_mode_change()
   for _, embedded in ipairs({ false, true }) do
-    for _, key in ipairs({ "<CR>", "<Esc>" }) do
+    for _, route in ipairs({ "<CR>", "<Esc>", "mixed" }) do
+      local mixed = route == "mixed"
+      local key = mixed and "<CR>" or route
+      local ignored = mixed and "ModeChanged,SafeState" or "ModeChanged"
       attached(function(ui)
         ui.exec(
           [[
@@ -2148,12 +2151,20 @@ function cases.prompt_missed_mode_change()
           embedded
         )
         ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
-        ui.exec([[vim.o.eventignore="ModeChanged"]])
+        ui.exec(
+          [[
+          local ignored,mixed=...
+          vim.o.eventignore=ignored
+          if mixed then vim.wo.eventignorewin="InsertLeave" end
+        ]],
+          ignored,
+          mixed
+        )
         ui.input(key)
         ui.eventually("left insert", "return {vim.fn.mode()=='n'}")
         ui.eventually("finish without ModeChanged", "return {#results>0,h.phase}")
         expect(
-          { key == "<CR>" and "draft" or "nil", "ModeChanged", false, true },
+          { key == "<CR>" and "draft" or "nil", ignored, false, true },
           ui.exec([[
           return {results[1],vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
         ]]),
@@ -2173,7 +2184,8 @@ end
 function cases.prompt_reentry_without_mode_change()
   for _, embedded in ipairs({ false, true }) do
     for _, redirect in ipairs({ false, true }) do
-      for _, ignored in ipairs({ "", "ModeChanged", "ModeChanged,InsertLeave", "all" }) do
+      for _, route in ipairs({ "", "ModeChanged", "ModeChanged,InsertLeave", "all", "mixed" }) do
+        local ignored = route == "mixed" and "ModeChanged" or route
         attached(function(ui)
           ui.exec(
             [[
@@ -2194,9 +2206,17 @@ function cases.prompt_reentry_without_mode_change()
             embedded
           )
           ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
-          ui.exec("vim.o.eventignore=...", ignored)
+          ui.exec(
+            [[
+            local ignored,mixed=...
+            vim.o.eventignore=ignored
+            if mixed then vim.wo.eventignorewin="InsertLeave" end
+          ]],
+            ignored,
+            route == "mixed"
+          )
           ui.input(redirect and "<Esc>iX<F4>" or "<Esc>iX")
-          vim.wait(100)
+          vim.wait(route == "mixed" and 300 or 100)
           expect(
             { { "nil" }, ignored, false, true, "i", "closed", true },
             ui.exec(
@@ -2763,6 +2783,78 @@ function cases.confirm_batch_external_loss()
   end)
 end
 
+function cases.confirm_batch_visibility()
+  for _, route in ipairs({ "owner", "dialog", "visible" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(0,true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        local listeners, model, target, armed = {}, {}
+        events={}
+        local function record(id, value) table.insert(events, id.." "..value) end
+        function model:_membership(id)
+          if armed and target then
+            if id=="x" then
+              a.nvim_win_set_config(target,{hide=true})
+            else
+              assert(a.nvim_win_get_config(target).hide)
+              a.nvim_win_set_config(target,{hide=false})
+              armed=false
+            end
+          end
+          return true,true
+        end
+        function model:_on_model_change(fn)
+          local id = #listeners==0 and "x" or "y"
+          table.insert(listeners,fn)
+          return function() record(id,"off") end
+        end
+        local function open(id)
+          local h=require("devon").confirm({
+            title=id,owner_win=owner,bind={widget=model,id=id},
+          },function(ok) record(id,"done "..tostring(ok)) end)
+          for _,event in ipairs({"cancel","confirm"}) do
+            h:on(event,function() record(id,event) end)
+          end
+          h:on("close",function(ok) record(id,"close "..tostring(ok)) end)
+          return h
+        end
+        x=open("x")
+        open("y")
+        if route=="owner" then target=owner
+        elseif route=="dialog" then target=a.nvim_get_current_win() end
+        vim.keymap.set("n","<F4>",function()
+          armed=true
+          listeners[1]()
+          listeners[2]()
+          -- After y closes, the trailing Enter can reach x.
+          xSurvived=x:is_open()
+          delivered=vim.deepcopy(events)
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually(route, "return { #events >= 4, events }")
+      local expected = {}
+      if route == "owner" then
+        expected = { "x cancel", "x close false", "x done false", "x off" }
+      end
+      local yes = route == "visible"
+      vim.list_extend(expected, {
+        yes and "y confirm" or "y cancel",
+        "y close " .. tostring(yes),
+        "y done " .. tostring(yes),
+        "y off",
+      })
+      expect(expected, ui.exec("return ... and events or delivered", yes), route)
+      expect(route ~= "owner", ui.exec("x:cancel(); return xSurvived"), route)
+    end)
+  end
+end
+
 function cases.confirm_input_during_peer_query()
   attached(function(ui)
     for _, route in ipairs({
@@ -3275,6 +3367,65 @@ function cases.confirm_last_select_listener()
         "off",
       }, ui.exec("return results"), route)
     end)
+  end
+end
+
+function cases.confirm_visibility_during_open()
+  for _, route in ipairs({ "visible", "dialog", "owner" }) do
+    local owner = api.nvim_open_win(0, true, {
+      relative = "editor",
+      row = 0,
+      col = 0,
+      width = 40,
+      height = 8,
+      border = "none",
+    })
+    local results, calls, hidden = {}, 0, nil
+    local function record_result(value)
+      results[#results + 1] = value
+    end
+    local source = {
+      _on_model_change = function()
+        return function()
+          record_result("source off")
+        end
+      end,
+      _membership = function()
+        calls = calls + 1
+        if calls == 2 and route ~= "visible" then
+          hidden = route == "owner" and owner or api.nvim_get_current_win()
+          api.nvim_win_set_config(hidden, { hide = true })
+        end
+        return true, true
+      end,
+    }
+    local token = {
+      on_cancel = function()
+        return function()
+          record_result("token off")
+        end
+      end,
+      is_cancelled = function()
+        if hidden then
+          assert(api.nvim_win_get_config(hidden).hide)
+          api.nvim_win_set_config(hidden, { hide = false })
+          hidden = nil
+        end
+        return false
+      end,
+    }
+    local h = confirm({
+      title = "Approve?",
+      owner_win = owner,
+      cancel_on = token,
+      bind = { widget = source, id = "x" },
+    }, record_result)
+    if h:is_open() then
+      keys("l<CR>")
+    end
+    api.nvim_win_close(owner, true)
+    expect({ route == "visible", "token off", "source off" }, results, route)
+    expect(false, h:is_open(), "opening request settled")
   end
 end
 

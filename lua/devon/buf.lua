@@ -202,7 +202,7 @@ local function pending_display(bufnr)
       end
     end
     if scope.target == bufnr then
-      return scope.readers
+      return scope.readers, scope.mode
     end
     scope = scope.outer
   end
@@ -220,7 +220,7 @@ function M.create_scratch(opts)
 
   local role, client = read_metadata(opts)
   role = role or "scratch"
-  local scope = { outer = allocating, previous = vim.fn.bufnr("$"), readers = {} }
+  local scope = { outer = allocating, previous = vim.fn.bufnr("$"), readers = {}, mode = mode }
   allocating = scope
   local created, bufnr = pcall(api.nvim_create_buf, opts.listed or false, true)
   allocating = scope.outer
@@ -243,9 +243,9 @@ function M.create_scratch(opts)
     rec.role = role
     rec.client = client
     mutated_owned = true
-    -- Every managed display must hold its allocation before
-    -- BufFilePost or FileType can hand it to another display or writer.
-    if opts._owner and mode == "owned_display" then
+    -- Managed displays and editable drafts can be shared as early as
+    -- BufFilePost. A caller-created scratch still belongs to its caller.
+    if opts._owner then
       local holders = scope.target == bufnr and scope.readers or {}
       holders[opts._owner] = true
       tracked[bufnr].holders = holders
@@ -299,11 +299,17 @@ function M.create_scratch(opts)
   return bufnr
 end
 
--- Displays created by widgets, windows and layouts can outlive their first
+-- Scratch buffers created by widgets, windows and layouts can outlive their first
 -- client. A writer grant alone never transfers ownership of a lent buffer.
 function M._hold_display(bufnr, widget)
   local entry = tracked[bufnr]
-  local holders = entry and entry.holders or pending_display(bufnr)
+  local holders = entry and entry.holders
+  if not holders then
+    local mode
+    holders, mode = pending_display(bufnr)
+    -- BufNew exposes the id before a window can infer its editable binding.
+    assert(mode ~= "owned_editable", "cannot bind an editor during scratch allocation")
+  end
   if holders then
     holders[widget] = true
     return bufnr
@@ -754,26 +760,78 @@ function M._retain_buffer(bufnr, action, ...)
   return ok, result
 end
 
--- A blocked hand-back belongs to one host window, not to every reader
--- of the display. Only a new mount in that window inherits the old view.
-local blocked = setmetatable({}, { __mode = "v" })
+local mounted = setmetatable({}, { __mode = "v" })
+
+local function unlink(raw)
+  local prior, successor = raw.prior, raw.successor
+  if prior then
+    prior.successor = successor
+  end
+  if successor then
+    successor.previous, successor.view = raw.previous, raw.view
+    successor.prior = prior
+  elseif mounted[raw.winid] == raw then
+    mounted[raw.winid] = prior
+  end
+  raw.prior, raw.successor, raw.blocked = nil, nil, nil
+end
+
+-- Each native window owns one stack of live raw bindings. Link before
+-- swapping: BufWinEnter can dispose the displaced binding synchronously.
+function M._link_restore(raw)
+  local prior = mounted[raw.winid]
+  -- BufWinLeave still shows the outgoing display. The outer native swap
+  -- would overwrite a mount accepted here, unlike one in BufWinEnter.
+  if prior and prior.bufnr ~= prior.previous then
+    assert(
+      not (
+          prior.restoring and raw.previous == prior.bufnr
+          or prior.mounting and raw.previous == prior.previous
+        ),
+      "raw window is changing buffers"
+    )
+  end
+  -- During a hand-back, BufWinEnter may already see the predecessor.
+  if prior and prior.prior and raw.previous ~= prior.bufnr and raw.previous == prior.previous then
+    unlink(prior)
+    prior = mounted[raw.winid]
+  end
+  if prior and raw.previous == prior.bufnr then
+    raw.prior, prior.successor = prior, raw
+  end
+  mounted[raw.winid] = raw
+end
 
 function M._inherit_restore(raw)
-  local prior = blocked[raw.winid]
-  if prior and raw.previous == prior.bufnr then
-    raw.previous, raw.view = prior.previous, prior.view
-    blocked[raw.winid] = nil
+  -- A blocked predecessor no longer has a writer. Only a successful
+  -- replacement takes over its retry, not a failed mount.
+  if raw.prior and raw.prior.blocked then
+    unlink(raw.prior)
   end
 end
 
-function M._restore_display(owner, raw, token)
-  local ok, err = pcall(owner._restore_raw, owner, raw, token)
-  if not ok then
-    owner.pending_restores = owner.pending_restores or {}
-    owner.pending_restores[raw.winid] = raw
-    blocked[raw.winid] = raw
-    error(err, 0)
+function M._restore_display(owner, raw, token, restore)
+  while restore do
+    local previous = raw.previous
+    raw.restoring = true
+    local ok, err = pcall(owner._restore_raw, owner, raw, token)
+    raw.restoring = nil
+    if not ok then
+      owner.pending_restores = owner.pending_restores or {}
+      owner.pending_restores[raw.winid] = raw
+      raw.blocked = true
+      error(err, 0)
+    end
+    if previous == raw.previous or raw.successor then
+      break
+    end
+    -- BufWinLeave can retire the destination while swapping. A lent
+    -- display can survive and become current even after its owner left.
+    if api.nvim_win_is_valid(raw.winid) and api.nvim_win_get_buf(raw.winid) == previous then
+      raw.bufnr = previous
+    end
   end
+  unlink(raw)
 end
 
 function M._retry_restores(owner)
@@ -783,11 +841,10 @@ function M._retry_restores(owner)
   end
   owner.pending_restores = nil
   local failure
-  for winid, raw in pairs(pending) do
-    if blocked[winid] == raw then
-      blocked[winid] = nil
+  for _, raw in pairs(pending) do
+    if raw.blocked then
       -- A successor in another window can write without owning this one.
-      local ok, err = pcall(M._restore_display, owner, raw)
+      local ok, err = pcall(M._restore_display, owner, raw, nil, true)
       if not ok and not failure then
         failure = { err }
       end

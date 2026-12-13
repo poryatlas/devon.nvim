@@ -159,15 +159,32 @@ function Confirm:_check_owner()
   end
 end
 
+-- The second opening query already has a dialog. Before creation and
+-- after intentional teardown only the owner participates in authorization.
+function Confirm:_check_ui()
+  if self.cancel_requested or vim.in_fast_event() then
+    return
+  end
+  if self.phase == "open" or (self.phase == "opening" and self.winid) then
+    if not self:_visible() then
+      self:_lose_ui()
+    end
+  else
+    self:_check_owner()
+  end
+end
+
 -- An error in a query, event or cleanup must not prevent the remaining steps.
 function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
-  -- External queries can hide the dialog without a window event. After
-  -- intentional teardown only the owner is still part of authorization.
-  if self.phase == "open" then
-    self:is_open()
+  -- A query can hide another dialog or a shared owner until the next
+  -- query. Check the original batch while that loss is still observable.
+  if self.batch then
+    for _, peer in ipairs(self.batch.peers) do
+      peer:_check_ui()
+    end
   else
-    self:_check_owner()
+    self:_check_ui()
   end
   if not ok and not self.failure then
     self.failure = { err = value }
@@ -246,8 +263,8 @@ function Confirm:_model_changed(binding)
     self:_member(self.batch.through)
     return
   end
-  local batch = { through = external_serial, accepted = {} }
   local peers = {}
+  local batch = { through = external_serial, accepted = {}, peers = peers }
   for request in pairs(external_bindings) do
     if not request.batch and rawequal(request.binding.widget, binding.widget) then
       request.batch = batch

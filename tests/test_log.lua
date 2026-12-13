@@ -1010,13 +1010,20 @@ local function mixed_readers()
     if not late then
       log:set_state("loading", "abcdefgh")
     end
+    local narrow
+    if late == "mount-first" then
+      narrow = window(0, 5)
+      api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+      log:mount(narrow)
+    end
     local b = log:bufnr()
     checkpoint()
     local token
     if not late then
       token = assert(buf.record(b).writer_token, "standalone log already owns the writer")
     end
-    local wide, narrow = window(b, 0), window(b, 5)
+    local wide = window(b, 0)
+    narrow = narrow or window(b, 5)
     api.nvim_win_set_config(wide, { width = 18, height = 3 })
     api.nvim_win_set_config(narrow, { width = 8, height = 3 })
     local panel, dispose
@@ -1060,7 +1067,7 @@ local function mixed_readers()
     elseif route == "mounted" then
       log:mount(wide)
     end
-    if route ~= "direct" then
+    if route ~= "direct" and late ~= "mount-first" then
       log:mount(narrow)
     end
     if late then
@@ -1172,11 +1179,14 @@ local function mixed_readers()
   for _, mode in ipairs({ false, "lent_display", "owned_display" }) do
     for _, route in ipairs({ "close", "replace", "last", "detach" }) do
       run(route, mode or nil, nil, false, true)
+      run(route, mode or nil, nil, false, "mount-first")
     end
     run("close", mode or nil, "layout", true, true)
     if mode then
       run("expired", mode, nil, false, true)
       run("revoked", mode, nil, false, true)
+      run("expired", mode, nil, false, "mount-first")
+      run("revoked", mode, nil, false, "mount-first")
     end
   end
   run("handoff", "lent_display", "layout", true, true)

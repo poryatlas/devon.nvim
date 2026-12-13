@@ -325,11 +325,12 @@ end
 -- ones. The surviving siblings distinguish an expansion in place from a
 -- deletion followed by a wider rebind, even for the oldest original key.
 local function arrange_separate_modes(active, keys, maps, head, family, count)
-  local n = 0
+  local n, immediate = 0, false
   for _, s in pairs(active) do
-    if s.nowait or (s.original_mask and s.original_mask ~= mode_bits[s.mode]) then
+    if s.original_mask and s.original_mask ~= mode_bits[s.mode] then
       return
     end
+    immediate = immediate or s.nowait
     if s.original_mask then
       n = n + 1
     end
@@ -337,8 +338,14 @@ local function arrange_separate_modes(active, keys, maps, head, family, count)
   if n <= count then
     return
   end
+  -- Interleave immediate insert/command keys only while neither mode is
+  -- reading. prepare_input restores their active priority before input.
+  if immediate and (family ~= "!" or vim.fn.mode(1) ~= "n") then
+    return
+  end
   local group =
     { family = family, active = active, keys = keys, rank = {}, hosts = {}, count = count }
+  group.immediate = immediate
   local live, sequence = {}, {}
   for i, map in ipairs(maps) do
     local s = active[map.callback]
@@ -373,9 +380,22 @@ local function arrange_separate_modes(active, keys, maps, head, family, count)
       group.hosts[map.mode][map.lhsraw] = i
     end
   end
+  -- Temporary input guards split and promote mappings. Reuse the positions
+  -- from before input only if every live slot belongs to that same group.
+  local _, first = next(active)
+  local prior = first.idle_hosts
   for _, s in pairs(active) do
     if not live[s] then
       return
+    end
+    if s.idle_hosts ~= prior then
+      prior = nil
+    end
+  end
+  if prior then
+    group.hosts = prior
+    for _, s in pairs(active) do
+      group.rank[s], s.idle_hosts, s.idle_rank = s.idle_rank, nil, nil
     end
   end
   -- Keep a fixed order of keys inside each interleaved row.
@@ -1110,7 +1130,24 @@ local function prepare_input(outer_mode)
   if (mode ~= "i" and mode ~= "c") or not groups[mode] then
     return
   end
-  if #vim.fn.win_findbuf(bufnr) < 2 then
+  local shared = #vim.fn.win_findbuf(bufnr) >= 2
+  for _, slot in pairs(groups[mode]) do
+    local order = slot.order
+    if order and order.immediate and not slot.idle_hosts then
+      for _, peer in pairs(order.active) do
+        peer.idle_hosts, peer.idle_rank = order.hosts, order.rank[peer]
+      end
+      -- A single window needs no prefix guards. Restore active priority
+      -- here, as the shared-window path below does when arming its keys.
+      if not shared then
+        for _, peer in pairs(order.active) do
+          suspend(bufnr, peer.mode, peer)
+        end
+        sync_current()
+      end
+    end
+  end
+  if not shared then
     return
   end
   if input_guards[bufnr] and input_guards[bufnr].mode == mode then
@@ -1206,6 +1243,33 @@ local function prune_subscriptions()
   end
 end
 
+local function resume_idle_order()
+  local groups = slots[api.nvim_get_current_buf()]
+  if not groups or not groups.i then
+    return
+  end
+  local synced = false
+  for _, slot in pairs(groups.i) do
+    if slot.idle_hosts then
+      if not synced then
+        sync_current()
+        synced = true
+      end
+      if slot.idle_hosts and slot.generation then
+        arrange_dispatchers(slot)
+      end
+    end
+  end
+  if not synced then
+    return
+  end
+  for _, mode in ipairs({ "i", "c" }) do
+    for _, slot in pairs(groups[mode] or {}) do
+      slot.idle_hosts, slot.idle_rank = nil, nil
+    end
+  end
+end
+
 local function watch_focus()
   if focus_watcher then
     return
@@ -1219,11 +1283,13 @@ local function watch_focus()
     "BufNew",
     "BufFilePost",
     "FocusGained",
+    "FocusLost",
     "QuickFixCmdPost",
     "DiagnosticChanged",
     "RecordingEnter",
     "RecordingLeave",
     "InsertLeave",
+    "CmdlineChanged",
     "CmdlineLeave",
     "BufUnload",
     "BufDelete",
@@ -1252,6 +1318,9 @@ local function watch_focus()
       end
       if name == "ModeChanged" or name == "SafeState" then
         local mode = vim.fn.mode(1)
+        if name == "ModeChanged" and mode == "n" then
+          resume_idle_order()
+        end
         if name == "SafeState" or mode == "i" or mode == "c" or mode == "R" or mode == "Rv" then
           input_mode = mode
         end

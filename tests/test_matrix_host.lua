@@ -974,6 +974,65 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
 end
 
 client.destroy()
+-- During BufNew there is no confirmed attachment to infer yet. Never
+-- accept a draft as a lent display and later lock it under its editor.
+for _, event in ipairs({ "BufNew", "BufFilePost" }) do
+  local ok, result
+  api.nvim_create_autocmd(event, {
+    once = true,
+    callback = function(ev)
+      ok, result = pcall(function()
+        local editor = ui.win.new("float", { client = "B", bufnr = ev.buf, enter = false })
+        return assert(editor:open())
+      end)
+    end,
+  })
+  local owner = ui.win.new("float", { client = "A", attachment = "owned_editable" })
+  assert(owner:open())
+  local b = owner:bufnr()
+  if ok then
+    api.nvim_buf_set_lines(b, 0, -1, true, { "draft" })
+  end
+  ui.close_all({ client = "A" })
+  if event == "BufNew" then
+    assert(
+      ok == false and tostring(result):find("during scratch allocation", 1, true),
+      tostring(result)
+    )
+  else
+    assert(ok and api.nvim_win_get_buf(result) == b and vim.bo[b].modifiable, tostring(result))
+    assert(api.nvim_buf_get_lines(b, 0, 1, true)[1] == "draft")
+  end
+  ui.close_all({ client = "B" })
+  assert(not api.nvim_buf_is_valid(b))
+end
+
+-- A closed editor retains the draft, but only an open editor can edit it.
+for _, first in ipairs({ "A", "B" }) do
+  local owner = ui.layout.new({
+    client = "A",
+    panes = { { name = "draft", attachment = "owned_editable" } },
+  })
+  assert(owner:open())
+  local pane = owner:pane("draft")
+  local b = pane:bufnr()
+  local editor = ui.win.new("float", { client = "B", bufnr = b, enter = false })
+  local w = assert(editor:open())
+  api.nvim_buf_set_lines(b, 0, -1, true, { "draft" })
+  ui.close_all({ client = first })
+  local survivor = first == "A" and w or pane:winid()
+  assert(api.nvim_win_is_valid(survivor) and api.nvim_win_get_buf(survivor) == b)
+  assert(vim.bo[b].modifiable and api.nvim_buf_get_lines(b, 0, 1, true)[1] == "draft")
+  if first == "A" then
+    editor:close()
+  else
+    owner:close()
+  end
+  assert(not vim.bo[b].modifiable)
+  ui.close_all({ client = first == "A" and "B" or "A" })
+  assert(not api.nvim_buf_is_valid(b))
+end
+
 -- Default cleanup also covers in-flight scratch mounts. Caller windows
 -- remain bound to their original content in each client load order.
 for _, kind in ipairs({ "table", "tree", "log" }) do
@@ -1089,6 +1148,97 @@ for _, kind in ipairs({ "log", "table", "tree" }) do
     api.nvim_buf_delete(host, { force = true })
   end
 end
+-- Different raw displays can displace each other before either detach
+-- callback runs. The original split and view belong to the host throughout.
+for first, second in pairs({ log = "table", table = "tree", tree = "log" }) do
+  for _, route in ipairs({ "direct", "idle", "rebind", "refuse", "reenter", "nested" }) do
+    for _, order in ipairs({ "A", "B" }) do
+      local earlier = order
+      local host = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(host, 0, -1, false, vim.fn["repeat"]({ "HOST" }, 120))
+      local w = api.nvim_open_win(host, false, { split = "right", win = 0, width = 25 })
+      api.nvim_win_call(w, function()
+        vim.fn.winrestview({ lnum = 44, topline = 40 })
+      end)
+      local view = api.nvim_win_call(w, vim.fn.winsaveview)
+      local function clean(id)
+        ui.close_all({ client = id })
+      end
+      local function mount(kind, id)
+        local widget = ui[kind].new({ client = id, columns = { { id = "x", title = "X" } } })
+        widget:mount(w)
+        widget:set_state("loading", id)
+        return api.nvim_win_get_buf(w)
+      end
+      local a = mount(first, "A")
+      local b, replacement
+      local nested, reason
+      local function during_swap()
+        api.nvim_create_autocmd("BufWinLeave", {
+          once = true,
+          callback = function()
+            nested, reason = pcall(mount, "tree", "C")
+          end,
+        })
+      end
+      if route == "refuse" then
+        vim.wo[w].winfixbuf = true
+        assert(not pcall(mount, second, "B"))
+        vim.wo[w].winfixbuf = false
+        assert(api.nvim_win_get_buf(w) == a and ui.buf.record(a).writer_token)
+      else
+        if route == "nested" and order == "A" then
+          during_swap()
+        end
+        b = mount(second, "B")
+        assert(a ~= b and b ~= host)
+        if route == "nested" and order == "B" then
+          during_swap()
+        end
+        if route == "idle" then
+          api.nvim_exec_autocmds("SafeState", {})
+          vim.wait(25)
+        elseif route == "rebind" then
+          replacement = api.nvim_create_buf(false, true)
+          api.nvim_win_set_buf(w, replacement)
+        elseif route == "reenter" then
+          api.nvim_create_autocmd(order == "B" and "BufWinLeave" or "BufWinEnter", {
+            once = true,
+            callback = function()
+              clean("A")
+            end,
+          })
+          earlier = "B"
+        end
+      end
+      clean(earlier)
+      if route == "nested" then
+        assert(
+          nested == false and tostring(reason):find("raw window is changing buffers", 1, true),
+          tostring(reason)
+        )
+        clean("C")
+      end
+      if earlier == "A" and b and not replacement then
+        assert(api.nvim_win_get_buf(w) == b and ui.buf.record(b).writer_token)
+      end
+      clean(earlier == "A" and "B" or "A")
+      assert(api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == (replacement or host), route)
+      assert(not api.nvim_buf_is_valid(a) and not (b and api.nvim_buf_is_valid(b)))
+      if not replacement then
+        local restored = api.nvim_win_call(w, vim.fn.winsaveview)
+        assert(restored.lnum == view.lnum and restored.topline == view.topline)
+      end
+      assert(api.nvim_buf_get_lines(host, 0, 1, true)[1] == "HOST")
+      api.nvim_win_close(w, true)
+      if replacement then
+        api.nvim_buf_delete(replacement, { force = true })
+      end
+      api.nvim_buf_delete(host, { force = true })
+    end
+  end
+end
+
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then
   help_topics()

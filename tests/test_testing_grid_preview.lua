@@ -1261,7 +1261,9 @@ local function split_roundtrip(background, routes, opts)
                 end,
               })
             end
-            local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or route=="height"
+            local height = route:match("^height")~=nil
+            local scroll = route=="height_scroll" and 15 or route=="height_repeat" and 19
+            local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or height
             local rows = roomy and 20 or vertical and 3 or 8
             local ok,err = pcall(resize,cols,rows,function()
               if background then
@@ -1276,7 +1278,15 @@ local function split_roundtrip(background, routes, opts)
               end
               if throws then error("split failure",0)
               elseif route=="nested" then resize(52,12,function() end,{notify=false})
-              elseif route=="height" then vim.o.cmdheight=2
+              elseif height then
+                if route=="height_repeat" then vim.o.cmdheight=3 end
+                vim.o.cmdheight=2
+                if scroll then
+                  set_view(w,20,scroll)
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==scroll,route.." inside callback")
+                end
               elseif route=="move" then api.nvim_win_set_cursor(other,{60,0})
               elseif route=="scroll" then set_view(other,40,37)
               elseif adjust and not redirected then
@@ -1297,7 +1307,7 @@ local function split_roundtrip(background, routes, opts)
               assert(api.nvim_tabpage_get_win(api.nvim_win_get_tabpage(w))==w,route.." remembered focus")
               api.nvim_set_current_win(w)
             end
-            assert(vim.o.cmdheight==(route=="height" and 2 or 4) and api.nvim_get_current_win()==w)
+            assert(vim.o.cmdheight==(height and 2 or 4) and api.nvim_get_current_win()==w)
             vim.cmd("redraw!")
             if route=="close" then
               assert(not api.nvim_win_is_valid(other) and #api.nvim_list_wins()==(background and 2 or 1))
@@ -1305,7 +1315,8 @@ local function split_roundtrip(background, routes, opts)
               local actual={view(w),view(other)}
               if route=="move" then
                 expected[2][3],expected[2][4]=60,actual[2][4]
-              elseif route=="height" then
+              elseif height then
+                if scroll then expected[1][4]=scroll end
                 if vertical then expected[1][2],expected[2][2]=21,21
                 else expected[1][2]=14 end
               elseif route=="scroll" then expected[2][4]=37
@@ -1347,6 +1358,8 @@ function cases.foreground_split_roundtrip()
     "scroll",
     "resize",
     "height",
+    "height_scroll",
+    "height_repeat",
     "close",
   })
 end
@@ -1364,6 +1377,8 @@ function cases.background_split_roundtrip()
     "scroll",
     "resize",
     "height",
+    "height_scroll",
+    "height_repeat",
     "close",
   })
 end

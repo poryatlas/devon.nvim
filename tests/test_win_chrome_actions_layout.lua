@@ -1150,6 +1150,24 @@ function cases.window_shared_owned_editable_attachment()
   second:destroy()
   expect(true, api.nvim_buf_is_valid(shared), "the scratch remains with the caller")
   devon.buf.destroy(shared)
+
+  for _, mode in ipairs({ "float", "split" }) do
+    local owner = devon.win.new(mode, { client = "A", attachment = "owned_editable" })
+    assert(owner:open())
+    local b = owner:bufnr()
+    local editor = devon.win.new("float", { client = "B", bufnr = b, enter = false })
+    local w = assert(editor:open())
+    api.nvim_buf_set_lines(b, 0, -1, true, { "draft" })
+    devon.close_all({ client = "A" })
+    assert(api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == b, mode)
+    assert(vim.bo[b].modifiable)
+    editor:close()
+    assert(not vim.bo[b].modifiable)
+    assert(editor:open() and vim.bo[b].modifiable)
+    expect({ "draft" }, api.nvim_buf_get_lines(b, 0, -1, true), "reopened draft")
+    editor:destroy()
+    assert(not api.nvim_buf_is_valid(b))
+  end
 end
 
 function cases.window_hidden_user_pin_refuses_swap()
@@ -3807,6 +3825,81 @@ function cases.quiet_cmdheight_change()
   end)
 end
 
+function cases.quiet_status_change()
+  with_input(function(ui)
+    ui.resize(80, 21)
+    ui.exec([[
+      local api,d=vim.api,require("devon")
+      vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=1,0,1
+      local host=api.nvim_get_current_win()
+      local popup=d.win.new("float",{enter=false,width=24,height=22,border="none"})
+      local id=assert(popup:open())
+      local buf=api.nvim_win_get_buf(id)
+      vim.bo[buf].modifiable=true
+      api.nvim_buf_set_lines(buf,0,-1,false,vim.fn["repeat"]({"line"},80))
+      vim.bo[buf].modifiable=false
+      api.nvim_win_call(id,function() vim.fn.winrestview({lnum=40,topline=34}) end)
+      local count=0
+      local widget={attach=function() end,detach=function() end,destroy=function() end,
+        on_resize=function() count=count+1 end}
+      local layout=d.layout.new({mode="float",hysteresis=0,
+        panes={{name="main",widget=widget},{name="detail"}}})
+      assert(layout:open())
+      local main=layout:winid("main")
+      local focus,side=main,nil
+      function toggle(route)
+        local function change()
+          if side then api.nvim_win_close(side,true); side=nil
+          else side=api.nvim_open_win(api.nvim_win_get_buf(host),false,{split="right",win=host}) end
+        end
+        if route=="normal" then change(); return end
+        if route=="background" and not side then
+          vim.cmd.tabnew()
+          focus=api.nvim_get_current_win()
+        end
+        vim.o.eventignore="WinResized"
+        api.nvim_create_autocmd("User",{pattern="ChangeSplit",once=true,callback=change})
+        api.nvim_exec_autocmds("User",{pattern="ChangeSplit"})
+      end
+      function placement()
+        local view=api.nvim_win_call(id,vim.fn.winsaveview)
+        assert(view.lnum==40 and view.topline==34 and popup:winid()==id)
+        assert(api.nvim_get_current_win()==focus and layout:winid("main")==main)
+        assert(vim.o.laststatus==1 and vim.o.showtabline==0 and vim.o.cmdheight==1)
+        -- Neovim can defer resizing a background leaf until tab entry.
+        local tab=api.nvim_win_get_tabpage(host)
+        assert((vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1]=="leaf")==(side==nil))
+        if tab==api.nvim_get_current_tabpage() then
+          assert(api.nvim_win_get_height(host)==(side and 19 or 20))
+        end
+        return {api.nvim_win_get_height(id),layout:orientation(),count}
+      end
+    ]])
+    for _, route in ipairs({ "quiet", "normal", "background" }) do
+      for _, open in ipairs({ true, false }) do
+        ui.exec("toggle(...)", route)
+        vim.wait(100)
+        expect(
+          route == "normal" and "" or "WinResized",
+          ui.exec([[
+          local old=vim.o.eventignore
+          vim.o.eventignore=""
+          vim.cmd("redraw!")
+          return old
+        ]]),
+          route
+        )
+        vim.wait(100)
+        local got = ui.exec("return placement()")
+        local height = open and 19 or 20
+        expect({ height, open and "single" or "vertical" }, { got[1], got[2] }, route)
+        ui.exec("for i=1,3 do vim.api.nvim_exec_autocmds('SafeState',{}) end")
+        expect(got, ui.exec("return placement()"), "steady " .. route)
+      end
+    end
+  end)
+end
+
 function cases.layout_background_height()
   with_input(function(ui)
     ui.resize(80, 22)
@@ -4967,7 +5060,15 @@ local function host_redirect(events)
           if route=="read" then read=vim.fn.getcharstr() end
           if route~="stay" and route~="rebind" then api.nvim_set_current_win(reverse and host or pane) end
         end
-        api.nvim_create_autocmd(event,trigger)
+        function arm_redirect()
+          -- Native command-line input can expand a mapped j before reporting
+          -- the preceding a. Rebind before the burst in this control.
+          if event=="CmdlineChanged" and route=="rebind" then
+            vim.keymap.set(mode,"j","NEW",{buffer=true})
+          end
+          api.nvim_create_autocmd(event,trigger)
+        end
+        if event~="CmdlineChanged" then arm_redirect() end
         function finish()
           local landed = reverse or route=="stay" or route=="rebind"
           assert(fired and api.nvim_get_current_win()==(landed and host or pane))
@@ -4982,7 +5083,8 @@ local function host_redirect(events)
         end
       end
     ]])
-    for _, mode in ipairs({ "i", "c" }) do
+    local changed = events[1] == "CmdlineChanged"
+    for _, mode in ipairs(changed and { "c" } or { "i", "c" }) do
       for _, event in ipairs(events) do
         for _, route in ipairs({ "in", "out", "read", "stay", "detach", "rebind" }) do
           ui.exec("prepare(...)", mode, route == "read" and mode or "!", event, route)
@@ -4991,8 +5093,11 @@ local function host_redirect(events)
           vim.wait(30)
           local hit = route == "in" or route == "read"
           local raw = route == "read" and event ~= "ModeChanged" and not event:match("^Recording")
-          ui.input("<F4>" .. (raw and "x" or "") .. (hit and "jk" or "j"))
-          vim.wait(45)
+          if changed then
+            ui.exec("arm_redirect()")
+          end
+          ui.input((changed and "a" or "<F4>") .. (raw and "x" or "") .. (hit and "jk" or "j"))
+          vim.wait(changed and 90 or 45)
           local blocked = ui.rpc("nvim_get_mode").blocking
           if blocked then
             ui.input("<Esc>")
@@ -5003,7 +5108,7 @@ local function host_redirect(events)
             {
               hit and 1 or 0,
               mode == "i" and typed .. "a" or "a",
-              mode == "c" and typed or "",
+              mode == "c" and (changed and "a" or "") .. typed or "",
               route == "read" and "x" or "",
             },
             ui.exec("return {hits,vim.fn.getline(1),vim.fn.getcmdline(),read}"),
@@ -5020,6 +5125,7 @@ end
 
 function cases.actions_host_redirect()
   host_redirect({ "ColorScheme", "VimResized", "WinResized", "DirChanged" })
+  host_redirect({ "CmdlineChanged" })
 end
 
 function cases.actions_buffer_redirect()
@@ -5035,7 +5141,7 @@ function cases.actions_recording_redirect()
 end
 
 function cases.actions_temporary_mode_redirect()
-  host_redirect({ "ModeChanged", "FocusGained", "BufFilePost" })
+  host_redirect({ "ModeChanged", "FocusGained", "FocusLost", "BufFilePost" })
 end
 
 function cases.actions_paired_prefix_order()
@@ -5276,10 +5382,10 @@ end
 
 function cases.actions_sibling_prefix_restore()
   with_input(function(ui)
-    local function run(route, change, short_rebind)
-      local order = ui.exec(
+    local function run(route, change, short_rebind, immediate)
+      ui.exec(
         [[
-        local a,route,change,short_rebind=vim.api,...
+        local a,route,change,short_rebind,immediate=vim.api,...
         vim.o.timeout=false
         a.nvim_set_current_buf(a.nvim_create_buf(false,true))
         local host=a.nvim_get_current_win()
@@ -5297,7 +5403,8 @@ function cases.actions_sibling_prefix_restore()
         bind("c","jk")
         if short_rebind then bind("c","j") end
         local opts={winid=pane,help_key=false}
-        local short,long={mode="!",key="jk",fn=error},{mode="!",key="jkl",fn=error}
+        local short={mode="!",key="jk",fn=error,nowait=immediate}
+        local long={mode="!",key="jkl",fn=error,nowait=immediate}
         local attach=require("devon").actions.attach
         local first,second
         if route=="reverse" or route=="ordered" then
@@ -5308,26 +5415,41 @@ function cases.actions_sibling_prefix_restore()
           first=attach(0,{short,long},opts)
         end
         a.nvim_set_current_win(pane)
-        local key=short_rebind and "jk" or "jkl"
-        if change=="rebuild" then vim.keymap.del("i",key,{buffer=true}) end
-        if change~="none" then bind("!",key) end
-        if route=="switch" then a.nvim_set_current_win(host) end
-        if first then first:detach() end
-        if second then second:detach() end
-        a.nvim_set_current_win(host)
-        a.nvim_win_close(pane,true)
-        local order={}
-        for _,m in ipairs({"i","c"}) do
-          for _,map in ipairs(a.nvim_buf_get_keymap(0,m)) do
-            if map.lhs:sub(1,1)=="j" then table.insert(order,m..":"..map.desc) end
+        function finish_rebind()
+          local key=short_rebind and "jk" or "jkl"
+          if change=="rebuild" then vim.keymap.del("i",key,{buffer=true}) end
+          if change~="none" then bind("!",key) end
+          if route=="switch" then a.nvim_set_current_win(host) end
+          if first then first:detach() end
+          if second then second:detach() end
+          a.nvim_set_current_win(host)
+          a.nvim_win_close(pane,true)
+          local order={}
+          for _,m in ipairs({"i","c"}) do
+            for _,map in ipairs(a.nvim_buf_get_keymap(0,m)) do
+              if map.lhs:sub(1,1)=="j" then table.insert(order,m..":"..map.desc) end
+            end
           end
+          return order
         end
-        return order
       ]],
         route,
         change,
-        short_rebind
+        short_rebind,
+        immediate
       )
+      if route == "visit" then
+        ui.input(short_rebind and "i" or ":")
+        ui.eventually(
+          "enter subscribed mode",
+          [[return {vim.fn.mode()==...}]],
+          short_rebind and "i" or "c"
+        )
+        vim.wait(25)
+        ui.input("<Esc>")
+        ui.eventually("leave subscribed mode", [[return {vim.fn.mode()=="n"}]])
+      end
+      local order = ui.exec("return finish_rebind()")
       ui.input(short_rebind and "i" or ":")
       ui.eventually("enter host mode", [[return {vim.fn.mode()==...}]], short_rebind and "i" or "c")
       local result = {}
@@ -5344,9 +5466,58 @@ function cases.actions_sibling_prefix_restore()
     for _, change in ipairs({ "direct", "rebuild", "none" }) do
       for _, short_rebind in ipairs({ false, true }) do
         local native = run("native", change, short_rebind)
+        expect(native, run("visit", change, short_rebind, true), "after input " .. change)
         for _, route in ipairs({ "batch", "ordered", "reverse", "switch" }) do
           expect(native, run(route, change, short_rebind), route .. " " .. change)
+          expect(native, run(route, change, short_rebind, true), route .. " nowait " .. change)
         end
+      end
+    end
+  end)
+end
+
+function cases.actions_immediate_sibling_input()
+  with_input(function(ui)
+    for _, shared in ipairs({ false, true }) do
+      for _, short_first in ipairs({ true, false }) do
+        ui.exec(
+          [[
+          local a,shared,short_first=vim.api,...
+          vim.o.timeout=false
+          a.nvim_set_current_buf(a.nvim_create_buf(false,true))
+          if shared then vim.cmd.vsplit() end
+          local function bind(mode,key)
+            vim.keymap.set(mode,key,error,{buffer=true,nowait=key~="jkl"})
+          end
+          if short_first then bind("i","jk") end
+          bind("i","jkl")
+          if not short_first then bind("i","jk") end
+          bind("c","j")
+          bind("c","jk")
+          hit=""
+          sub=require("devon").actions.attach(0,{
+            {mode="!",key="jk",nowait=true,fn=function() hit="jk" end},
+            {mode="!",key="jkl",nowait=true,fn=function() hit="jkl" end},
+          },{winid=a.nvim_get_current_win(),help_key=false})
+        ]],
+          shared,
+          short_first
+        )
+        ui.input("i")
+        ui.eventually("enter insert", [[return {vim.fn.mode()=="i"}]])
+        ui.input("jk")
+        vim.wait(45)
+        local waiting = ui.rpc("nvim_get_mode").blocking
+        ui.input("l")
+        ui.eventually("active key", [[return {hit~="",hit}]])
+        expect(
+          { short_first, short_first and "jkl" or "jk" },
+          { waiting, ui.exec("return hit") },
+          "active priority"
+        )
+        ui.input("<Esc>")
+        ui.eventually("leave insert", [[return {vim.fn.mode()=="n"}]])
+        ui.exec("sub:detach(); if ... then vim.cmd.close() end", shared)
       end
     end
   end)

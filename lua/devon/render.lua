@@ -2189,8 +2189,8 @@ function RowEngine:_dispose(participant, restore_raw)
   if participant.set_right_chrome then
     attempt(errors, participant.set_right_chrome, nil)
   end
-  if restore_raw and participant.kind == "raw" then
-    attempt(errors, buf._restore_display, self, participant, token)
+  if participant.kind == "raw" then
+    attempt(errors, buf._restore_display, self, participant, token, restore_raw)
   end
   if
     self.display_holds
@@ -2286,6 +2286,7 @@ function RowEngine:mount(target)
     participant.bufnr = bufnr
     self:_claim(participant, { bufnr = bufnr })
     local token = self.writer_token
+    buf._link_restore(participant)
     if not displays(participant) then
       buf._swap_display_buffer(winid, participant.previous, bufnr)
     end

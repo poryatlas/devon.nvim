@@ -373,7 +373,11 @@ local function keep_frame_changes(tab, frames, temporary)
       local auto_scroll = current.view.lnum == previous.view.lnum
         and (
           (vim.o.splitkeep == "screen" and shift ~= 0 and current.view.topline == first + shift)
-          or (not rows and vim.o.splitkeep == "cursor" and previous.size[1] ~= current.size[1])
+          or (
+            not rows
+            and vim.o.splitkeep == "cursor"
+            and (previous.observed_height or previous.size[1]) ~= current.size[1]
+          )
         )
       if not auto_cursor and not auto_scroll then
         saved.view = current.view
@@ -531,6 +535,18 @@ function testing.with_size(cols, lines, fn, opts)
         local switch = leaving and leaving ~= current and vim.v.option_old ~= vim.v.option_new
         if pages[current] and not switch then
           pages[current].written = true
+          local temporary = pages[current].temporary
+          if temporary and vim.o.splitkeep == "cursor" then
+            -- OptionSet sees the native scroll caused by the new height,
+            -- before the caller can scroll again. Keep the frame sizes
+            -- used for divider and focus comparisons intact.
+            for win, prior in pairs(temporary.views) do
+              local info = vim.fn.getwininfo(win)[1]
+              if info and info.height ~= (prior.observed_height or prior.size[1]) then
+                prior.view.topline, prior.observed_height = info.topline, info.height
+              end
+            end
+          end
         end
       end
     end,

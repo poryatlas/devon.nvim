@@ -575,10 +575,10 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
       return api.nvim_get_option_value("cmdheight", { tab = tab })
     end
   end
-  local height = tab_height()
+  local height, bottom = tab_height(), style._status_rows(tab)
   local pending = guard.coalesce(function()
     row, status = style._tabline_rows(), vim.o.laststatus
-    height = tab_height()
+    height, bottom = tab_height(), style._status_rows(tab)
     local full, recheck = force, measure
     force, measure = false, false
     -- Lost tabs still need the owner's external-close reconciliation.
@@ -619,7 +619,13 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
       if sample then
         sample(ev)
       end
-      if row ~= style._tabline_rows() or status ~= vim.o.laststatus or height ~= tab_height() then
+      -- laststatus=1 can gain or lose a row with no option change.
+      if
+        row ~= style._tabline_rows()
+        or status ~= vim.o.laststatus
+        or height ~= tab_height()
+        or bottom ~= style._status_rows(tab)
+      then
         pending.trigger()
       end
     end,
