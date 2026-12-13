@@ -5624,9 +5624,9 @@ function cases.actions_native_prefix_pending_keys()
         ui.input(mode == "i" and "i" or ":")
         ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
         vim.wait(25)
-        ui.input("<F4>jk")
+        ui.input("<F4>" .. (opts.keys or "jk"))
         local actual = ui.exec("return result()")
-        local prepended = opts.feed and (opts.text or "x") or ""
+        local prepended = opts.text or (opts.feed and "x" or "")
         local text = opts.label and "" or prepended .. (key == "j" and "Hk" or "H")
         local expected = {
           { opts.label and "pane" or "host" },
@@ -5654,6 +5654,10 @@ function cases.actions_native_prefix_pending_keys()
         end
       end
       check("jk", { feed = "im", text = "xyz" })
+      check("jk", { feed = "in", text = "j" })
+      check("jk", { feed = "im", text = "j" })
+      check("j", { feed = "in", text = "j" })
+      check("jk", { keys = "jjk", text = "j" })
       check("j", { label = "test" })
       check("j", { label = "中文" })
       check("j", { label = "一𐀀" }) -- UTF-8 continuation bytes include K_SPECIAL.

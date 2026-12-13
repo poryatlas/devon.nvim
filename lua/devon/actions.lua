@@ -1452,7 +1452,14 @@ local function hold_prefix(mode, conflict, caller)
   if conflict[byte] then
     local key = vim.fn.getcharstr(0, { simplify = false })
     local raw = vim.keycode(key_notation(key))
-    pending_prefix = { key = key, raw = raw, mode = mode, caller = caller, argument = argument }
+    pending_prefix = {
+      key = key,
+      raw = raw,
+      mode = mode,
+      caller = caller,
+      argument = argument,
+      repeated = vim.fn.getchar(1) == byte,
+    }
     api.nvim_feedkeys(raw, "in", false)
   end
   if argument then
@@ -1549,12 +1556,17 @@ local function observe_input(mode)
       -- A command may leave its argument unread or prepend input. Restore
       -- remapping as soon as the held prefix is next, before Neovim batches
       -- it with the preceding insert text.
-      if head and (head.argument == key or (typed == "" and key ~= head.key)) then
-        if not reading_argument(head.caller) and vim.fn.getchar(1) == head.key:byte() then
-          sync_current(true)
-          release_prefix()
+      if head and (head.argument == key or typed == "") then
+        local queued = vim.fn.getchar(1) == head.key:byte()
+        -- A newly doubled prefix can be a prepended copy of the same key.
+        -- An original repeat belongs to the user's mapping sequence.
+        if key ~= head.key or (queued and not head.repeated) then
+          if queued and not reading_argument(head.caller) then
+            sync_current(true)
+            release_prefix()
+          end
+          return
         end
-        return
       end
       pending_prefix = nil
       if head and key == head.key and typed == "" then
