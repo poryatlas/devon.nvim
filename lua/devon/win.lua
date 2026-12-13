@@ -21,6 +21,7 @@ local M = {}
 ---@field _borrowed_bufnr? integer
 ---@field _borrow_token? table
 ---@field _editable_bufnr? integer
+---@field _prompt_reservation? table
 ---@field parked_split? { anchor_win: integer, direction: string, size: integer, tabpage: integer, size_override?: DevonSize }
 ---@field role string
 ---@field client? string
@@ -331,10 +332,20 @@ local function attachment_mode(bufnr, attachment, role, fallback)
 end
 
 local function requested_binding(self, bufnr, opts)
+  local reservation = opts._prompt_reservation
+  if not reservation and bufnr == self._bufnr then
+    reservation = self._prompt_reservation
+  end
+  buf._check_binding(bufnr, reservation)
   local role = opts.role or self.base_role
   local mode =
     attachment_mode(bufnr, opts.attachment, role, bufnr == self._bufnr and self.attachment)
-  return { bufnr = bufnr, attachment = mode, role = mode == "borrowed_readonly" and "code" or role }
+  return {
+    bufnr = bufnr,
+    attachment = mode,
+    role = mode == "borrowed_readonly" and "code" or role,
+    reservation = reservation,
+  }
 end
 
 local function claim_borrow(self, binding)
@@ -384,6 +395,7 @@ end
 
 local function publish_binding(self, binding)
   self._binding = binding
+  self._prompt_reservation = binding.reservation
   self._bufnr, self.attachment, self.role = binding.bufnr, binding.attachment, binding.role
   if not self.layout_managed then
     buf._sync_displays(self, binding.bufnr)
@@ -543,6 +555,30 @@ function Win:_sync_buffer(check_attachment)
     if not record or record.mode ~= "borrowed_readonly" then
       return false
     end
+  elseif not buf._can_bind(actual) then
+    -- The editor already performed this switch before BufEnter. Declining
+    -- a private draft here must not throw from a native event or adopt it.
+    local prior = self._bufnr
+    if api.nvim_buf_is_valid(prior) and buf._can_bind(prior, self._prompt_reservation) then
+      local leaving = self.leaving_options
+      self.swapping = prior
+      local ok, err = pcall(buf._swap_display_buffer, winid, actual, prior)
+      self.swapping = nil
+      if not ok then
+        error(err, 0)
+      end
+      if self:winid() == winid and api.nvim_win_get_buf(winid) == prior then
+        resume_options(self, winid)
+        if leaving and leaving.tick == api.nvim_buf_get_changedtick(prior) then
+          api.nvim_win_call(winid, function()
+            if api.nvim_get_current_buf() == prior then
+              vim.fn.winrestview(leaving.view)
+            end
+          end)
+        end
+      end
+    end
+    return false
   end
   self.leaving_options = nil
   local binding = self._binding
@@ -566,7 +602,7 @@ end
 
 -- Both layouts and standalone floats coalesce the same editor events. A
 -- topology-only notification must not apply an unrelated, silent screen resize.
-function M._watch_geometry(group, tab, relevant, update, sync_enter)
+function M._watch_geometry(group, tab, relevant, update, sync_enter, anchor)
   local force, measure = false, false
   local row, status = style._tabline_rows(), vim.o.laststatus
   local scoped = api.nvim_get_option_info2("cmdheight", {}).scope == "tab"
@@ -576,10 +612,26 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
     end
   end
   local height, bottom = tab_height(), style._status_rows(tab)
+  local anchor_win, anchor_width, anchor_height
+  local function anchor_changed()
+    if not anchor then
+      return false
+    end
+    local id = anchor()
+    if not valid_win(id) or api.nvim_win_get_tabpage(id) ~= tab then
+      id = nil
+    end
+    local width = id and api.nvim_win_get_width(id)
+    local rows = id and api.nvim_win_get_height(id)
+    local changed = id ~= anchor_win or width ~= anchor_width or rows ~= anchor_height
+    anchor_win, anchor_width, anchor_height = id, width, rows
+    return changed
+  end
+  anchor_changed()
   local pending = guard.coalesce(function()
     row, status = style._tabline_rows(), vim.o.laststatus
     height, bottom = tab_height(), style._status_rows(tab)
-    local full, recheck = force, measure
+    local full, recheck = force, anchor_changed() or measure
     force, measure = false, false
     -- Lost tabs still need the owner's external-close reconciliation.
     update(full, recheck)
@@ -611,17 +663,20 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
       { group = group, pattern = "cmdheight", callback = sample }
     )
   end
-  -- A non-nested callback can move a reserved row from bottom to top
-  -- without firing either OptionSet or WinResized. Ignore steady state.
+  -- A non-nested callback can change reserved rows or an anchor's size
+  -- without delivering window events. Ignore steady state.
   api.nvim_create_autocmd("SafeState", {
     group = group,
     callback = function(ev)
       if sample then
         sample(ev)
       end
+      local resized_anchor = anchor_changed()
+      measure = measure or resized_anchor
       -- laststatus=1 can gain or lose a row with no option change.
       if
-        row ~= style._tabline_rows()
+        resized_anchor
+        or row ~= style._tabline_rows()
         or status ~= vim.o.laststatus
         or height ~= tab_height()
         or bottom ~= style._status_rows(tab)
@@ -667,9 +722,13 @@ end
 
 local function watch_float(self, id)
   local tab = api.nvim_win_get_tabpage(id)
+  local function relative_anchor()
+    if self.style.relative == "win" and self.origin then
+      return popup_anchor(self.style, self.origin)
+    end
+  end
   self.resize_update = M._watch_geometry(self.augroup, tab, function(changed)
-    return changed == id
-      or (self.style.relative == "win" and changed == popup_anchor(self.style, self.origin))
+    return changed == id or changed == relative_anchor()
   end, function(force, measure)
     if
       self:winid() ~= id
@@ -714,7 +773,7 @@ local function watch_float(self, id)
       end
       chrome._refresh(self)
     end
-  end, true)
+  end, true, relative_anchor)
 end
 
 -- A host callback can suppress WinClosed. Check again after later User
@@ -823,12 +882,12 @@ local function watch_window(self, winid)
         and not (self.swapping or self.closing or self.leaving_options)
       then
         -- Neovim caches the outgoing buffer's options before BufWinLeave.
+        local view, tick = vim.fn.winsaveview(), api.nvim_buf_get_changedtick(ev.buf)
         local resume_chrome = chrome._suspend_options(winid, self.chrome_owner)
         local options = release_options(self, winid)
-        if resume_chrome or next(options) then
-          self.leaving_options = { options = options, resume_chrome = resume_chrome }
-          self.focus_update.trigger()
-        end
+        self.leaving_options =
+          { options = options, resume_chrome = resume_chrome, view = view, tick = tick }
+        self.focus_update.trigger()
       end
     end,
   })
@@ -1435,6 +1494,8 @@ function M.new(mode, opts)
       self.owned_bufnr = self._bufnr
     else
       self._bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
+      self._prompt_reservation = opts._prompt_reservation
+      buf._check_binding(self._bufnr, self._prompt_reservation)
       attachment = attachment_mode(self._bufnr, attachment, base_role)
       if not self.layout_managed then
         buf._sync_displays(self, self._bufnr)

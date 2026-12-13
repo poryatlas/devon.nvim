@@ -1196,8 +1196,9 @@ end
 local function split_roundtrip(background, routes, opts)
   opts = opts or {}
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  local orientations = opts.horizontal and { false } or opts.width and { true } or { false, true }
   attached.run(function(ui)
-    for _, vertical in ipairs(opts.width and { true } or { false, true }) do
+    for _, vertical in ipairs(orientations) do
       for _, notify in ipairs({ false, true }) do
         for _, route in ipairs(routes) do
           ui.exec(
@@ -1234,6 +1235,7 @@ local function split_roundtrip(background, routes, opts)
             local adjust = route:match("resize$")~=nil
             local throws = route:match("throw$")~=nil
             local redirected = route:match("^event")~=nil
+            local failure = {}
             local function move_divider()
               api.nvim_win_call(other,function()
                 vim.cmd(vertical and "vertical resize 14" or "resize 5")
@@ -1263,8 +1265,22 @@ local function split_roundtrip(background, routes, opts)
             end
             local height = route:match("^height")~=nil
             local scroll = route:match("^height.*scroll$") and 15 or route=="height_repeat" and 19
+            local before = route=="height_before"
+            local between = route:match("^height_between")~=nil
+            local follow_up = route=="height_between_third"
+            local after = route=="height_between_after"
+            local peer_top = vertical and 33 or 37
+            local observed = before and 14 or between and (vertical and 15 or 14)
+            local auto_height = route=="height_repeat_auto" and (vertical and 18 or 11)
+            local divider_steps = ({
+              height_divider_auto={5,4},
+              height_divider_before={"resize",5,4},
+              height_divider_between={5,"resize",4},
+              height_divider_after={5,4,"resize"},
+            })[route]
+            local final_height = auto_height or (height and not follow_up and not divider_steps and 2 or 4)
             local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or height
-            local rows = roomy and 20 or vertical and 3 or 8
+            local rows = divider_steps and 12 or roomy and 20 or vertical and 3 or 8
             local ok,err = pcall(resize,cols,rows,function()
               if background then
                 if route=="stay" or (notify and route:match("^listener")) then return end
@@ -1276,18 +1292,64 @@ local function split_roundtrip(background, routes, opts)
                 api.nvim_set_current_win(other)
                 api.nvim_set_current_win(w)
               end
-              if throws then error("split failure",0)
+              if throws and not height then error("split failure",0)
               elseif route=="nested" then resize(52,12,function() end,{notify=false})
+              elseif divider_steps then
+                assert(view(w)[2]==1 and view(other)[2]==5,route.." temporary split")
+                for _,step in ipairs(divider_steps) do
+                  if step=="resize" then
+                    api.nvim_win_call(other,function() vim.cmd("resize 3") end)
+                    assert(view(other)[2]==3,route.." explicit divider")
+                  else
+                    vim.o.cmdheight=step
+                  end
+                  vim.cmd("redraw!")
+                  if route=="height_divider_auto" then
+                    assert(view(w)[2]==(step==5 and 1 or 2) and view(other)[2]==4,route.." native divider")
+                  end
+                end
               elseif height then
-                if route=="height_repeat" then vim.o.cmdheight=3 end
+                if between or auto_height or route=="height_repeat" then
+                  vim.o.cmdheight=3
+                  if route~="height_repeat" then vim.cmd("redraw!") end
+                end
+                if before or between then
+                  set_view(w,20,15)
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==15,route.." explicit scroll")
+                end
                 if route:match("^height_silent") then vim.cmd("noautocmd set cmdheight=2")
-                else vim.o.cmdheight=2 end
+                else vim.o.cmdheight=auto_height or 2 end
+                if auto_height then
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[2]==1 and actual[3]==20 and actual[4]==20,route.." native clamp")
+                end
+                if observed then
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==observed,route.." after height: "..vim.inspect(actual))
+                end
+                if follow_up then
+                  vim.o.cmdheight=4
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==(vertical and 15 or 16),route.." native scroll")
+                end
+                if after then
+                  assert(view(other)[4]~=peer_top,route.." needs a distinguishable peer scroll")
+                  set_view(w,20,16)
+                  set_view(other,40,peer_top)
+                  assert(view(w)[4]==16 and view(other)[4]==peer_top,route.." final scroll")
+                end
                 if scroll then
                   set_view(w,20,scroll)
                   vim.cmd("redraw!")
                   local actual=view(w)
                   assert(actual[3]==20 and actual[4]==scroll,route.." inside callback")
                 end
+                if throws then error(failure,0) end
               elseif route=="move" then api.nvim_win_set_cursor(other,{60,0})
               elseif route=="scroll" then set_view(other,40,37)
               elseif adjust and not redirected then
@@ -1297,18 +1359,22 @@ local function split_roundtrip(background, routes, opts)
               if background and route~="visit" then api.nvim_set_current_win(host) end
             end,{notify=notify})
             api.nvim_del_autocmd(id)
-            assert(ok~=throws and (ok or tostring(err):find("split failure",1,true)),err)
+            if height and throws then
+              assert(not ok and err==failure,err)
+            else
+              assert(ok~=throws and (ok or tostring(err):find("split failure",1,true)),err)
+            end
             assert(redirects==(redirected and 1 or 0))
             assert(vim.o.splitkeep==(opts.keep or "cursor"))
             assert(vim.deep_equal(events,notify and {{cols,rows},{80,24}} or {}),vim.inspect(events))
             if background then
-              local on_first=route=="visit" or route=="throw"
+              local on_first=route=="visit" or throws
               assert(api.nvim_get_current_win()==(on_first and w or host),route.." focus")
               assert(vim.fn.tabpagenr("#")==(on_first and 2 or 1),route.." previous")
               assert(api.nvim_tabpage_get_win(api.nvim_win_get_tabpage(w))==w,route.." remembered focus")
               api.nvim_set_current_win(w)
             end
-            assert(vim.o.cmdheight==(height and 2 or 4) and api.nvim_get_current_win()==w)
+            assert(vim.o.cmdheight==final_height and api.nvim_get_current_win()==w)
             vim.cmd("redraw!")
             if route=="close" then
               assert(not api.nvim_win_is_valid(other) and #api.nvim_list_wins()==(background and 2 or 1))
@@ -1317,9 +1383,17 @@ local function split_roundtrip(background, routes, opts)
               if route=="move" then
                 expected[2][3],expected[2][4]=60,actual[2][4]
               elseif height then
-                if scroll then expected[1][4]=scroll end
-                if vertical then expected[1][2],expected[2][2]=21,21
-                else expected[1][2]=14 end
+                if scroll or observed then expected[1][4]=after and 16 or scroll or observed end
+                if after then expected[2][4]=peer_top end
+                if final_height==2 then
+                  if vertical then expected[1][2],expected[2][2]=21,21
+                  else expected[1][2]=14 end
+                elseif auto_height then
+                  expected[1][2]=5
+                  if vertical then expected[2][2]=5 end
+                elseif divider_steps and route~="height_divider_auto" then
+                  expected[1][2],expected[2][2]=15,3
+                end
               elseif route=="scroll" then expected[2][4]=37
               elseif adjust then
                 if vertical then expected[1][1],expected[2][1]=65,14
@@ -1386,6 +1460,30 @@ function cases.background_split_roundtrip()
     "height_silent_scroll",
     "close",
   })
+end
+
+function cases.height_split_roundtrip()
+  local routes = {
+    "height_repeat_auto",
+    "height_between",
+    "height_before",
+    "height_between_third",
+    "height_between_after",
+    "height_between_throw",
+  }
+  split_roundtrip(false, routes)
+  split_roundtrip(true, routes)
+end
+
+function cases.height_divider_roundtrip()
+  local routes = {
+    "height_divider_auto",
+    "height_divider_before",
+    "height_divider_between",
+    "height_divider_after",
+  }
+  split_roundtrip(false, routes, { horizontal = true })
+  split_roundtrip(true, routes, { horizontal = true })
 end
 
 function cases.hidden_focus_split_roundtrip()

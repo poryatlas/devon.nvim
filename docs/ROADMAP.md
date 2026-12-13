@@ -69,6 +69,7 @@ The Base UI implementation comprises **18 core modules**, type-only `types.lua`,
 - Ship **Layer 2 Core** (`table`, `tree`, `log`, `prompt`, `confirm`):
   - `table` and `tree` façades over the shared row/column engine (`:mount`, `:get`, `:on`, `:batch`, `:set_state`, per-window `winsaveview()`, responsive column allocation, `format_node` receiving `width` and `icons`).
   - Strip-only bounded streaming `log` (`undolevels = -1` on owned logs, displayed `max_lines` + queued byte + unterminated partial-line caps, ANSI stripping and `\r` overwrite handling, per-window reader protection).
+  - Preserve shared drafts during client cleanup and restore each host window’s view independently. Keep each prompt’s temporary draft private.
   - Float + pane-embeddable `prompt` (`filetype = "devon_prompt"`, commit-request `<CR>` draining same-burst bracketed paste, textlock-safe `on_change`, `i_<C-c>`).
   - Cancel-default `confirm` (`DevonConfirmHandle`, independent `cancel_on` token and optional `bind`). Both modal handles dispatch terminal events after cleanup and eligible focus restoration, before `done(...)`. `DevonConfirmHandle.mark_stale?` is deferred to `v0.2.0`. [Widget contracts](DESIGN.md#layer-2-widgets)
 - Ship **Layer 3** (`init`, `status`, `health`, experimental `testing`):

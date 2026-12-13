@@ -145,6 +145,7 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 
 - **`prompt`** 以浮窗或嵌入式窗格（`opts.pane`）打开，同步返回 `DevonHandle`。设置 `filetype = "devon_prompt"`、`b:devon_role` 和 `b:devon_client`。在 `on_lines` 文本锁（`E565`）外合并去重派发 `TextChangedI`、`TextChanged` 和 `TextChangedP`。预填 `default` 时以 `startinsert!` 置光标于行尾，不触发初始 `on_change`。显式映射 `i_<Esc>`、`n_<Esc>`、`n_q` 和 `i_<C-c>`。
   - 将 `<CR>` 视为提交请求。保持缓冲、焦点与插入态直至待处理输入（含同批括号粘贴）应用完毕。期间忽略重复 `<CR>` 并响应取消或所属窗口销毁，随后读取实时行。按 `join_newlines`（默认 `" "`）拼接且保留空白，作废待发 `on_change`，关闭并恢复有效焦点，再调用一次 `done(val | nil)`。
+  - 浮动和嵌入提示框独占各自的临时草稿。Devon 在接纳绑定前拒绝其他窗口使用该草稿。清理某个客户端时，须保留其他客户端已接纳的普通可编辑草稿及其编辑权。
   - 补全菜单打开时，`<CR>` 只接受或关闭补全，提交须另按一次。嵌入模式只可接管可见的受管展示窗格，暂停其控件、动作和关闭键，成功归还窗格后才能提交。权属变化时保留接替者并取消提交。
 - **`confirm`** 必须指定标题，打开或变更措辞后预选取消。第 1 级允许更新 `title`、`message`、`confirm_label` 和 `cancel_label`，在选项和更新参数中拒绝 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 和 `reason`，即使传入 `false` 或 `0` 也拒绝。组合预览、扩展更新、可选 `mark_stale`、重新生成和延时启用均属 `v0.2.0` 计划。
   - `cancel_on` 与 `bind` 独立生效。成员以 `:render()` 已接受的数据为准，画面尚未更新时也一样。移除 ID 会使所有绑定原目标的请求永久失效，即使随即重建同一 ID。持续在籍的同 ID 更新仍有效。因祖先折叠而隐藏的节点仅在 `cancel_on_hidden = true` 时触发取消。若外部过滤时需要保留弹窗，仅传后端控制的 `cancel_on`。外部来源须同步报告每次失效，合并通知时须在失效当刻撤销本次请求的令牌。

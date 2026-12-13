@@ -69,6 +69,7 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
 - 交付 **Layer 2 核心控件**（`table`、`tree`、`log`、`prompt`、`confirm`）：
   - 基于共享行列引擎的 `table` 与 `tree` 门面（`:mount`、`:get`、`:on`、`:batch`、`:set_state`、每窗口 `winsaveview()`、响应式列分配、向 `format_node` 透传 `width` 与 `icons`）。
   - 纯剥离多维有界流式 `log`（自有日志 `undolevels = -1`，限制显示 `max_lines` + 待刷字节 + 未换行半行长度，剥离 ANSI 并处理 `\r` 覆盖，按窗口保护阅读位置）。
+  - 清理客户端时保护共享草稿，按窗口归还宿主视口。提示框的临时草稿仅供当前提示框使用。
   - 浮窗 + 可嵌入窗格 `prompt`（`filetype = "devon_prompt"`、等待同批括号粘贴应用的提交请求 `<CR>`、文本锁外 `on_change`、`i_<C-c>`）。
   - 默认取消的 `confirm`（`DevonConfirmHandle`、独立生效的 `cancel_on` 令牌与可选 `bind`）。两个模态句柄均在清理和恢复适用的焦点后派发终止事件，再调用 `done(...)`。`DevonConfirmHandle.mark_stale?` 延至 `v0.2.0`。[控件契约](DESIGN.zh-CN.md#layer-2-widgets)
 - 交付 **Layer 3**（`init`、`status`、`health`、实验性 `testing`）：

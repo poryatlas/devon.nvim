@@ -18,8 +18,9 @@ local api = vim.api
 ---@field filetype? string
 ---@field listed? boolean
 ---@field modifiable? boolean
+---@field _prompt_reservation? table
 
----@type table<integer, { record?: BufferOwnership, wipeout: integer, holders?: table<table,boolean> }>
+---@type table<integer, { record?: BufferOwnership, wipeout: integer, holders?: table<table,boolean>, prompt_reservation?: table }>
 local tracked = {}
 local attaching
 local allocating
@@ -68,6 +69,23 @@ end
 local function get_record(bufnr)
   local entry = tracked[bufnr]
   return entry and entry.record
+end
+
+function M._can_bind(bufnr, reservation)
+  local entry = tracked[bufnr]
+  if entry then
+    if not entry.record then
+      return false, "buffer is being destroyed"
+    end
+    if entry.prompt_reservation and not rawequal(entry.prompt_reservation, reservation) then
+      return false, "buffer is reserved for a prompt"
+    end
+  end
+  return true
+end
+
+function M._check_binding(bufnr, reservation)
+  assert(M._can_bind(bufnr, reservation))
 end
 
 local function clone_record(rec)
@@ -243,6 +261,14 @@ function M.create_scratch(opts)
     rec.role = role
     rec.client = client
     mutated_owned = true
+    if opts._prompt_reservation then
+      -- OptionSet, BufFilePost and FileType can expose the buffer to other clients.
+      assert(
+        mode == "owned_editable" and type(opts._prompt_reservation) == "table",
+        "invalid prompt reservation"
+      )
+      tracked[bufnr].prompt_reservation = opts._prompt_reservation
+    end
     -- Managed displays and editable drafts can be shared as early as
     -- BufFilePost. A caller-created scratch still belongs to its caller.
     if opts._owner then
@@ -284,6 +310,7 @@ function M.create_scratch(opts)
         rec.mode = nil
         rec.role = nil
         rec.client = nil
+        tracked[bufnr].prompt_reservation = nil
         if
           created_track
           and not rec.writer_token
@@ -302,6 +329,7 @@ end
 -- Scratch buffers created by widgets, windows and layouts can outlive their first
 -- client. A writer grant alone never transfers ownership of a lent buffer.
 function M._hold_display(bufnr, widget)
+  M._check_binding(bufnr, widget._prompt_reservation)
   local entry = tracked[bufnr]
   local holders = entry and entry.holders
   if not holders then
@@ -429,6 +457,7 @@ end
 ---@return table token
 function M.attach(bufnr, mode, opts)
   bufnr = assert(resolve_bufnr(bufnr), "invalid buffer number")
+  M._check_binding(bufnr)
   assert(not pending_display(bufnr), "cannot acquire a buffer during scratch allocation")
   opts = opts or {}
   local rec = get_record(bufnr)
@@ -495,6 +524,7 @@ end
 ---@param opts? { role?: string, client?: string }
 ---@return table?
 function M._attach_borrow(bufnr, opts)
+  M._check_binding(bufnr)
   local rec = get_record(bufnr)
   if rec and rec.owned then
     return nil
@@ -628,46 +658,36 @@ function M.destroy(bufnr)
     return
   end
   local rec = entry.record
-  local prev_modifiable = vim.bo[bufnr].modifiable
+  local editable = rec.mode == "owned_editable"
+  local prev_modifiable = editable and vim.bo[bufnr].modifiable
 
   -- Hide record before mutating options or deleting so OptionSet/teardown handlers cannot re-enter.
   entry.record = nil
-  if rec.mode == "owned_editable" then
-    local lock_ok, lock_err = pcall(function()
+  local ok, err = pcall(function()
+    if editable then
       vim.bo[bufnr].modifiable = false
-    end)
-    if not lock_ok then
-      if api.nvim_buf_is_valid(bufnr) then
-        entry.record = rec
-      else
-        tracked[bufnr] = nil
-        pcall(api.nvim_del_autocmd, entry.wipeout)
-      end
-      error(lock_err, 0)
     end
-    if not api.nvim_buf_is_valid(bufnr) then
-      tracked[bufnr] = nil
-      pcall(api.nvim_del_autocmd, entry.wipeout)
-      return
-    end
-  end
-  local ok, err = pcall(api.nvim_buf_delete, bufnr, { force = true })
-  if not ok or api.nvim_buf_is_valid(bufnr) then
     if api.nvim_buf_is_valid(bufnr) then
-      entry.record = rec
-      if rec.mode == "owned_editable" then
-        pcall(function()
-          vim.bo[bufnr].modifiable = prev_modifiable
-        end)
-      end
-    else
-      tracked[bufnr] = nil
-      pcall(api.nvim_del_autocmd, entry.wipeout)
+      api.nvim_buf_delete(bufnr, { force = true })
     end
-    error(ok and "failed to delete owned buffer" or err, 0)
+    if api.nvim_buf_is_valid(bufnr) then
+      error("failed to delete owned buffer", 0)
+    end
+  end)
+  if not ok and editable and api.nvim_buf_is_valid(bufnr) then
+    -- Keep new bindings blocked while the rollback can run OptionSet.
+    pcall(function()
+      vim.bo[bufnr].modifiable = prev_modifiable
+    end)
   end
-  tracked[bufnr] = nil
-  pcall(api.nvim_del_autocmd, entry.wipeout)
+  if api.nvim_buf_is_valid(bufnr) then
+    entry.record = rec
+  else
+    untrack(bufnr)
+  end
+  if not ok then
+    error(err, 0)
+  end
 end
 
 ---@param bufnr integer
@@ -810,11 +830,23 @@ function M._inherit_restore(raw)
   end
 end
 
-function M._restore_display(owner, raw, token, restore)
-  while restore do
+local function can_restore(raw)
+  -- Restoration belongs to the latest raw binding of this window. A writer
+  -- elsewhere can keep the same display live while this host gets it back.
+  if mounted[raw.winid] == raw then
+    return true
+  end
+  -- BufWinEnter can retire the predecessor after the native swap has
+  -- returned it to the window, before its successor has left the stack.
+  local successor = raw.successor
+  return successor and successor.restoring and successor.previous == raw.bufnr
+end
+
+function M._restore_display(owner, raw, restore)
+  while restore and can_restore(raw) do
     local previous = raw.previous
     raw.restoring = true
-    local ok, err = pcall(owner._restore_raw, owner, raw, token)
+    local ok, err = pcall(owner._restore_raw, owner, raw)
     raw.restoring = nil
     if not ok then
       owner.pending_restores = owner.pending_restores or {}
@@ -843,8 +875,7 @@ function M._retry_restores(owner)
   local failure
   for _, raw in pairs(pending) do
     if raw.blocked then
-      -- A successor in another window can write without owning this one.
-      local ok, err = pcall(M._restore_display, owner, raw, nil, true)
+      local ok, err = pcall(M._restore_display, owner, raw, true)
       if not ok and not failure then
         failure = { err }
       end

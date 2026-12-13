@@ -1241,6 +1241,10 @@ end
 
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then
+  local lifecycle = dofile(vim.fn.fnamemodify(script, ":h") .. "/helpers/display_lifecycle.lua")
+  lifecycle.attached()
+  lifecycle.raw_matrix()
+  io.stdout:write("attached draft isolation + raw writer handoff PASS\n")
   help_topics()
   session_cleanup()
   io.stdout:write("11 help topics + isolated session reload PASS\n")

@@ -210,7 +210,7 @@ do
   assert(vim.deep_equal(direct, warnings()))
   api.nvim_win_close(id, true)
   assert(#warnings() == 0, "last direct reader closed")
-  local function mixed_readers(route, mode, late)
+  local function mixed_readers(route, mode, late, retry)
     local display
     if mode == "lent_display" then
       display = api.nvim_create_buf(false, false)
@@ -246,8 +246,34 @@ do
       assert(#warnings() == 0, "standalone writer has no visible reader")
     end
     local wide = reader(mixed)
-    narrow = narrow or reader(mixed)
+    if retry then
+      narrow = api.nvim_open_win(0, false, {
+        relative = "editor",
+        row = 5,
+        col = 0,
+        width = 8,
+        height = 3,
+        border = "none",
+      })
+    else
+      narrow = narrow or reader(mixed)
+    end
     api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
+    local redirected
+    if retry then
+      redirected = api.nvim_create_buf(false, true)
+      api.nvim_create_autocmd("BufWinEnter", {
+        buffer = target,
+        once = true,
+        callback = function()
+          api.nvim_win_set_buf(narrow, redirected)
+        end,
+      })
+      local ok, err = pcall(mixed.mount, mixed, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == redirected and api.nvim_win_get_buf(wide) == target)
+      assert(#warnings() == 0, "failed first mount contributes no diagnostics")
+    end
     local panel
     if route == "layout" or route == "raw-first" then
       panel = devon.layout.new({
@@ -263,6 +289,9 @@ do
     end
     if late then
       mixed:set_state("loading", "abcdefgh")
+    end
+    if retry then
+      assert(#direct == 6 and api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... abc>")
     end
     assert(vim.deep_equal(direct, warnings()), "mixed readers")
     if route == "layout" then
@@ -284,9 +313,24 @@ do
     assert(vim.wait(500, function()
       return settled
     end))
-    assert(vim.deep_equal(direct, warnings()), "remaining direct reader after " .. route)
+    local remaining = warnings()
+    assert(
+      vim.deep_equal(direct, remaining),
+      ("remaining direct reader after %s%s: expected %d warnings, got %d"):format(
+        retry and "failed mount, retry, and " or "",
+        route,
+        #direct,
+        #remaining
+      )
+    )
+    if retry then
+      assert(api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... abcdefgh")
+    end
     mixed:set_state("loading", "ABCDEFGH")
     assert(vim.deep_equal(direct, warnings()), "updated direct reader")
+    if retry then
+      assert(api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... ABCDEFGH")
+    end
     if route == "close" then
       api.nvim_win_close(wide, true)
     else
@@ -306,7 +350,12 @@ do
     if display then
       api.nvim_buf_delete(display, { force = true })
     end
+    if redirected then
+      api.nvim_buf_delete(redirected, { force = true })
+    end
   end
+  mixed_readers("close", "lent_display", true, true)
+  mixed_readers("close", "owned_display", true, true)
   for _, route in ipairs({ "close", "replace", "layout", "raw-first" }) do
     for _, late in ipairs({ false, true, "mount-first" }) do
       mixed_readers(route, nil, late)

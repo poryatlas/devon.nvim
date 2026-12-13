@@ -114,6 +114,8 @@ Use the [CI workflow](.github/workflows/ci.yml) and the [reproducible commands](
 
 Use a separate clean checkout for each baseline, trial, candidate, and delivery. Set `DEVON_PHASE=B`, `DEVON_EXPECTED_SHA` from the recorded full commit, and `DEVON_NVIM_ROOT` to the parent of the extracted releases. Check the revision and the full working tree, including untracked files, before and after testing. Within the guide's isolated environment, `NVIM_BIN` selects the current version. Expect 15 results, five per version. Use `DEVON_PHASE=A` for the historical five-version matrix of 24 results.
 
+For shared input, start in each window and test both staying there and switching windows. Compare one input burst with separate keystrokes. For cleanup, reverse the client release order and check text, views and write ownership after a failed attempt and retry.
+
 | Verification layer | Commands and evidence per version |
 | --- | --- |
 | Offline headless and attached UI | Run `sh tests/run.sh` (9/9, `--headless -u NONE -i NONE --noplugin`), including new regressions and ordinary attached input. Check pure loading, queries, formatters and status reads, lazy highlights and ColorScheme registration, all three late theme overrides, render cost, marks, independent views, out-of-order detach, resize, textlock, modal events, bounded logs, literal percentages, and health. Separately run `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua` on all three fixed samples with attached `ui2` and `cmdheight = 0`. |

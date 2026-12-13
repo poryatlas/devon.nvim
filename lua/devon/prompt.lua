@@ -247,13 +247,7 @@ function Prompt:_finish(value, external)
 end
 
 local function ignored(event)
-  local events = vim.o.eventignore
-  -- InsertLeave belongs to the window leaving Insert mode. ModeChanged
-  -- and SafeState are outside window scope, even for eventignorewin=all.
-  if event == "insertleave" then
-    events = events .. "," .. vim.wo.eventignorewin
-  end
-  events = "," .. events:lower() .. ","
+  local events = "," .. vim.o.eventignore:lower() .. ","
   return events:find(",all,", 1, true) or events:find("," .. event .. ",", 1, true)
 end
 
@@ -320,37 +314,45 @@ function Prompt:_begin_finish(value)
         self:_finish(nil)
       end
     end
-    -- A host can suppress ModeChanged. Observe InsertLeave before another
-    -- key in the same batch can re-enter Insert mode. Idle is a fallback.
-    api.nvim_create_autocmd({ "ModeChanged", "InsertLeave", "SafeState" }, {
-      group = self.augroup,
-      callback = function(ev)
-        local mode = ev.event == "ModeChanged" and vim.v.event.new_mode or fn.mode()
-        if mode:sub(1, 1) == "i" then
-          return
-        end
+    -- Observe the first exit, even when the next key will re-enter Insert.
+    -- InsertLeavePre can still change either event mask after stopinsert.
+    local function exited()
+      if self.exit_observer then
+        vim.on_key(nil, self.exit_observer)
+        self.exit_observer = nil
         vim.schedule(resume)
-        return true
-      end,
+      end
+    end
+    -- Even ModeChanged can describe :normal inside a nested InsertLeavePre.
+    -- Never hand the host back to a callback still editing this draft.
+    local function left_insert()
+      return fn.state("x") == "" and fn.mode():sub(1, 1) ~= "i"
+    end
+    local function observe_exit()
+      if self.exit_observer and left_insert() then
+        exited()
+      end
+    end
+    self.exit_observer = vim.on_key(observe_exit)
+    -- A host can drain typeahead with getchar() inside a nested wait.
+    -- Sample outside the event, after its last handler has released the draft.
+    api.nvim_create_autocmd({ "InsertLeave", "SafeState" }, {
+      group = self.augroup,
+      callback = vim.schedule_wrap(observe_exit),
     })
-    local no_leave = ignored("modechanged") and ignored("insertleave")
-    if no_leave then
-      -- The next Normal key can itself start Insert mode. Observe the
-      -- intervening exit before the key executes, without consuming it.
-      self.exit_observer = vim.on_key(function()
-        if fn.mode():sub(1, 1) ~= "i" then
-          vim.on_key(nil, self.exit_observer)
-          self.exit_observer = nil
-          vim.schedule(resume)
-        end
-      end)
-    end
     vim.cmd.stopinsert()
-    if no_leave and ignored("safestate") and fn.state("m") == "" then
-      -- A nested wait can drain timers before stopinsert takes effect.
-      -- Wake the existing exit observer once input processing resumes.
-      api.nvim_feedkeys(vim.keycode("<Ignore>"), "n", false)
-    end
+    vim.schedule(function()
+      if not self.exit_observer then
+        return
+      end
+      if left_insert() then
+        exited()
+      elseif fn.state("m") == "" then
+        -- A nested wait ran this check before the input loop resumed.
+        -- Only then supply a wake-up for a fully suppressed, idle exit.
+        api.nvim_feedkeys(vim.keycode("<Ignore>"), "n", false)
+      end
+    end)
     return
   end
   if leaving_prompt then
@@ -659,7 +661,10 @@ function M.open(opts, done)
   end
 
   local function create_buffer()
+    -- Only the prompt's window or pane lease may accept this temporary draft.
+    local reservation = {}
     local bufnr = buf.create_scratch({
+      _prompt_reservation = reservation,
       role = "prompt",
       filetype = "devon_prompt",
       attachment = "owned_editable",
@@ -669,7 +674,7 @@ function M.open(opts, done)
     self.bufnr = bufnr
     local seed = vim.split(opts.default or "", "\n", { plain = true })
     api.nvim_buf_set_lines(bufnr, 0, -1, true, seed)
-    return bufnr
+    return bufnr, reservation
   end
 
   local ok, err = pcall(function()
@@ -692,7 +697,7 @@ function M.open(opts, done)
         self:_set_title(opts.title)
       end
     else
-      win_opts.bufnr = create_buffer()
+      win_opts.bufnr, win_opts._prompt_reservation = create_buffer()
       win_opts.attachment = "owned_editable"
       win_opts.on_close = function(focused)
         self.native_focus = focused

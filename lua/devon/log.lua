@@ -850,7 +850,7 @@ function Log:bufnr()
 end
 
 -- Preserve the caller's buffer even if it would normally be wiped when hidden.
-function Log:_restore_raw(raw, token)
+function Log:_restore_raw(raw)
   if not shows(raw.winid, raw.bufnr) or not api.nvim_buf_is_valid(raw.previous) then
     return
   end
@@ -858,10 +858,6 @@ function Log:_restore_raw(raw, token)
     if ctx.winid == raw.winid then
       return
     end
-  end
-  local record = buf.record(raw.bufnr)
-  if token and record and record.writer_token and not rawequal(record.writer_token, token) then
-    return
   end
   if raw.previous ~= raw.bufnr then
     buf._swap_display_buffer(raw.winid, raw.bufnr, raw.previous)
@@ -887,6 +883,7 @@ function Log:_detach(ctx, restore)
   end
   self.contexts[ctx] = nil
   local errors, token = {}, self.writer
+  local prior = entry.prior
   if entry.raw then
     for _, id in ipairs(entry.raw.autocmds) do
       pcall(api.nvim_del_autocmd, id)
@@ -896,10 +893,25 @@ function Log:_detach(ctx, restore)
     end
   end
   if not next(self.contexts) then
-    if entry.prior_writer and entry.prior_writer == token and not self.state.destroyed then
+    if
+      prior
+      and prior.bufnr == self.state.bufnr
+      and token
+      and not live_grant(self.state.bufnr, self.ns, token)
+    then
+      prior.revoked = true
+    end
+    if
+      prior
+      and not prior.revoked
+      and prior.writer
+      and rawequal(prior.writer, token)
+      and not self.state.destroyed
+    then
       self.standalone = true
     elseif
-      not restore
+      not prior
+      and not restore
       and not ctx._replacing_widget
       and not self.state.destroyed
       and token
@@ -920,7 +932,7 @@ function Log:_detach(ctx, restore)
     attempt(errors, entry.unsubscribe)
   end
   if entry.raw then
-    attempt(errors, buf._restore_display, self, entry.raw, token, restore)
+    attempt(errors, buf._restore_display, self, entry.raw, restore)
   end
   if
     self.display_holds
@@ -937,13 +949,19 @@ function Log:_detach(ctx, restore)
 end
 
 local function prior_claim(self)
+  local bufnr = self.state.bufnr
+  local writer = self.standalone and self.writer
+  -- An expired writer cannot resume as an unclaimed standalone reader.
+  local revoked = writer and not live_grant(bufnr, self.ns, writer)
   return {
-    bufnr = self.state.bufnr,
+    bufnr = bufnr,
     attachment = self.state.attachment,
     standalone = self.standalone,
     scratch = self.scratch,
     registered = self.registry_id,
-    writer = self.standalone and self.writer,
+    writer = not revoked and writer or nil,
+    revoked = revoked,
+    reader_bufnr = self.reader_bufnr,
   }
 end
 
@@ -952,7 +970,8 @@ local function rollback_claim(self, prior)
     return
   end
   -- A failed implicit mount must not redirect subsequent standalone output.
-  self.standalone = prior.standalone
+  self.standalone = prior.standalone and not prior.revoked
+  self.reader_bufnr = self.standalone and prior.reader_bufnr or nil
   if self.state.bufnr ~= prior.bufnr then
     self.projection, self.ready_views = nil, {}
   end
@@ -962,7 +981,7 @@ local function rollback_claim(self, prior)
     buf._release_display(self.scratch, self)
     self.scratch = prior.scratch
   end
-  if prior.writer and not self.writer and self:_attachment_for(prior) then
+  if self.standalone and prior.writer and not self.writer and self:_attachment_for(prior) then
     self:_claim(prior)
     if self.has_content then
       self:_request_paint()
@@ -981,7 +1000,7 @@ function Log:attach(ctx)
     return self:on_resize(ctx)
   end
   local prior = prior_claim(self)
-  local entry = { prior_writer = prior.writer }
+  local entry = { prior = prior }
   self:_claim(ctx)
   self.contexts[ctx], self.standalone = entry, false
   local ok, err = pcall(function()
@@ -1004,7 +1023,7 @@ function Log:attach(ctx)
     pcall(rollback_claim, self, prior)
     error(err, 0)
   end
-  entry.prior_writer = nil
+  entry.prior = nil
   if self.contexts[ctx] ~= entry then
     rollback_claim(self, prior)
   end
@@ -1078,7 +1097,8 @@ function Log:mount(target)
       mounting = true,
     }
     self:_claim(ctx)
-    self.contexts[ctx], self.standalone = { raw = raw }, false
+    local entry = { raw = raw, prior = prior }
+    self.contexts[ctx], self.standalone = entry, false
     local token = self.writer
     buf._link_restore(raw)
     if previous ~= bufnr then
@@ -1099,6 +1119,7 @@ function Log:mount(target)
       self:_detach(ctx, false)
     end)
     buf._inherit_restore(raw)
+    entry.prior = nil
     if self.has_content then
       self:_request_paint()
     end

@@ -32,6 +32,7 @@ local M = {}
 
 ---@class DevonActionEntry
 ---@field winid integer
+---@field sequence integer
 ---@field active? fun(): boolean
 ---@field source? DevonSelectionSource
 ---@field pane? string
@@ -56,6 +57,7 @@ local M = {}
 ---@field before_split? table<string, boolean>
 ---@field original_mask? integer Native modes before the first dispatcher split this key.
 ---@field order? table Shared only until the first dispatcher is restored.
+---@field input_order? table Native prefix positions retained while input changes dispatcher order.
 ---@field remap? integer Modes the host replaced together during this activation.
 ---@field alias? { key: string, saved?: table, primary?: table }
 ---@field mode string
@@ -70,9 +72,11 @@ local M = {}
 ---@type table<integer, table<string, table<string, ActionSlot>>>
 local slots = {}
 local wipeouts = {}
-local focus_watcher
+local focus_watcher, key_watcher
 local synced_win, synced_buf
 local dispatchers, next_generation = {}, 0
+local next_entry = 0
+local input_key, replaying_key
 
 -- Expand combined native modes so overlapping bindings share the same slots.
 local combined_modes = { [""] = { "n", "x", "s", "o" }, v = { "x", "s" }, ["!"] = { "i", "c" } }
@@ -340,6 +344,8 @@ local function arrange_separate_modes(active, keys, maps, head, family, count)
   end
   -- Interleave immediate insert/command keys only while neither mode is
   -- reading. prepare_input restores their active priority before input.
+  local _, first = next(active)
+  local prior = first.input_order
   if immediate and (family ~= "!" or vim.fn.mode(1) ~= "n") then
     return
   end
@@ -382,24 +388,22 @@ local function arrange_separate_modes(active, keys, maps, head, family, count)
   end
   -- Temporary input guards split and promote mappings. Reuse the positions
   -- from before input only if every live slot belongs to that same group.
-  local _, first = next(active)
-  local prior = first.idle_hosts
   for _, s in pairs(active) do
     if not live[s] then
       return
     end
-    if s.idle_hosts ~= prior then
+    if s.input_order ~= prior then
       prior = nil
     end
   end
   if prior then
-    group.hosts = prior
+    group.hosts, group.rank = prior.hosts, prior.rank
     for _, s in pairs(active) do
-      group.rank[s], s.idle_hosts, s.idle_rank = s.idle_rank, nil, nil
+      s.input_order = nil
     end
   end
   -- Keep a fixed order of keys inside each interleaved row.
-  for lhs, peers in pairs(keys) do
+  for lhs, peers in vim.spairs(keys) do
     peers.before = #sequence
     sequence[#sequence + 1] = lhs
     table.sort(peers, function(a, b)
@@ -624,9 +628,37 @@ local function sibling_priority(maps, index, ahead, active)
   end
 end
 
+local function input_replacement_rank(group, maps, key, index)
+  local start, stop = 1, #group.positions + 1
+  for i, map in ipairs(maps) do
+    local pos = group.positions[group.active[map.callback]]
+    if pos then
+      if i < index then
+        start = math.max(start, pos + 1)
+      elseif i > index then
+        stop = math.min(stop, pos)
+      end
+    end
+  end
+  local rank
+  for i = start, #group.positions do
+    local s = group.positions[i]
+    if s.lhs == key then
+      if i >= stop and not rank then
+        return
+      end
+      -- The first surviving proxy can differ from the first native
+      -- definition. A widened bind reuses the earliest original position
+      -- of the modes it replaces.
+      rank = math.min(rank or math.huge, group.rank[s] or math.huge)
+    end
+  end
+  return rank == math.huge and 0 or rank
+end
+
 local function restore_separate_modes(group, maps)
   local higher, changed, rank, other = {}, nil, nil, 0
-  for _, map in ipairs(maps) do
+  for i, map in ipairs(maps) do
     if group.active[map.callback] then
       other = other + 1
     elseif group.keys[map.lhsraw] then
@@ -634,13 +666,17 @@ local function restore_separate_modes(group, maps)
         return
       end
       changed = map.lhsraw
-      local peers = group.keys[changed]
-      -- Removing the changed key leaves count - 1 slots per row.
-      local row = (other - peers.before) / (group.count - 1) + 1
-      if not peers[row] then
+      if group.positions then
+        rank = input_replacement_rank(group, maps, changed, i)
+      else
+        local peers = group.keys[changed]
+        -- Removing the changed key leaves count - 1 slots per row.
+        local row = (other - peers.before) / (group.count - 1) + 1
+        rank = peers[row] and (group.rank[peers[row]] or 0)
+      end
+      if rank == nil then
         return
       end
-      rank = group.rank[peers[row]] or 0
     elseif group.hosts[map.mode] and group.hosts[map.mode][map.lhsraw] then
       higher[#higher + 1] = map
     end
@@ -839,9 +875,38 @@ local function suspend(bufnr, mode, slot)
   synced_win, synced_buf = nil, nil
 end
 
+local sync_current
+
+local function input_mode(mode)
+  mode = mode or vim.fn.mode(1)
+  return (mode == "R" or mode == "Rv") and "i" or mode
+end
+
+-- A prefix resolved by Neovim belongs to the input stream, even if a
+-- callback hands back the mapping before the resulting command executes.
+-- Reconcile the receiving window, then return the prefix to native lookup.
+local function replay_input_key(generation)
+  local key = input_key
+  if not key or key.generation ~= generation then
+    return
+  end
+  input_key = nil
+  if input_mode() ~= key.mode then
+    return
+  end
+  sync_current()
+  key.bufnr = api.nvim_get_current_buf()
+  local groups = slots[key.bufnr]
+  replaying_key = groups and groups[key.mode] and key or nil
+  api.nvim_feedkeys(key.lhs, "im", false)
+end
+
 -- <expr> runs under textlock. Return a command for a live subscription
 -- and re-check ownership outside textlock before any user code can run.
-function M._dispatch(generation)
+function M._dispatch(generation, prefix)
+  if prefix then
+    return replay_input_key(generation)
+  end
   local slot = dispatchers[generation]
   if not slot then
     return
@@ -909,8 +974,7 @@ local ignore = api.nvim_replace_termcodes("<Ignore>", true, true, true)
 -- Expr callbacks receive escaped lhs bytes, but Neovim escapes the UTF-8
 -- continuation byte 0x80 itself when accepting the returned expression.
 local escaped = api.nvim_replace_termcodes("\128", true, true, true)
-local sync_current
-local function activate(bufnr, mode, slot)
+local function activate(bufnr, mode, slot, original_maps)
   if slot.generation or slot.ownership.replaced then
     return
   end
@@ -938,7 +1002,7 @@ local function activate(bufnr, mode, slot)
   local saved = slot.saved_primary or slot.ownership.saved
   if saved then
     slot.before_split = {}
-    for _, map in ipairs(api.nvim_buf_get_keymap(bufnr, mode)) do
+    for _, map in ipairs(original_maps or api.nvim_buf_get_keymap(bufnr, mode)) do
       if map.lhsraw == saved.lhsraw or map.lhsrawalt == saved.lhsraw then
         break
       end
@@ -958,16 +1022,40 @@ local function activate(bufnr, mode, slot)
   slot.generation = generation
   dispatchers[generation] = slot
   local command = api.nvim_replace_termcodes(
-    ("<Cmd>lua require('devon.actions')._dispatch(%d)<CR>"):format(generation),
+    ("<Cmd>lua require('devon.actions')._dispatch(%d%s)<CR>"):format(
+      generation,
+      slot.gate and ", true" or ""
+    ),
     true,
     true,
     true
   )
   slot.dispatcher = function()
-    local winid = api.nvim_get_current_win()
-    local entry = subscriber(slot, winid)
     if generation ~= slot.generation or api.nvim_get_current_buf() ~= bufnr then
       return ignore
+    end
+    if slot.gate then
+      input_key = {
+        generation = generation,
+        mode = mode,
+        lhs = slot.lhs,
+        sequence = next_entry,
+      }
+      return command
+    end
+    local winid = api.nvim_get_current_win()
+    local entry = subscriber(slot, winid)
+    local replay = replaying_key
+    if
+      replay
+      and replay.mode == mode
+      and replay.bufnr == bufnr
+      and vim.startswith(slot.lhs, replay.lhs)
+    then
+      replaying_key = nil
+      if entry and entry.sequence > replay.sequence then
+        return ignore
+      end
     end
     if not entry then
       -- Non-nested redirects can skip WinEnter entirely. Release first, then
@@ -982,11 +1070,7 @@ local function activate(bufnr, mode, slot)
           replay = local_mapping(slot.key, mode).lhsraw
         end
       end
-      if slot.gate then
-        sync_current()
-      else
-        suspend(bufnr, mode, slot)
-      end
+      suspend(bufnr, mode, slot)
       return ignore .. replay:gsub(escaped, "\128")
     end
     -- Only the physical keys still paired when this input arrived belong
@@ -1029,13 +1113,100 @@ end
 
 local input_guards = {}
 
+local function input_positions(group, maps)
+  local positions = {}
+  for _, map in ipairs(maps) do
+    local slot = group.active[map.callback]
+    if slot then
+      positions[#positions + 1] = slot
+      positions[slot] = #positions
+    end
+  end
+  return positions
+end
+
+-- Place an inactive mode's native marker before its synthetic sibling,
+-- with another inactive key between them. A wider rebind then exposes
+-- which one Neovim reused, and the receiving mode keeps its lookup order.
+local function separate_input_markers(group, maps, groups)
+  local mode = input_mode()
+  if mode ~= "i" and mode ~= "c" then
+    return
+  end
+  local native, others, moved = {}, {}, false
+  for _, map in ipairs(maps) do
+    local slot = group.active[map.callback]
+    if slot and slot.mode ~= mode then
+      local peer = groups[mode] and groups[mode][slot.lhs]
+      if peer and group.rank[slot] and not group.rank[peer] then
+        native[#native + 1] = map
+        local position, sibling = group.positions[slot], group.positions[peer]
+        moved = moved or (sibling and sibling <= position + 1)
+      else
+        others[#others + 1] = map
+      end
+    end
+  end
+  if moved and #others > 0 then
+    for i = #others, 1, -1 do
+      vim.fn.mapset(others[i].mode, false, others[i])
+    end
+    for i = #native, 1, -1 do
+      vim.fn.mapset(native[i].mode, false, native[i])
+    end
+    return true
+  end
+end
+
+local function remember_input_positions(bufnr, groups)
+  local placements
+  for _, slot in pairs(groups.i or {}) do
+    if slot.input_order and slot.generation then
+      placements = placements or {}
+      local prior = slot.input_order
+      if not placements[prior] then
+        local group = { family = "!", keys = prior.keys, hosts = prior.hosts, rank = prior.rank }
+        group.active = {}
+        group.count = 0
+        placements[prior] = group
+        for _, peers in pairs(group.keys) do
+          for _, s in ipairs(peers) do
+            if s.generation and s.input_order == prior then
+              group.active[s.dispatcher] = s
+              group.count = group.count + 1
+            end
+          end
+        end
+      end
+    end
+  end
+  if not placements then
+    return
+  end
+  local maps = api.nvim_buf_get_keymap(bufnr, "!")
+  for _, group in pairs(placements) do
+    group.positions = input_positions(group, maps)
+    -- Once a host replacement is visible, only the placement from
+    -- before that edit can identify the dispatcher it replaced.
+    if #group.positions == group.count then
+      if separate_input_markers(group, maps, groups) then
+        maps = api.nvim_buf_get_keymap(bufnr, "!")
+        group.positions = input_positions(group, maps)
+      end
+      for _, slot in ipairs(group.positions) do
+        slot.order = group
+      end
+    end
+  end
+end
+
 local function disarm(bufnr)
   local pending = input_guards[bufnr]
   if not pending then
     return
   end
   input_guards[bufnr] = nil
-  for _, slot in pairs(pending.guards) do
+  for _, slot in ipairs(pending.guards) do
     if current_buffer(bufnr) then
       suspend(bufnr, slot.mode, slot)
     else
@@ -1062,7 +1233,7 @@ sync_current = function(check_focus)
     for _, mode in ipairs(mode_order) do
       local group = groups[mode]
       if group then
-        for _, slot in pairs(group) do
+        for _, slot in vim.spairs(group) do
           if subscriber(slot, winid) then
             activate(bufnr, mode, slot)
           else
@@ -1071,6 +1242,7 @@ sync_current = function(check_focus)
         end
       end
     end
+    remember_input_positions(bufnr, groups)
   end
   synced_win, synced_buf = winid, bufnr
 end
@@ -1117,25 +1289,22 @@ end
 -- A subsequent non-nested autocmd can move the focus without WinEnter.
 -- Avoid reserving another window's multi-key mapping while the host may
 -- still read raw input. Resolve ownership only when a prefix is pressed.
-local function prepare_input(outer_mode)
+local function prepare_input(outer_mode, bridge)
   local bufnr = api.nvim_get_current_buf()
   local groups = slots[bufnr]
   if not groups or not current_buffer(bufnr) then
     return
   end
-  local mode = outer_mode or vim.fn.mode(1)
-  if mode == "R" or mode == "Rv" then
-    mode = "i"
-  end
+  local mode = input_mode(outer_mode)
   if (mode ~= "i" and mode ~= "c") or not groups[mode] then
     return
   end
   local shared = #vim.fn.win_findbuf(bufnr) >= 2
-  for _, slot in pairs(groups[mode]) do
+  for _, slot in vim.spairs(groups[mode]) do
     local order = slot.order
-    if order and order.immediate and not slot.idle_hosts then
+    if not bridge and order and order.immediate and not slot.input_order then
       for _, peer in pairs(order.active) do
-        peer.idle_hosts, peer.idle_rank = order.hosts, order.rank[peer]
+        peer.input_order = order
       end
       -- A single window needs no prefix guards. Restore active priority
       -- here, as the shared-window path below does when arming its keys.
@@ -1150,15 +1319,16 @@ local function prepare_input(outer_mode)
   if not shared then
     return
   end
-  if input_guards[bufnr] and input_guards[bufnr].mode == mode then
+  local previous = input_guards[bufnr]
+  if previous and previous.mode == mode and (bridge or not previous.bridge) then
     return true
   end
   disarm(bufnr)
-  local pending = { mode = mode, guards = {} }
-  input_guards[bufnr] = pending
-  local function arm(key)
+  local pending = { mode = mode, guards = {}, bridge = bridge }
+  local planned = {}
+  local function plan(key)
     local lhs = api.nvim_replace_termcodes(key, true, true, true)
-    if pending.guards[lhs] then
+    if planned[lhs] then
       return
     end
     local gate = {
@@ -1170,31 +1340,113 @@ local function prepare_input(outer_mode)
       subscribers = {},
       gate = true,
     }
-    pending.guards[lhs] = gate
+    planned[lhs] = true
+    pending.guards[#pending.guards + 1] = gate
     remember(gate, mode)
-    activate(bufnr, mode, gate)
   end
-  for _, slot in pairs(groups[mode]) do
-    suspend(bufnr, slot.mode, slot)
-  end
-  for _, slot in pairs(groups[mode]) do
-    if not slot.ownership.replaced then
-      -- An existing longer binding may outrank our single-key guard.
-      local prefix = guard_prefix(bufnr, mode, slot.key)
-      local short = local_mapping(prefix, mode)
-      if (not short or short.nowait ~= 1) and vim.fn.maparg(slot.key, mode, false, true).lhs then
-        arm(slot.key)
-      end
-      arm(prefix)
+  if not bridge then
+    for _, slot in vim.spairs(groups[mode]) do
+      suspend(bufnr, mode, slot)
     end
   end
-  synced_win, synced_buf = nil, nil
-  return true
+  for _, slot in vim.spairs(groups[mode]) do
+    if not slot.ownership.replaced then
+      if bridge then
+        local prefix = first_key(slot.key)
+        if not vim.fn.maparg(prefix, mode, false, true).lhs then
+          plan(prefix)
+        end
+      else
+        -- An existing longer binding may outrank our single-key guard.
+        local prefix = guard_prefix(bufnr, mode, slot.key)
+        if vim.fn.maparg(slot.key, mode, false, true).lhs then
+          plan(slot.key)
+        end
+        plan(prefix)
+      end
+    end
+  end
+  local original_maps = not bridge and api.nvim_buf_get_keymap(bufnr, mode) or nil
+  for _, gate in ipairs(pending.guards) do
+    activate(bufnr, mode, gate, original_maps)
+  end
+  -- Borrowed prefix maps share the same native snapshot. mapset puts
+  -- restored definitions first, so release from lowest priority upward.
+  if original_maps then
+    local rank = {}
+    for i, map in ipairs(original_maps) do
+      rank[map.lhsraw] = i
+    end
+    table.sort(pending.guards, function(a, b)
+      local left = a.saved_primary or a.ownership.saved
+      local right = b.saved_primary or b.ownership.saved
+      return (left and rank[left.lhsraw] or math.huge) > (right and rank[right.lhsraw] or math.huge)
+    end)
+  end
+  if next(pending.guards) or not bridge then
+    input_guards[bufnr] = pending
+    synced_win, synced_buf = nil, nil
+    return true
+  end
+end
+
+local function stop_observing_input()
+  if key_watcher then
+    vim.on_key(nil, key_watcher)
+    key_watcher = nil
+  end
+end
+
+local cmdline_edits = {
+  [vim.keycode("<BS>")] = true,
+  [vim.keycode("<Del>")] = true,
+  [vim.keycode("<kDel>")] = true,
+  [vim.keycode("<S-Insert>")] = true,
+}
+
+local function observe_input(mode)
+  local bufnr = api.nvim_get_current_buf()
+  local groups = slots[bufnr]
+  mode = input_mode(mode)
+  if
+    (mode ~= "i" and mode ~= "c")
+    or not groups
+    or not groups[mode]
+    or #vim.fn.win_findbuf(bufnr) < 2
+  then
+    stop_observing_input()
+  elseif not key_watcher then
+    key_watcher = vim.on_key(function(key, typed)
+      if input_key then
+        return
+      end
+      -- A replay that reached a native key never entered an action
+      -- dispatcher. Its subscription cutoff ends with that native key.
+      replaying_key = nil
+      local current = input_mode()
+      -- A command-line character may trigger host code before the next
+      -- mapping executes, but after its lhs or Lua reference was resolved.
+      if
+        current == "c"
+        and (key == typed or key:byte() ~= 0x80 or cmdline_edits[key])
+        and vim.fn.exists("#CmdlineChanged") == 1
+      then
+        prepare_input(current)
+      elseif (current == "i" or current == "c") and key ~= typed then
+        -- A host mapping can redirect without nested enter events. Cover
+        -- unclaimed prefixes, leaving the host's existing maps callable.
+        prepare_input(current, true)
+      end
+    end)
+  end
 end
 
 local function rearm(bufnr)
-  if api.nvim_get_current_buf() == bufnr and vim.fn.state("x") ~= "" then
-    prepare_input()
+  if api.nvim_get_current_buf() == bufnr then
+    observe_input(input_mode())
+    if vim.fn.state("x") ~= "" then
+      prepare_input()
+    end
   end
 end
 
@@ -1217,6 +1469,7 @@ local function clear_slots(bufnr)
     focus_watcher = nil
     synced_win, synced_buf = nil, nil
   end
+  observe_input(input_mode())
 end
 
 -- A non-nested close or wipe can omit both lifecycle callbacks. Validate
@@ -1250,12 +1503,12 @@ local function resume_idle_order()
   end
   local synced = false
   for _, slot in pairs(groups.i) do
-    if slot.idle_hosts then
+    if slot.input_order then
       if not synced then
         sync_current()
         synced = true
       end
-      if slot.idle_hosts and slot.generation then
+      if slot.input_order and slot.generation then
         arrange_dispatchers(slot)
       end
     end
@@ -1265,7 +1518,7 @@ local function resume_idle_order()
   end
   for _, mode in ipairs({ "i", "c" }) do
     for _, slot in pairs(groups[mode] or {}) do
-      slot.idle_hosts, slot.idle_rank = nil, nil
+      slot.input_order = nil
     end
   end
 end
@@ -1275,13 +1528,19 @@ local function watch_focus()
     return
   end
   local pending = false
-  local input_mode = vim.fn.mode(1)
+  local outer_mode = vim.fn.mode(1)
   local events = {
     "WinEnter",
     "BufEnter",
     "BufAdd",
     "BufNew",
     "BufFilePost",
+    -- These can redirect a running input mapping while the host still owns
+    -- a conflicting prefix. Protect that prefix at the event boundary.
+    "BufReadPost",
+    "BufWritePost",
+    "CmdUndefined",
+    "VimResume",
     "FocusGained",
     "FocusLost",
     "QuickFixCmdPost",
@@ -1289,7 +1548,6 @@ local function watch_focus()
     "RecordingEnter",
     "RecordingLeave",
     "InsertLeave",
-    "CmdlineChanged",
     "CmdlineLeave",
     "BufUnload",
     "BufDelete",
@@ -1313,7 +1571,9 @@ local function watch_focus()
       -- :normal inside an input mapping temporarily reports Normal mode
       -- (even for ModeChanged), but doesn't leave the outer input session.
       if name == "InsertLeave" or name == "CmdlineLeave" then
-        input_mode = nil
+        outer_mode = nil
+        input_key, replaying_key = nil, nil
+        stop_observing_input()
         return
       end
       if name == "ModeChanged" or name == "SafeState" then
@@ -1322,11 +1582,13 @@ local function watch_focus()
           resume_idle_order()
         end
         if name == "SafeState" or mode == "i" or mode == "c" or mode == "R" or mode == "Rv" then
-          input_mode = mode
+          outer_mode = mode
+          observe_input(outer_mode)
         end
       end
       if name == "SafeState" then
         prune_subscriptions()
+        replaying_key = nil
       end
       -- A non-nested redirect may skip both enter events. CursorMoved also
       -- runs between a user mapping and the next key of the same input burst.
@@ -1336,7 +1598,8 @@ local function watch_focus()
       end
       if name == "WinEnter" or name == "BufEnter" then
         sync_current()
-      elseif not prepare_input(input_mode) and name ~= "User" and name ~= "WinClosed" then
+        observe_input(outer_mode)
+      elseif not prepare_input(outer_mode) and name ~= "User" and name ~= "WinClosed" then
         -- Even an unrelated buffer, UI or directory change can redirect the
         -- remaining input. Only User and WinClosed always need a late check.
         return
@@ -1591,8 +1854,10 @@ function M.attach(bufnr, specs, opts)
     end
   end
 
+  next_entry = next_entry + 1
   local entry = {
     winid = sub_key,
+    sequence = next_entry,
     active = opts._active,
     source = opts.source,
     pane = opts.pane,

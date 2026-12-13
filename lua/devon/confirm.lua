@@ -320,7 +320,9 @@ function Confirm:_observe()
   }, {
     group = self.augroup,
     callback = function()
-      self:_check_owner()
+      -- A host may restore a hidden dialog before the next key or SafeState.
+      -- Check both windows while the dialog belongs to this request.
+      self:_check_ui()
     end,
   })
   self:_check_owner()

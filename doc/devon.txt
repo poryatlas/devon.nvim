@@ -294,6 +294,8 @@ ui.prompt(opts, done) and ui.confirm(opts, done)
 
     A prompt uses a float or opts.pane. opts.default seeds text, opts.prompt
     supplies a display prefix and opts.join_newlines defaults to one space.
+    Only the prompt may bind its temporary buffer. Other Devon windows
+    cannot reuse it. Save text in on_change or done before reusing it.
     Enter commits after pending paste. Enter with a completion menu accepts
     or dismisses completion. Esc normally cancels. Update title or prompt.
     change(value) and submit(value) receive strings. Cancellation emits

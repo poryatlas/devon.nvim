@@ -2136,7 +2136,7 @@ function RowEngine:on_resize(ctx)
   end
 end
 
-function RowEngine:_restore_raw(participant, token)
+function RowEngine:_restore_raw(participant)
   local winid, previous = participant.winid, participant.previous
   if not (previous and api.nvim_buf_is_valid(previous) and displays(participant)) then
     return
@@ -2145,10 +2145,6 @@ function RowEngine:_restore_raw(participant, token)
     if other.winid == winid then
       return
     end
-  end
-  local rec = buf.record(participant.bufnr)
-  if token and rec and rec.writer_token and not rawequal(rec.writer_token, token) then
-    return
   end
   if previous ~= participant.bufnr then
     buf._swap_display_buffer(winid, participant.bufnr, previous)
@@ -2172,7 +2168,7 @@ function RowEngine:_dispose(participant, restore_raw)
   end
   stop_watching(participant)
 
-  local errors, token = {}, self.writer_token
+  local errors = {}
   if not next(self.participants) then
     self.drain_delivery.cancel()
     if self.tab_autocmd then
@@ -2190,7 +2186,7 @@ function RowEngine:_dispose(participant, restore_raw)
     attempt(errors, participant.set_right_chrome, nil)
   end
   if participant.kind == "raw" then
-    attempt(errors, buf._restore_display, self, participant, token, restore_raw)
+    attempt(errors, buf._restore_display, self, participant, restore_raw)
   end
   if
     self.display_holds

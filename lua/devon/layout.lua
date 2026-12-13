@@ -2084,8 +2084,8 @@ function Lease:is_current()
     and api.nvim_win_get_buf(self.winid) == self.temp_bufnr
 end
 
--- make_binding() returns a fresh owned_editable scratch bufnr. Once returned
--- to the layout, the lease owns its disposal. on_lost() takes no arguments.
+-- make_binding() returns a fresh owned_editable scratch bufnr and an optional
+-- reservation for this window. The lease owns disposal once the factory returns.
 function Pane:_takeover(make_binding, on_lost)
   vim.validate("make_binding", make_binding, "function")
   optional(on_lost, "function", "on_lost")
@@ -2115,8 +2115,8 @@ function Pane:_takeover(make_binding, on_lost)
     released = false,
     phase = "starting",
   }, Lease)
-  lease.temp_bufnr = make_binding()
-  local temp = lease.temp_bufnr
+  local temp, reservation = make_binding()
+  lease.temp_bufnr = temp
   local record = type(temp) == "number" and temp > 0 and temp % 1 == 0 and buf.record(temp)
   assert(
     record and record.owned and record.mode == "owned_editable" and #fn.win_findbuf(temp) == 0,
@@ -2154,8 +2154,11 @@ function Pane:_takeover(make_binding, on_lost)
     then
       return false
     end
-    return lease.window:set_buf(temp, { attachment = "owned_editable", _preserve_chrome = true })
-      and lease_has_binding(lease, temp, "owned_editable")
+    return lease.window:set_buf(temp, {
+      attachment = "owned_editable",
+      _preserve_chrome = true,
+      _prompt_reservation = reservation,
+    }) and lease_has_binding(lease, temp, "owned_editable")
   end)
   if ok and entered then
     lease.phase = "active"

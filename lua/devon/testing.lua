@@ -263,6 +263,17 @@ local function restore_command_height(entered, initial, pages, alternate)
   end)
 end
 
+local function save_frame(win)
+  return api.nvim_win_call(win, function()
+    return {
+      size = { api.nvim_win_get_height(win), api.nvim_win_get_width(win) },
+      buf = api.nvim_win_get_buf(win),
+      tick = api.nvim_buf_get_changedtick(0),
+      view = vim.fn.winsaveview(),
+    }
+  end)
+end
+
 -- A native round trip can leave ordinary splits compressed and
 -- scroll each reader independently, even on the current tab.
 local function save_frames(tab)
@@ -272,14 +283,7 @@ local function save_frames(tab)
     if node[1] == "leaf" then
       local win = node[2]
       frames.positions[win] = api.nvim_win_get_position(win)
-      api.nvim_win_call(win, function()
-        frames.views[win] = {
-          size = { api.nvim_win_get_height(win), api.nvim_win_get_width(win) },
-          buf = api.nvim_win_get_buf(win),
-          tick = api.nvim_buf_get_changedtick(0),
-          view = vim.fn.winsaveview(),
-        }
-      end)
+      frames.views[win] = save_frame(win)
     else
       for _, child in ipairs(node[2]) do
         collect(child)
@@ -321,11 +325,10 @@ local function focus_growth(before, after, axis, goal, minimum)
     and (size == goal or (size < goal and peers_at_min))
 end
 
--- A silent cmdheight write can skip our OptionSet sample. In a plain
--- viewport, retaining the cursor's relative position can move the top
--- only by the change in height. Be conservative about folds and reflow.
+-- In a plain viewport, retaining the cursor's relative position can move
+-- the top only by the change in height. Be conservative about folds and reflow.
 local function height_scroll(win, previous, current)
-  local delta = current.size[1] - (previous.observed_height or previous.size[1])
+  local delta = current.size[1] - previous.size[1]
   if delta == 0 then
     return false
   end
@@ -347,6 +350,47 @@ local function height_scroll(win, previous, current)
   return height.all ~= last - first + 1 or height.fill ~= 0
 end
 
+local function observe_height_view(win, saved, frame)
+  local previous = frame.height_sample or frame
+  if not saved or api.nvim_win_get_height(win) == previous.size[1] then
+    return
+  end
+  local current = save_frame(win)
+  if current.buf ~= saved.buf or current.tick ~= saved.tick then
+    return
+  end
+  local before, after = previous.view, current.view
+  if
+    before.lnum ~= after.lnum
+    or before.col ~= after.col
+    or before.leftcol ~= after.leftcol
+    or not height_scroll(win, previous, current)
+  then
+    saved.view = after
+  end
+  frame.height_sample = current
+end
+
+-- OptionSet sees the frames after Neovim resizes them. If the bottom split
+-- is at its minimum, changing the command height can move the divider above it.
+local function observe_height_change(tab, frames, temporary, available_delta)
+  local minimum, maximum = math.min(0, available_delta), math.max(0, available_delta)
+  local cursor = vim.o.splitkeep == "cursor"
+  for win, frame in pairs(temporary.views) do
+    if api.nvim_win_is_valid(win) and api.nvim_win_get_tabpage(win) == tab then
+      local row = api.nvim_win_get_position(win)[1]
+      local shift = row - (frame.observed_row or temporary.positions[win][1])
+      if shift >= minimum and shift <= maximum then
+        frame.height_shift = (frame.height_shift or 0) + shift
+      end
+      frame.observed_row = row
+      if cursor then
+        observe_height_view(win, frames.views[win], frame)
+      end
+    end
+  end
+end
+
 -- A callback may change a divider or scroll without moving the cursor.
 -- Preserve changes made after Neovim first clamped each temporary view.
 local function keep_frame_changes(tab, frames, temporary)
@@ -357,7 +401,8 @@ local function keep_frame_changes(tab, frames, temporary)
   -- A command-height write can grow the last row without moving a divider.
   local rows, cols = false, false
   for win, pos in pairs(temporary.positions) do
-    rows = rows or pos[1] ~= live.positions[win][1]
+    local height_shift = temporary.views[win].height_shift or 0
+    rows = rows or pos[1] + height_shift ~= live.positions[win][1]
     cols = cols or pos[2] ~= live.positions[win][2]
   end
   if
@@ -385,8 +430,9 @@ local function keep_frame_changes(tab, frames, temporary)
   end
   for win, saved in pairs(frames.views) do
     local current = live.views[win]
-    if current and not vim.deep_equal(current.view, temporary.views[win].view) then
-      local previous = temporary.views[win]
+    local frame = temporary.views[win]
+    local previous = frame and (frame.height_sample or frame)
+    if previous and current and not vim.deep_equal(current.view, previous.view) then
       local shift = live.positions[win][1] - temporary.positions[win][1]
       -- splitkeep may clamp a previously hidden cursor only on first focus.
       local first = previous.view.topline
@@ -555,19 +601,13 @@ function testing.with_size(cols, lines, fn, opts)
       elseif ev.match == "cmdheight" then
         -- A tab switch can itself emit OptionSet before WinEnter.
         local switch = leaving and leaving ~= current and vim.v.option_old ~= vim.v.option_new
-        if pages[current] and not switch then
-          pages[current].written = true
-          local temporary = pages[current].temporary
-          if temporary and vim.o.splitkeep == "cursor" then
-            -- OptionSet sees the native scroll caused by the new height,
-            -- before the caller can scroll again. Keep the frame sizes
-            -- used for divider and focus comparisons intact.
-            for win, prior in pairs(temporary.views) do
-              local info = vim.fn.getwininfo(win)[1]
-              if info and info.height ~= (prior.observed_height or prior.size[1]) then
-                prior.view.topline, prior.observed_height = info.topline, info.height
-              end
-            end
+        local page = pages[current]
+        if page and not switch then
+          page.written = true
+          if page.temporary then
+            local value = height(current)
+            local old = tonumber(vim.v.option_old) or value
+            observe_height_change(current, page.frames, page.temporary, old - value)
           end
         end
       end

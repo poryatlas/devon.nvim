@@ -998,7 +998,7 @@ end
 local function mixed_readers()
   local saved = vim.o.ambiwidth
   vim.o.ambiwidth = "double"
-  local function run(route, mode, extra, raw_first, late)
+  local function run(route, mode, extra, raw_first, late, failure)
     local display
     if mode == "lent_display" then
       display = caller_buffer({ "host" })
@@ -1023,9 +1023,49 @@ local function mixed_readers()
       token = assert(buf.record(b).writer_token, "standalone log already owns the writer")
     end
     local wide = window(b, 0)
-    narrow = narrow or window(b, 5)
+    narrow = narrow or window((failure == "redirect" or failure == "pin") and 0 or b, 5)
     api.nvim_win_set_config(wide, { width = 18, height = 3 })
     api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+    local diverted
+    if failure then
+      local ok, err
+      if failure == "redirect" then
+        diverted = caller_buffer({ "redirected" })
+        api.nvim_create_autocmd("BufWinEnter", {
+          buffer = b,
+          once = true,
+          callback = function()
+            api.nvim_win_set_buf(narrow, diverted)
+          end,
+        })
+        ok, err = pcall(log.mount, log, narrow)
+        assert(api.nvim_win_get_buf(narrow) == diverted and api.nvim_win_get_buf(wide) == b)
+      elseif failure == "registration" then
+        ok, err = pcall(log.attach, log, {
+          bufnr = b,
+          winid = narrow,
+          on_dispose = function()
+            error("reader registration veto", 0)
+          end,
+        })
+      else
+        vim.wo[narrow].winfixbuf = true
+        ok, err = pcall(log.mount, log, narrow)
+        assert(api.nvim_win_get_buf(narrow) ~= b)
+        vim.wo[narrow].winfixbuf = false
+      end
+      local reason = ({
+        redirect = "raw log mount lost its window",
+        registration = "reader registration veto",
+        pin = "winfixbuf",
+      })[failure]
+      assert(not ok and tostring(err):find(reason, 1, true), tostring(err))
+      local record = buf.record(b)
+      assert(
+        not (record and record.writer_token),
+        "failed first mount released its provisional writer"
+      )
+    end
     local panel, dispose
     if extra == "layout" then
       panel = devon.layout.new({
@@ -1063,7 +1103,10 @@ local function mixed_readers()
         local ok, err = pcall(log.mount, log, narrow)
         assert(not ok and tostring(err):find("refuse watch", 1, true))
       end)
-      token = assert(buf.record(b).writer_token, "rollback restores the standalone writer")
+      assert(
+        rawequal(token, buf.record(b).writer_token),
+        "rollback preserves the standalone writer"
+      )
     elseif route == "mounted" then
       log:mount(wide)
     end
@@ -1077,7 +1120,14 @@ local function mixed_readers()
     local function check(text)
       api.nvim_exec_autocmds("SafeState", {})
       checkpoint()
-      expect({ text }, lines(b), route .. " " .. (extra or "raw") .. (raw_first and " last" or ""))
+      expect(
+        { text },
+        lines(b),
+        table.concat(
+          { mode or "automatic", route, failure or extra or "raw", raw_first and "last" or "first" },
+          " "
+        )
+      )
     end
     check("... abc>")
     assert(rawequal(token, buf.record(b).writer_token), "mount shares the standalone writer")
@@ -1155,6 +1205,9 @@ local function mixed_readers()
       assert(api.nvim_buf_is_valid(display), "the caller retains the display")
       api.nvim_buf_delete(display, { force = true })
     end
+    if diverted then
+      api.nvim_buf_delete(diverted, { force = true })
+    end
   end
   for _, route in ipairs({ "close", "replace", "direct", "mounted", "detach", "hidden", "last" }) do
     run(route)
@@ -1190,6 +1243,96 @@ local function mixed_readers()
     end
   end
   run("handoff", "lent_display", "layout", true, true)
+  local function failed_with_revoked_writer(mode, route, stage)
+    local target = mode == "lent_display" and caller_buffer({ "original" }) or buf.create_scratch()
+    local log = Log.new({ bufnr = target, attachment = mode, flush_ms = 0 })
+    local wide, narrow = window(log:bufnr(), 0), window(route == "attach" and target or 0, 5)
+    local replacement, grant = caller_buffer({ "redirected" }), nil
+    local label = table.concat({ mode, route, stage }, " ")
+    local revoked_before = stage == "before" or stage == "prior-successor"
+    if revoked_before then
+      log:set_state("loading", "start")
+      buf.detach(target, assert(buf.record(target).writer_token))
+      if stage == "prior-successor" then
+        local other = Log.new({ bufnr = target, attachment = mode, flush_ms = 0 })
+        other:set_state("loading", "next")
+        assert(
+          lines(target)[1]:find("next", 1, true),
+          "successor painted before the failed attempt"
+        )
+        other:destroy()
+      end
+    end
+    local function revoke_provisional()
+      if not revoked_before then
+        buf.detach(target, assert(buf.record(target).writer_token))
+        if stage == "during-successor" then
+          grant = buf.attach(target, mode, { ns = api.nvim_create_namespace("") })
+        end
+      end
+    end
+    local ok, err
+    if route == "mount" then
+      api.nvim_create_autocmd("BufWinEnter", {
+        buffer = target,
+        once = true,
+        callback = function()
+          revoke_provisional()
+          api.nvim_win_set_buf(narrow, replacement)
+        end,
+      })
+      ok, err = pcall(log.mount, log, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == replacement)
+    else
+      ok, err = pcall(log.attach, log, {
+        bufnr = target,
+        winid = narrow,
+        on_dispose = function()
+          revoke_provisional()
+          error("registration veto", 0)
+        end,
+      })
+      assert(not ok and tostring(err):find("registration veto", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == target)
+    end
+    assert(api.nvim_win_get_buf(wide) == target)
+    local tick = api.nvim_buf_get_changedtick(target)
+    local record = buf.record(target)
+    assert(rawequal(grant, record and record.writer_token), label .. " revived a revoked writer")
+    log:set_state("loading", "late")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(target), label .. " cannot renew a revoked grant")
+    if grant then
+      assert(rawequal(grant, buf.record(target).writer_token), "preserve the successor on rollback")
+      buf.detach(target, grant)
+    end
+    log:set_state("loading", "later")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(target), label .. " cannot reclaim a departed grant")
+    if stage == "prior-successor" then
+      assert(lines(target)[1]:find("next", 1, true), label .. " changed the successor's text")
+    end
+    record = buf.record(target)
+    assert(not (record and record.writer_token))
+    log:destroy()
+    api.nvim_win_close(wide, true)
+    api.nvim_win_close(narrow, true)
+    api.nvim_buf_delete(target, { force = true })
+    api.nvim_buf_delete(replacement, { force = true })
+  end
+  for _, mode in ipairs({ "lent_display", "owned_display" }) do
+    for _, failure in ipairs({ "redirect", "registration", "pin" }) do
+      for _, route in ipairs({ "close", "last", "expired", "revoked" }) do
+        run(route, mode, nil, false, true, failure)
+      end
+    end
+    for _, route in ipairs({ "mount", "attach" }) do
+      for _, stage in ipairs({ "before", "prior-successor", "during", "during-successor" }) do
+        failed_with_revoked_writer(mode, route, stage)
+      end
+    end
+  end
   vim.o.ambiwidth = saved
 end
 
