@@ -131,6 +131,10 @@ function Prompt:_stop_work()
     vim.on_key(nil, self.exit_observer)
     self.exit_observer = nil
   end
+  if self.exit_wake then
+    self.exit_wake()
+    self.exit_wake = nil
+  end
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
     self.augroup = nil
@@ -251,6 +255,12 @@ local function ignored(event)
   return events:find(",all,", 1, true) or events:find("," .. event .. ",", 1, true)
 end
 
+-- Even ModeChanged can describe :normal inside a nested InsertLeavePre.
+-- Never hand the host back to a callback still editing this draft.
+local function left_insert()
+  return fn.state("x") == "" and fn.mode():sub(1, 1) ~= "i"
+end
+
 function Prompt:_begin_finish(value)
   local external = self.native_closed
   if not external and self.float and not self.float:is_open() then
@@ -258,7 +268,7 @@ function Prompt:_begin_finish(value)
     return
   end
   if self.phase == "finishing" then
-    if not self.stopping_insert or fn.mode():sub(1, 1) ~= "i" then
+    if not self.stopping_insert or left_insert() then
       self:_settle()
     end
     return
@@ -280,8 +290,15 @@ function Prompt:_begin_finish(value)
     if not self.awaiting_insert then
       self.awaiting_insert = true
       local function resume()
-        if self:_active() and fn.state("x") == "" then
+        if not self:_active() then
+          return
+        end
+        if fn.state("x") == "" then
           self:_finish(nil)
+        elseif not self.enter_observer then
+          -- InsertEnter can mask both events after cancellation and
+          -- consume the scheduled check inside a nested wait.
+          self.enter_observer = guard._after_unwind(resume)
         end
       end
       api.nvim_create_autocmd({ "ModeChanged", "SafeState" }, {
@@ -289,11 +306,7 @@ function Prompt:_begin_finish(value)
         once = true,
         callback = vim.schedule_wrap(resume),
       })
-      if ignored("modechanged") and ignored("safestate") then
-        self.enter_observer = guard._after_input(resume)
-      else
-        vim.schedule(resume)
-      end
+      vim.schedule(resume)
     end
     return
   end
@@ -323,11 +336,6 @@ function Prompt:_begin_finish(value)
         vim.schedule(resume)
       end
     end
-    -- Even ModeChanged can describe :normal inside a nested InsertLeavePre.
-    -- Never hand the host back to a callback still editing this draft.
-    local function left_insert()
-      return fn.state("x") == "" and fn.mode():sub(1, 1) ~= "i"
-    end
     local function observe_exit()
       if self.exit_observer and left_insert() then
         exited()
@@ -347,10 +355,14 @@ function Prompt:_begin_finish(value)
       end
       if left_insert() then
         exited()
-      elseif fn.state("m") == "" then
-        -- A nested wait ran this check before the input loop resumed.
-        -- Only then supply a wake-up for a fully suppressed, idle exit.
-        api.nvim_feedkeys(vim.keycode("<Ignore>"), "n", false)
+      else
+        -- The host can read even the last queued key before stopinsert
+        -- takes effect. Check again when its nested wait has unwound.
+        self.exit_wake = guard._after_unwind(observe_exit)
+        if fn.state("m") == "" then
+          -- The native loop may still be waiting in Insert mode.
+          api.nvim_feedkeys(vim.keycode("<Ignore>"), "n", false)
+        end
       end
     end)
     return

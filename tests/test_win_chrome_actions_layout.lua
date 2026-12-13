@@ -5261,7 +5261,7 @@ function cases.actions_replayed_write_redirect()
   host_redirect({ "BufWritePost", "BufReadPost", "FocusLost", "VimResume" }, true)
 end
 
-local function native_prefix_redirect(triggers)
+local function native_prefix_redirect(triggers, expr)
   with_input(function(ui)
     ui.exec([[
       local api, fn = vim.api, vim.fn
@@ -5270,20 +5270,20 @@ local function native_prefix_redirect(triggers)
       vim.cmd.vsplit()
       local pane = api.nvim_get_current_win()
       local listeners = vim.on_key()
-      function prepare_native(mode, trigger, native, from_pane, to_pane)
+      function prepare_native(mode, trigger, native, from_pane, to_pane, expr)
         local target = to_pane and pane or host
         api.nvim_set_current_win(from_pane and pane or host)
         api.nvim_set_current_line("a")
         api.nvim_win_set_cursor(0,{1,0})
         vim.v.errmsg = ""
         local calls, loads = {}, 0
-        local function original() calls[#calls+1] = "host" end
-        if native then vim.keymap.set(mode,native,original,{buffer=true,nowait=true}) end
+        local function original() calls[#calls+1] = "host" return "" end
+        if native then vim.keymap.set(mode,native,original,{buffer=true,nowait=true,expr=expr}) end
         local sub = require("devon").actions.attach(0,{{mode="!",key="jk",fn=function(ctx)
           assert(ctx.winid==pane)
           calls[#calls+1] = "pane"
         end}}, {winid=pane,help_key=false})
-        if trigger~="direct" then
+        if trigger~="direct" and trigger~="silent" then
           api.nvim_create_autocmd(trigger,{
             once=true,pattern=trigger=="CmdUndefined" and "HostResolve" or nil,callback=function()
               if trigger=="CmdUndefined" then
@@ -5296,6 +5296,8 @@ local function native_prefix_redirect(triggers)
         vim.keymap.set(mode,"<F4>",function()
           if trigger=="CmdUndefined" then vim.cmd.HostResolve()
           elseif trigger=="direct" then api.nvim_set_current_win(target)
+          elseif trigger=="silent" then
+            if api.nvim_get_current_win()~=target then vim.cmd("noautocmd wincmd w") end
           else api.nvim_exec_autocmds(trigger,{}) end
         end,{buffer=true})
         function native_result()
@@ -5319,7 +5321,15 @@ local function native_prefix_redirect(triggers)
         for _, native in ipairs({ false, "j", "jk" }) do
           for _, from_pane in ipairs({ true, false }) do
             for _, to_pane in ipairs({ true, false }) do
-              ui.exec("prepare_native(...)", mode, trigger, native, from_pane, to_pane)
+              ui.exec(
+                "prepare_native(...)",
+                mode,
+                trigger,
+                native,
+                from_pane,
+                to_pane,
+                expr == true
+              )
               ui.input(mode == "i" and "i" or ":")
               ui.eventually(
                 "stable input with native mapping",
@@ -5364,6 +5374,69 @@ end
 
 function cases.actions_native_prefix_events()
   native_prefix_redirect({ "BufReadPost", "VimResume", "BufWritePost" })
+end
+
+function cases.actions_native_prefix_silent_redirect()
+  native_prefix_redirect({ "BufWritePre", "silent" })
+  native_prefix_redirect({ "BufWritePre", "silent" }, true)
+end
+
+function cases.actions_native_prefix_conditional_rebind()
+  with_input(function(ui)
+    ui.exec([[
+      local api = vim.api
+      vim.o.timeout = false
+      local host = api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      local pane = api.nvim_get_current_win()
+      api.nvim_set_current_win(host)
+      function prepare(mode, key, literal, immediate)
+        api.nvim_set_current_line("a")
+        api.nvim_win_set_cursor(host,{1,0})
+        local calls = {}
+        local original = literal and "OLD" or function() calls[#calls+1]="old" end
+        local function fresh() calls[#calls+1]="new" end
+        local opts = {buffer=true,nowait=immediate}
+        vim.keymap.set(mode,key,original,opts)
+        local sub = require("devon").actions.attach(0,{
+          {mode="!",key="jk",fn=function() calls[#calls+1]="pane" end},
+        },{winid=pane,help_key=false})
+        vim.keymap.set(mode,"<F4>",function()
+          local map = vim.fn.maparg(key,mode,false,true)
+          if (map.callback or map.rhs)==original then vim.keymap.set(mode,key,fresh,opts) end
+        end,{buffer=true})
+        function result() return {calls,vim.fn.getline(1),vim.fn.getcmdline()} end
+        function cleanup()
+          sub:detach()
+          assert(vim.fn.maparg(key,mode,false,true).callback==fresh)
+          vim.keymap.del(mode,key,{buffer=true})
+          vim.keymap.del(mode,"<F4>",{buffer=true})
+        end
+      end
+    ]])
+    for _, mode in ipairs({ "i", "c" }) do
+      for _, key in ipairs({ "j", "jk" }) do
+        for _, literal in ipairs({ false, true }) do
+          for _, immediate in ipairs({ true, false }) do
+            ui.exec("prepare(...)", mode, key, literal, immediate)
+            ui.input(mode == "i" and "i" or ":")
+            ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
+            vim.wait(25)
+            ui.input("<F4>jk")
+            local rest = key == "j" and "k" or ""
+            expect(
+              { { "new" }, (mode == "i" and rest or "") .. "a", mode == "c" and rest or "" },
+              ui.exec("return result()"),
+              "host must see its own mapping before rebinding " .. mode .. key
+            )
+            ui.input("<Esc>")
+            ui.eventually("leave input", [[return {vim.fn.mode()=="n"}]])
+            ui.exec("cleanup()")
+          end
+        end
+      end
+    end
+  end)
 end
 
 function cases.actions_command_line_batch()

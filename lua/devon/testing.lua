@@ -325,17 +325,18 @@ local function focus_growth(before, after, axis, goal, minimum)
     and (size == goal or (size < goal and peers_at_min))
 end
 
--- In a plain viewport, retaining the cursor's relative position can move
--- the top only by the change in height. Be conservative about folds and reflow.
+-- In a plain viewport, growing can reveal earlier lines and shrinking
+-- can hide them. Be conservative about folds and reflow.
 local function height_scroll(win, previous, current)
   local delta = current.size[1] - previous.size[1]
   if delta == 0 then
     return false
   end
   local before, after = previous.view, current.view
+  local revealed = before.topline - after.topline
   local first, last = math.min(before.topline, after.topline), after.lnum
   if
-    math.abs(before.topline - after.topline) <= math.abs(delta)
+    (revealed >= math.min(0, delta) and revealed <= math.max(0, delta))
     or previous.buf ~= current.buf
     or previous.tick ~= current.tick
     or vim.wo[win].scrolloff > 0

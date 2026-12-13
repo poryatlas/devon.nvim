@@ -1321,7 +1321,75 @@ local function mixed_readers()
     api.nvim_buf_delete(target, { force = true })
     api.nvim_buf_delete(replacement, { force = true })
   end
+  local function detach_during_claim(mode, route, written, keep)
+    local target = mode == "lent_display" and caller_buffer({ "original" }) or buf.create_scratch()
+    local opts = { bufnr = target, attachment = mode, flush_ms = 0 }
+    local log, successor = Log.new(opts), Log.new(opts)
+    local wide, narrow = window(log:bufnr(), 0), window(route == "attach" and target or 0, 5)
+    api.nvim_win_set_config(wide, { width = 18, height = 3 })
+    api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+    if written then
+      log:set_state("loading", "start")
+    end
+    local tick, grant
+    local function handoff()
+      log:detach()
+      successor:set_state("loading", "next")
+      if keep then
+        grant = assert(buf.record(target).writer_token)
+      else
+        successor:destroy()
+      end
+      assert(lines(target)[1]:find("next", 1, true), "successor painted")
+      tick = api.nvim_buf_get_changedtick(target)
+    end
+    if route == "mount" then
+      api.nvim_create_autocmd("BufWinEnter", { buffer = target, once = true, callback = handoff })
+      local ok, err = pcall(log.mount, log, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+    elseif route == "attach" then
+      local ok, err = pcall(log.attach, log, {
+        bufnr = target,
+        winid = narrow,
+        on_dispose = function()
+          handoff()
+          error("registration veto", 0)
+        end,
+      })
+      assert(not ok and tostring(err):find("registration veto", 1, true), tostring(err))
+    else
+      handoff()
+    end
+    assert(tick, "handoff completed")
+    local function unchanged()
+      local record = buf.record(target)
+      assert(rawequal(grant, record and record.writer_token), "detach must survive rollback")
+      expect(tick, api.nvim_buf_get_changedtick(target), "detached log cannot repaint")
+      assert(lines(target)[1]:find("next", 1, true), "successor text retained")
+    end
+    unchanged()
+    log:set_state("loading", "late")
+    checkpoint()
+    unchanged()
+    if keep then
+      successor:destroy()
+      grant = nil
+      log:set_state("loading", "later")
+      checkpoint()
+      unchanged()
+    end
+    log:destroy()
+    api.nvim_win_close(wide, true)
+    api.nvim_win_close(narrow, true)
+    api.nvim_buf_delete(target, { force = true })
+  end
   for _, mode in ipairs({ "lent_display", "owned_display" }) do
+    for _, route in ipairs({ "detach", "mount", "attach" }) do
+      for _, written in ipairs({ false, true }) do
+        detach_during_claim(mode, route, written, false)
+        detach_during_claim(mode, route, written, true)
+      end
+    end
     for _, failure in ipairs({ "redirect", "registration", "pin" }) do
       for _, route in ipairs({ "close", "last", "expired", "revoked" }) do
         run(route, mode, nil, false, true, failure)

@@ -142,21 +142,52 @@ function guard._textlocked()
   return not ok
 end
 
+-- getchar() can consume a wake-up key. A Lua caller above a prepare
+-- callback means a nested wait is still processing events. Resume once
+-- we return to the native loop, without waking an idle loop or polling.
+function guard._after_unwind(callback)
+  local prepare = assert(vim.uv.new_prepare())
+  local function cancel()
+    callback = nil
+    if not prepare:is_closing() then
+      prepare:close()
+    end
+  end
+  prepare:start(function()
+    if not debug.getinfo(2, "f") then
+      prepare:close()
+      vim.schedule(function()
+        if callback then
+          callback()
+        end
+      end)
+    end
+  end)
+  return cancel
+end
+
 -- Wait for an unmapped no-op behind the current typeahead. A mapping may
 -- return no text, so neither a change event nor SafeState is guaranteed.
 function guard._after_input(callback)
   local marker = vim.keycode("<Ignore>")
-  local observer
+  local observer, cancel
   local function remove()
     if observer then
       vim.on_key(nil, observer)
       observer = nil
+      cancel()
     end
   end
+  local function deliver()
+    if observer then
+      remove()
+      callback()
+    end
+  end
+  cancel = guard._after_unwind(deliver)
   observer = vim.on_key(function(key)
     if key == marker then
-      remove()
-      vim.schedule(callback)
+      vim.schedule(deliver)
     end
   end)
   vim.api.nvim_feedkeys(marker, "n", false)

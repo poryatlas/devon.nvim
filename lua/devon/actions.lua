@@ -1351,22 +1351,22 @@ local function prepare_input(outer_mode, bridge)
   end
   for _, slot in vim.spairs(groups[mode]) do
     if not slot.ownership.replaced then
-      if bridge then
-        local prefix = first_key(slot.key)
-        if not vim.fn.maparg(prefix, mode, false, true).lhs then
-          plan(prefix)
-        end
-      else
-        -- An existing longer binding may outrank our single-key guard.
-        local prefix = guard_prefix(bufnr, mode, slot.key)
-        if vim.fn.maparg(slot.key, mode, false, true).lhs then
-          plan(slot.key)
-        end
+      -- An existing longer binding may outrank our single-key guard.
+      -- Expressions run before on_key. Protect them up front, leaving
+      -- active dispatchers and other host mappings visible to the caller.
+      local prefix = guard_prefix(bufnr, mode, slot.key)
+      local full = vim.fn.maparg(slot.key, mode, false, true)
+      if full.lhs and (not bridge or (not slot.generation and full.expr == 1)) then
+        plan(slot.key)
+      end
+      local short = vim.fn.maparg(prefix, mode, false, true)
+      local peer = groups[mode][short.lhsraw]
+      if not bridge or not short.lhs or (short.expr == 1 and not (peer and peer.generation)) then
         plan(prefix)
       end
     end
   end
-  local original_maps = not bridge and api.nvim_buf_get_keymap(bufnr, mode) or nil
+  local original_maps = #pending.guards > 0 and api.nvim_buf_get_keymap(bufnr, mode) or nil
   for _, gate in ipairs(pending.guards) do
     activate(bufnr, mode, gate, original_maps)
   end
@@ -1404,6 +1404,45 @@ local cmdline_edits = {
   [vim.keycode("<S-Insert>")] = true,
 }
 
+-- on_key can see a mapped prefix after a silent focus change. Keep the
+-- host mapping visible until then: the redirecting callback can inspect or
+-- replace it. Expression mappings have already run by this point.
+local function redirected_prefix(mode, typed)
+  local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  if winid == synced_win and bufnr == synced_buf then
+    return
+  end
+  local group = slots[bufnr] and slots[bufnr][mode]
+  if not group then
+    return
+  end
+  for lhs, slot in pairs(group) do
+    if
+      not slot.generation
+      and not slot.ownership.replaced
+      and vim.startswith(lhs, typed)
+      and subscriber(slot, winid)
+    then
+      local map = vim.fn.maparg(key_notation(typed), mode, false, true)
+      if map.lhs and map.expr ~= 1 then
+        local sequence = next_entry
+        sync_current()
+        if slot.generation then
+          return {
+            lhs = typed,
+            keys = { typed },
+            mode = mode,
+            bufnr = bufnr,
+            winid = winid,
+            sequence = sequence,
+          }
+        end
+      end
+      return
+    end
+  end
+end
+
 local function observe_input(mode)
   local bufnr = api.nvim_get_current_buf()
   local groups = slots[bufnr]
@@ -1416,6 +1455,7 @@ local function observe_input(mode)
   then
     stop_observing_input()
   elseif not key_watcher then
+    local deferred
     key_watcher = vim.on_key(function(key, typed)
       if input_key then
         return
@@ -1424,6 +1464,35 @@ local function observe_input(mode)
       -- dispatcher. Its subscription cutoff ends with that native key.
       replaying_key = nil
       local current = input_mode()
+      if deferred then
+        local batch = deferred
+        if
+          current ~= batch.mode
+          or api.nvim_get_current_buf() ~= batch.bufnr
+          or api.nvim_get_current_win() ~= batch.winid
+        then
+          deferred = nil
+        elseif key == ignore and typed == ignore then
+          deferred = nil
+          replaying_key = batch
+          api.nvim_feedkeys(table.concat(batch.keys), "im", false)
+          return ""
+        else
+          batch.keys[#batch.keys + 1] = typed
+          return ""
+        end
+      end
+      if (current == "i" or current == "c") and typed ~= "" then
+        deferred = redirected_prefix(current, typed)
+        if deferred then
+          -- Discarding a resolved mapping also discards keys inserted
+          -- in front of its payload. Return the original input to native
+          -- lookup at the end of the batch, preserving the suffix order.
+          -- Mark this no-op as typed to distinguish it from a mapped one.
+          api.nvim_feedkeys(ignore, "nt", false)
+          return ""
+        end
+      end
       -- A command-line character may trigger host code before the next
       -- mapping executes, but after its lhs or Lua reference was resolved.
       if

@@ -1272,13 +1272,20 @@ local function split_roundtrip(background, routes, opts)
             local peer_top = vertical and 33 or 37
             local observed = before and 14 or between and (vertical and 15 or 14)
             local auto_height = route=="height_repeat_auto" and (vertical and 18 or 11)
+            local direction = ({
+              height_grow={cmdheight=2,top=19,ending=19},
+              height_grow_auto={cmdheight=2,ending=18},
+              height_shrink={cmdheight=6,top=15,ending=16},
+              height_shrink_auto={cmdheight=6,ending=19},
+            })[route]
             local divider_steps = ({
               height_divider_auto={5,4},
               height_divider_before={"resize",5,4},
               height_divider_between={5,"resize",4},
               height_divider_after={5,4,"resize"},
             })[route]
-            local final_height = auto_height or (height and not follow_up and not divider_steps and 2 or 4)
+            local final_height = direction and direction.cmdheight or auto_height
+              or (height and not follow_up and not divider_steps and 2 or 4)
             local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or height
             local rows = divider_steps and 12 or roomy and 20 or vertical and 3 or 8
             local ok,err = pcall(resize,cols,rows,function()
@@ -1309,27 +1316,30 @@ local function split_roundtrip(background, routes, opts)
                   end
                 end
               elseif height then
-                if between or auto_height or route=="height_repeat" then
+                if direction or between or auto_height or route=="height_repeat" then
                   vim.o.cmdheight=3
                   if route~="height_repeat" then vim.cmd("redraw!") end
                 end
-                if before or between then
-                  set_view(w,20,15)
+                local target = direction and direction.top or (before or between) and 15
+                if target then
+                  set_view(w,20,target)
                   vim.cmd("redraw!")
                   local actual=view(w)
-                  assert(actual[3]==20 and actual[4]==15,route.." explicit scroll")
+                  assert(actual[3]==20 and actual[4]==target,route.." explicit scroll")
                 end
                 if route:match("^height_silent") then vim.cmd("noautocmd set cmdheight=2")
+                elseif direction then vim.o.cmdheight=direction.cmdheight
                 else vim.o.cmdheight=auto_height or 2 end
                 if auto_height then
                   vim.cmd("redraw!")
                   local actual=view(w)
                   assert(actual[2]==1 and actual[3]==20 and actual[4]==20,route.." native clamp")
                 end
-                if observed then
+                if direction or observed then
                   vim.cmd("redraw!")
                   local actual=view(w)
-                  assert(actual[3]==20 and actual[4]==observed,route.." after height: "..vim.inspect(actual))
+                  local ending=direction and direction.ending or observed
+                  assert(actual[3]==20 and actual[4]==ending,route.." after height: "..vim.inspect(actual))
                 end
                 if follow_up then
                   vim.o.cmdheight=4
@@ -1385,7 +1395,10 @@ local function split_roundtrip(background, routes, opts)
               elseif height then
                 if scroll or observed then expected[1][4]=after and 16 or scroll or observed end
                 if after then expected[2][4]=peer_top end
-                if final_height==2 then
+                if direction then
+                  if direction.top then expected[1][4]=direction.ending end
+                  expected[1][2],expected[2][2]=23-final_height,23-final_height
+                elseif final_height==2 then
                   if vertical then expected[1][2],expected[2][2]=21,21
                   else expected[1][2]=14 end
                 elseif auto_height then
@@ -1473,6 +1486,12 @@ function cases.height_split_roundtrip()
   }
   split_roundtrip(false, routes)
   split_roundtrip(true, routes)
+end
+
+function cases.height_scroll_direction()
+  local routes = { "height_grow_auto", "height_shrink_auto", "height_grow", "height_shrink" }
+  split_roundtrip(false, routes, { width = 21 })
+  split_roundtrip(true, routes, { width = 21 })
 end
 
 function cases.height_divider_roundtrip()

@@ -904,6 +904,7 @@ function Log:_detach(ctx, restore)
     if
       prior
       and not prior.revoked
+      and prior.detach_generation == self.detach_generation
       and prior.writer
       and rawequal(prior.writer, token)
       and not self.state.destroyed
@@ -957,6 +958,7 @@ local function prior_claim(self)
     bufnr = bufnr,
     attachment = self.state.attachment,
     standalone = self.standalone,
+    detach_generation = self.detach_generation,
     scratch = self.scratch,
     registered = self.registry_id,
     writer = not revoked and writer or nil,
@@ -970,7 +972,9 @@ local function rollback_claim(self, prior)
     return
   end
   -- A failed implicit mount must not redirect subsequent standalone output.
-  self.standalone = prior.standalone and not prior.revoked
+  self.standalone = prior.standalone
+    and not prior.revoked
+    and prior.detach_generation == self.detach_generation
   self.reader_bufnr = self.standalone and prior.reader_bufnr or nil
   if self.state.bufnr ~= prior.bufnr then
     self.projection, self.ready_views = nil, {}
@@ -1033,6 +1037,9 @@ function Log:detach(ctx)
   if ctx then
     return self:_detach(ctx, true)
   end
+  -- A full detach also withdraws standalone claims saved by in-flight
+  -- mounts, even before their first paint or after disposal of the context.
+  self.detach_generation = self.detach_generation + 1
   local errors = {}
   attempt(errors, buf._retry_restores, self)
   for _, bound in ipairs(vim.tbl_keys(self.contexts)) do
@@ -1218,6 +1225,7 @@ function M.new(opts)
     opts = opts,
     preferred_bufnr = preferred,
     standalone = true,
+    detach_generation = 0,
     contexts = {},
     ready_views = {},
     flush_guard = guard.new(),
