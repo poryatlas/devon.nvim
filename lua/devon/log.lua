@@ -327,6 +327,7 @@ function Log:_attachment_for(info, releasing_writer)
     or info.role == "code"
     or not (integer(bufnr, 1) and api.nvim_buf_is_valid(bufnr))
     or (self.preferred_bufnr and self.preferred_bufnr ~= bufnr)
+    or (self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime))
   then
     return
   end
@@ -345,6 +346,10 @@ function Log:_attachment_for(info, releasing_writer)
   end
 
   local token = record and record.writer_token
+  -- A second reader may only join the existing grant, never replace it.
+  if next(self.contexts) and not rawequal(token, self.writer) then
+    return
+  end
   if
     token
     and not (state.bufnr == bufnr and state.attachment == mode and rawequal(self.writer, token))
@@ -447,6 +452,9 @@ end
 
 function Log:_standalone_buffer()
   local state = self.state
+  if self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime) then
+    return
+  end
   if state.bufnr and api.nvim_buf_is_valid(state.bufnr) then
     return state.bufnr
   end
@@ -1122,7 +1130,7 @@ function Log:mount(target)
         self:_detach(ctx, false)
       end,
     })
-    raw.unwatch = buf._watch_raw_window(winid, bufnr, function()
+    raw.unwatch = buf._watch_raw_window(raw, function()
       self:_detach(ctx, false)
     end)
     buf._inherit_restore(raw)
@@ -1161,6 +1169,10 @@ function Log:destroy()
   self.ready_views, self.projection, self.message = {}, nil, nil
   attempt(errors, self.detach, self)
   state.bufnr = nil
+  if self.preferred_lifetime then
+    buf._unpin_buffer(self.preferred_lifetime, self)
+    self.preferred_lifetime = nil
+  end
   if self.pending_restores then
     self.destroying = nil
     error(errors[1], 0)
@@ -1251,6 +1263,7 @@ function M.new(opts)
   if preferred ~= nil then
     state.attachment =
       assert(self:_attachment_for({ bufnr = preferred }), "invalid log display buffer")
+    self.preferred_lifetime = buf._pin_buffer(preferred, self)
   end
   self._can_attach = function(info, releasing_writer)
     local mode, token = self:_attachment_for(info, releasing_writer)

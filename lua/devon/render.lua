@@ -20,7 +20,7 @@ local default_priority = 4096
 ---@field row_to_id table<integer, string>
 ---@field row_meta table<integer, table>
 
----@type table<integer, { caches: table<integer, RenderCache>, wipeout: integer }>
+---@type table<integer, { caches: table<integer, RenderCache>, wipeout: integer, lifetime: DevonBufferLifetime }>
 local tracked = {}
 local stack_groups = {}
 local stack_refresh_registered = false
@@ -308,6 +308,7 @@ end
 local function untrack(bufnr, entry)
   tracked[bufnr] = nil
   pcall(api.nvim_del_autocmd, entry.wipeout)
+  buf._unpin_buffer(entry.lifetime, entry)
 end
 
 local function arm_wipeout(bufnr, entry)
@@ -315,7 +316,7 @@ local function arm_wipeout(bufnr, entry)
     local check
     local function verify()
       local active = tracked[bufnr] == entry
-      local valid = active and api.nvim_buf_is_valid(bufnr)
+      local valid = active and buf._same_buffer(entry.lifetime)
       -- A later handler can drain scheduled callbacks while the autocmd is still running.
       if valid and vim.fn.state("x") ~= "" then
         check = check or vim.uv.new_check()
@@ -754,6 +755,10 @@ local function apply_internal(bufnr, ns, doc, opts, writer_token)
     end
     check_access()
     local entry = tracked[bufnr]
+    if entry and not buf._same_buffer(entry.lifetime) then
+      untrack(bufnr, entry)
+      entry = nil
+    end
     local cache = entry and entry.caches[ns]
     local tick = api.nvim_buf_get_changedtick(bufnr)
     local tick_matches = cache and cache.changedtick == tick
@@ -802,6 +807,7 @@ local function apply_internal(bufnr, ns, doc, opts, writer_token)
     if not entry then
       entry = { caches = {}, wipeout = 0 }
       arm_wipeout(bufnr, entry)
+      entry.lifetime = buf._pin_buffer(bufnr, entry)
       tracked[bufnr] = entry
     end
     entry.caches[ns] = {
@@ -1851,6 +1857,7 @@ function RowEngine:_attachment_for(info, releasing_writer)
   if
     not display_mode(mode)
     or (self.preferred_bufnr and self.preferred_bufnr ~= bufnr)
+    or (self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime))
     or (self.opts.attachment and self.opts.attachment ~= mode)
     or (next(self.participants) and (self.bound_bufnr ~= bufnr or self.attachment ~= mode))
     or (rec and (rec.role == "code" or (rec.mode and rec.mode ~= mode)))
@@ -1860,6 +1867,10 @@ function RowEngine:_attachment_for(info, releasing_writer)
     return
   end
   local token = rec and rec.writer_token
+  -- A second reader may only join the existing grant, never replace it.
+  if next(self.participants) and not rawequal(token, self.writer_token) then
+    return
+  end
   if token and not (self.bound_bufnr == bufnr and rawequal(self.writer_token, token)) then
     if rawequal(token, releasing_writer) then
       return mode
@@ -1984,7 +1995,7 @@ function RowEngine:_watch(participant)
     end
   end
   if participant.kind == "raw" then
-    participant.unwatch_raw = buf._watch_raw_window(winid, participant.bufnr, function()
+    participant.unwatch_raw = buf._watch_raw_window(participant, function()
       self:_dispose(participant, false)
     end, refresh_visibility)
   else
@@ -2334,6 +2345,10 @@ function RowEngine:destroy()
   self.drain_delivery.cancel()
   local errors = {}
   attempt(errors, self.detach, self)
+  if self.preferred_lifetime then
+    buf._unpin_buffer(self.preferred_lifetime, self)
+    self.preferred_lifetime = nil
+  end
   if self.scratch_bufnr and not self.pending_restores then
     attempt(errors, function()
       buf._release_display(self.scratch_bufnr, self)
@@ -2394,6 +2409,9 @@ function M._new_row_engine(adapter)
     input_version = 0,
     attachment_generation = 0,
   }, RowEngine)
+  if preferred_bufnr then
+    engine.preferred_lifetime = buf._pin_buffer(preferred_bufnr, engine)
+  end
   engine._can_attach = function(info, releasing_writer)
     local mode, token = engine:_attachment_for(info, releasing_writer)
     return mode ~= nil, token

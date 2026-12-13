@@ -5261,7 +5261,7 @@ function cases.actions_replayed_write_redirect()
   host_redirect({ "BufWritePost", "BufReadPost", "FocusLost", "VimResume" }, true)
 end
 
-local function native_prefix_redirect(triggers, expr)
+local function native_prefix_redirect(triggers, expr, suffix)
   with_input(function(ui)
     ui.exec([[
       local api, fn = vim.api, vim.fn
@@ -5270,13 +5270,25 @@ local function native_prefix_redirect(triggers, expr)
       vim.cmd.vsplit()
       local pane = api.nvim_get_current_win()
       local listeners = vim.on_key()
-      function prepare_native(mode, trigger, native, from_pane, to_pane, expr)
+      function prepare_native(mode, trigger, native, from_pane, to_pane, expr, suffix)
         local target = to_pane and pane or host
         api.nvim_set_current_win(from_pane and pane or host)
         api.nvim_set_current_line("a")
         api.nvim_win_set_cursor(0,{1,0})
         vim.v.errmsg = ""
         local calls, loads = {}, 0
+        if suffix then
+          local count = 0
+          vim.keymap.set(mode,suffix=="consumed" and "k" or "x",function()
+            count=count+1
+            calls[#calls+1]="expr"..count
+            if suffix=="read" then
+              calls[#calls+1]="read"..fn.getchar(0)
+              return "T"
+            end
+            return tostring(count)
+          end,{buffer=true,expr=true})
+        end
         local function original() calls[#calls+1] = "host" return "" end
         if native then vim.keymap.set(mode,native,original,{buffer=true,nowait=true,expr=expr}) end
         local sub = require("devon").actions.attach(0,{{mode="!",key="jk",fn=function(ctx)
@@ -5309,6 +5321,7 @@ local function native_prefix_redirect(triggers, expr)
             assert(fn.maparg(native,mode,false,true).callback==original)
             vim.keymap.del(mode,native,{buffer=true})
           end
+          if suffix then vim.keymap.del(mode,suffix=="consumed" and "k" or "x",{buffer=true}) end
           if trigger=="CmdUndefined" then api.nvim_del_user_command("HostResolve") end
           vim.keymap.del(mode,"<F4>",{buffer=true})
           assert(vim.on_key()==listeners)
@@ -5318,9 +5331,12 @@ local function native_prefix_redirect(triggers, expr)
     local failures = {}
     for _, mode in ipairs({ "i", "c" }) do
       for _, trigger in ipairs(triggers) do
-        for _, native in ipairs({ false, "j", "jk" }) do
-          for _, from_pane in ipairs({ true, false }) do
-            for _, to_pane in ipairs({ true, false }) do
+        local native_keys = suffix == "consumed" and { "j" }
+          or suffix and { "j", "jk" }
+          or { false, "j", "jk" }
+        for _, native in ipairs(native_keys) do
+          for _, from_pane in ipairs(suffix and { false } or { true, false }) do
+            for _, to_pane in ipairs(suffix and { true } or { true, false }) do
               ui.exec(
                 "prepare_native(...)",
                 mode,
@@ -5328,7 +5344,8 @@ local function native_prefix_redirect(triggers, expr)
                 native,
                 from_pane,
                 to_pane,
-                expr == true
+                expr == true,
+                suffix
               )
               ui.input(mode == "i" and "i" or ":")
               ui.eventually(
@@ -5337,7 +5354,10 @@ local function native_prefix_redirect(triggers, expr)
                 mode
               )
               vim.wait(25)
-              ui.input("<F4>jk")
+              ui.input((suffix == "read" or suffix == "count") and "<F4>jkx" or "<F4>jk")
+              if suffix == "read" then
+                vim.wait(300)
+              end
               local actual = ui.exec("return native_result()")
               local typed = to_pane and "" or native == "j" and "k" or not native and "jk" or ""
               local expected = {
@@ -5348,15 +5368,32 @@ local function native_prefix_redirect(triggers, expr)
                 trigger == "CmdUndefined" and 1 or 0,
                 "",
               }
+              if suffix == "count" or suffix == "read" then
+                local reading = suffix == "read"
+                local text = reading and "T" or "1"
+                expected[1] = reading and { "pane", "expr1", "read0" } or { "pane", "expr1" }
+                expected[2] = mode == "i" and text .. "a" or "a"
+                expected[3] = mode == "c" and text or ""
+              end
               if not vim.deep_equal(expected, actual) then
-                local label = vim.inspect({ mode, trigger, native, from_pane, to_pane })
+                local label = vim.inspect({ mode, trigger, native, from_pane, to_pane, suffix })
                 failures[#failures + 1] = ("%s expected %s, got %s"):format(
                   label,
                   vim.inspect(expected),
                   vim.inspect(actual)
                 )
               end
-              ui.input("<Esc>")
+              if suffix == "read" then
+                ui.input("z<Esc>")
+                vim.wait(60)
+                expect(
+                  { "n", mode == "i" and "Tza" or "a" },
+                  ui.exec("return {vim.fn.mode(),vim.fn.getline(1)}"),
+                  "next batch after reading expression"
+                )
+              else
+                ui.input("<Esc>")
+              end
               ui.eventually("closed input with native mapping", [[return {vim.fn.mode()=="n"}]])
               ui.exec("finish_native()")
             end
@@ -5381,6 +5418,18 @@ function cases.actions_native_prefix_silent_redirect()
   native_prefix_redirect({ "BufWritePre", "silent" }, true)
 end
 
+function cases.actions_native_prefix_expression_suffix()
+  native_prefix_redirect({ "direct", "BufWritePre", "silent" }, false, "count")
+end
+
+function cases.actions_native_prefix_expression_consumed()
+  native_prefix_redirect({ "direct", "BufWritePre", "silent" }, false, "consumed")
+end
+
+function cases.actions_native_prefix_expression_read()
+  native_prefix_redirect({ "direct", "BufWritePre", "silent" }, false, "read")
+end
+
 function cases.actions_native_prefix_conditional_rebind()
   with_input(function(ui)
     ui.exec([[
@@ -5390,15 +5439,18 @@ function cases.actions_native_prefix_conditional_rebind()
       vim.cmd.vsplit()
       local pane = api.nvim_get_current_win()
       api.nvim_set_current_win(host)
-      function prepare(mode, key, literal, immediate)
+      function prepare(mode, key, literal, immediate, expr, attached)
         api.nvim_set_current_line("a")
         api.nvim_win_set_cursor(host,{1,0})
         local calls = {}
-        local original = literal and "OLD" or function() calls[#calls+1]="old" end
+        local original = literal and (expr and '"OLD"' or "OLD") or function()
+          calls[#calls+1]="old"
+          return "A"
+        end
         local function fresh() calls[#calls+1]="new" end
         local opts = {buffer=true,nowait=immediate}
-        vim.keymap.set(mode,key,original,opts)
-        local sub = require("devon").actions.attach(0,{
+        vim.keymap.set(mode,key,original,{buffer=true,nowait=immediate,expr=expr})
+        local sub = attached and require("devon").actions.attach(0,{
           {mode="!",key="jk",fn=function() calls[#calls+1]="pane" end},
         },{winid=pane,help_key=false})
         vim.keymap.set(mode,"<F4>",function()
@@ -5407,33 +5459,121 @@ function cases.actions_native_prefix_conditional_rebind()
         end,{buffer=true})
         function result() return {calls,vim.fn.getline(1),vim.fn.getcmdline()} end
         function cleanup()
-          sub:detach()
-          assert(vim.fn.maparg(key,mode,false,true).callback==fresh)
+          if sub then sub:detach() end
+          local retained=vim.fn.maparg(key,mode,false,true).callback==fresh
           vim.keymap.del(mode,key,{buffer=true})
           vim.keymap.del(mode,"<F4>",{buffer=true})
+          return retained
         end
       end
     ]])
+    local failures = {}
+    local function check(mode, key, literal, immediate, expr, attached)
+      ui.exec("prepare(...)", mode, key, literal, immediate, expr, attached)
+      ui.input(mode == "i" and "i" or ":")
+      ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
+      vim.wait(25)
+      ui.input("<F4>jk")
+      local actual = ui.exec("return result()")
+      ui.input("<Esc>")
+      ui.eventually("leave input", [[return {vim.fn.mode()=="n"}]])
+      local retained = ui.exec("return cleanup()")
+      local rest = key == "j" and "k" or ""
+      local expected =
+        { { "new" }, (mode == "i" and rest or "") .. "a", mode == "c" and rest or "" }
+      if not retained or not vim.deep_equal(expected, actual) then
+        failures[#failures + 1] = ("%s expected %s, got %s, retained %s"):format(
+          vim.inspect({ mode, key, literal, immediate, expr, attached }),
+          vim.inspect(expected),
+          vim.inspect(actual),
+          tostring(retained)
+        )
+      end
+    end
     for _, mode in ipairs({ "i", "c" }) do
       for _, key in ipairs({ "j", "jk" }) do
         for _, literal in ipairs({ false, true }) do
           for _, immediate in ipairs({ true, false }) do
-            ui.exec("prepare(...)", mode, key, literal, immediate)
-            ui.input(mode == "i" and "i" or ":")
-            ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
-            vim.wait(25)
-            ui.input("<F4>jk")
-            local rest = key == "j" and "k" or ""
-            expect(
-              { { "new" }, (mode == "i" and rest or "") .. "a", mode == "c" and rest or "" },
-              ui.exec("return result()"),
-              "host must see its own mapping before rebinding " .. mode .. key
-            )
-            ui.input("<Esc>")
-            ui.eventually("leave input", [[return {vim.fn.mode()=="n"}]])
-            ui.exec("cleanup()")
+            check(mode, key, literal, immediate, false, true)
+            check(mode, key, literal, immediate, true, false)
+            check(mode, key, literal, immediate, true, true)
           end
         end
+      end
+    end
+    assert(#failures == 0, table.concat(failures, "\n"))
+  end)
+end
+
+function cases.actions_native_prefix_arguments()
+  with_input(function(ui)
+    ui.exec([[
+      local api, fn = vim.api, vim.fn
+      local host=api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      local pane=api.nvim_get_current_win()
+      vim.o.timeout=false
+      function prepare(mode,prefix,route)
+        api.nvim_set_current_win(host)
+        api.nvim_set_current_line("a")
+        api.nvim_win_set_cursor(host,{1,0})
+        vim.v.errmsg = ""
+        local seen = {}
+        local function note(v) seen[#seen+1]=v end
+        vim.keymap.set(mode,prefix,function() note("host") return "H" end,
+          {buffer=true,expr=true,nowait=true})
+        local sub = require("devon").actions.attach(0,{
+          { mode="!", key=prefix.."k", fn=function() note("pane") end },
+        },{winid=pane,help_key=false})
+        local function redirect()
+          if route=="off" then return sub:detach() end
+          if route=="type" then return end
+          note(fn.getchar(1))
+          note(fn.getchar(0))
+          if route=="argument" then vim.cmd("noautocmd wincmd w") end
+        end
+        vim.keymap.set(mode,"<F4>",route=="cmd" and "<Cmd>noautocmd wincmd w<CR>" or redirect,
+          {buffer=true})
+        function result()
+          return {seen,fn.getline(1),fn.getcmdline(),vim.v.errmsg}
+        end
+        function finish()
+          sub:detach()
+          vim.keymap.del(mode,"<F4>",{buffer=true})
+          vim.keymap.del(mode,prefix,{buffer=true})
+        end
+      end
+    ]])
+    for _, mode in ipairs({ "i", "c" }) do
+      local function check(prefix, route, keys, expected, text)
+        ui.exec("prepare(...)", mode, prefix, route)
+        local start = mode == "i" and "i" or ":"
+        ui.input("qa" .. start)
+        ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
+        vim.wait(25)
+        ui.input("<F4>" .. keys)
+        expect(
+          { expected, (mode == "i" and text or "") .. "a", mode == "c" and text or "", "" },
+          ui.exec("return result()"),
+          mode .. " " .. route .. " " .. prefix
+        )
+        ui.input("<Esc>q")
+        ui.eventually("leave input", [[return {vim.fn.mode()=="n" and vim.fn.reg_recording()==""}]])
+        expect(
+          start .. "<F4>" .. keys .. "<Esc>",
+          ui.exec([[return vim.fn.keytrans(vim.fn.getreg("a"))]]),
+          "record each physical key once"
+        )
+        ui.exec("finish()")
+      end
+      check("j", "read", "x", { 120, 120 }, "")
+      check("j", "read", "j", { 106, 106 }, "")
+      check("j", "argument", "xjk", { 120, 120, "pane" }, "")
+      check("j", "off", "jk", { "host" }, "Hk")
+      check("j", "off", "xjk", { "host" }, "xHk")
+      check("j", "type", "xjk", { "host" }, "xHk")
+      for _, prefix in ipairs({ "𐀀", "<F6>" }) do
+        check(prefix, "cmd", prefix .. "k", { "pane" }, "")
       end
     end
   end)
@@ -8479,11 +8619,15 @@ local function launch(name)
     }, { text = true, timeout = 10000 })
   end
 end
-launch(names[1])
+-- Keep the expanded input matrix inside the offline suite deadline.
+local concurrency = 3
+for i = 1, concurrency do
+  launch(names[i])
+end
 for i, name in ipairs(names) do
-  launch(names[i + 1])
   local result = running[name]:wait()
   running[name] = nil
+  launch(names[i + concurrency])
   if result.code ~= 0 or result.signal ~= 0 then
     failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
       name,

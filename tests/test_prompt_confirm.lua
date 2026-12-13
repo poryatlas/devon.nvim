@@ -1889,6 +1889,19 @@ end
 function cases.prompt_commit_without_safe_state()
   for _, embedded in ipairs({ false, true }) do
     for _, route in ipairs({
+      "chain_native_paste",
+      "expr_drain",
+      "native_paste",
+      "normal_native_paste",
+      "paste_read",
+      "normal_paste_read",
+      "paste_drain",
+      "normal_paste_drain",
+      "edit_read",
+      "normal_edit_read",
+      "paste_now",
+      "paste_plain",
+      "paste_peek",
       "edit",
       "literal_edit",
       "normal_literal_edit",
@@ -1938,6 +1951,11 @@ function cases.prompt_commit_without_safe_state()
           vim.keymap.set("i","<F3>",function()
             vim.wait((route=="slow" or route=="mapped" or route=="revoked") and 100 or 10)
             if route:match("read$") then vim.fn.getchar(0) end
+            if route=="expr_drain" then
+              assert(vim.fn.getchar(0)==string.byte("k"))
+              assert(vim.fn.getchar(0)==0)
+              vim.wait(12)
+            end
             if route=="peek" then vim.fn.getchar(1) end
             if route=="revoked" then h:cancel() end
             if route:match("literal_") then return "<Ignore>" end
@@ -1945,9 +1963,32 @@ function cases.prompt_commit_without_safe_state()
           end,{buffer=true,expr=true})
           vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(host) end,{buffer=true})
           vim.keymap.set("i","<F5>",function() vim.wait(10); return "more" end,{buffer=true,expr=true})
+          if route:match("native_paste$") then
+            local wait = route=="chain_native_paste" and "" or "call wait(10, 0) | "
+            vim.keymap.set("i","<F6>",
+              "<Cmd>" .. wait .. "call getchar(0) | call wait(12, 0) | " ..
+              "call nvim_paste('more', v:false, -1)<CR>",{buffer=true})
+            return
+          end
           vim.keymap.set("i","<F6>",function()
             vim.wait(10)
-            api.nvim_buf_set_text(0,0,5,0,5,{"more"})
+            if route:match("_drain$") then
+              assert(vim.fn.getchar(0)==string.byte("k"))
+              assert(vim.fn.getchar(0)==0)
+            elseif route:match("_read$") or route=="paste_now" then
+              assert(vim.fn.getchar(0)==0)
+            elseif route=="paste_peek" then
+              vim.fn.getchar(1)
+            end
+            if route:find("paste_") or route:find("edit_read") then
+              if route~="paste_now" then vim.wait(12) end
+            end
+            if route:find("paste_") then
+              assert(api.nvim_paste("more",false,-1))
+            else
+              api.nvim_buf_set_text(0,0,5,0,5,{"more"})
+            end
+            assert(api.nvim_get_current_line()=="draftmore")
           end,{buffer=true})
           ]],
           embedded,
@@ -1972,6 +2013,19 @@ function cases.prompt_commit_without_safe_state()
           expect(0, ui.exec("return #results"), "accept does not commit")
         end
         local keys = {
+          chain_native_paste = "<CR><F3><F6>",
+          expr_drain = "<CR><F3>k",
+          native_paste = "<CR><F6>",
+          normal_native_paste = "<CR><F6>",
+          paste_read = "<CR><F6>",
+          normal_paste_read = "<CR><F6>",
+          paste_drain = "<CR><F6>k",
+          normal_paste_drain = "<CR><F6>k",
+          edit_read = "<CR><F6>",
+          normal_edit_read = "<CR><F6>",
+          paste_now = "<CR><F6>",
+          paste_plain = "<CR><F6>",
+          paste_peek = "<CR><F6>",
           edit = "<CR><F6>",
           literal_edit = "<CR><F3><F6>",
           normal_literal_edit = "<CR><F3><F6>",
@@ -2007,6 +2061,19 @@ function cases.prompt_commit_without_safe_state()
         end
         ui.eventually("prompt finished", "return {#results>0, h.phase}")
         local values = {
+          chain_native_paste = "draftmore",
+          expr_drain = "draft",
+          native_paste = "draftmore",
+          normal_native_paste = "draftmore",
+          paste_read = "draftmore",
+          normal_paste_read = "draftmore",
+          paste_drain = "draftmore",
+          normal_paste_drain = "draftmore",
+          edit_read = "draftmore",
+          normal_edit_read = "draftmore",
+          paste_now = "draftmore",
+          paste_plain = "draftmore",
+          paste_peek = "draftmore",
           edit = "draftmore",
           literal_edit = "draftmore",
           normal_literal_edit = "draftmore",
@@ -2036,6 +2103,7 @@ function cases.prompt_commit_without_safe_state()
         expect(
           { { values[route] }, ignored, false, true },
           ui.exec([[
+            assert(vim.v.errmsg=="",vim.v.errmsg)
             assert(vim.on_key()==observers,"transient input observer was not removed")
             return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
           ]]),
@@ -2152,6 +2220,165 @@ end
 
 function cases.modal_cancel_after_read()
   modal_cancel_in_expression(true)
+end
+
+function cases.modal_close_all_snapshot()
+  local failures = {}
+  for _, first in ipairs({ "confirm", "prompt" }) do
+    for _, second in ipairs({ "confirm", "prompt", "pane" }) do
+      for _, route in ipairs({ "client", "direct", "other", "plain", "default" }) do
+        attached(function(ui)
+          ui.exec(
+            [[
+            local first, second, route = ...
+            local api, d = vim.api, require("devon")
+            local owner = api.nvim_get_current_win()
+            local form
+            if second == "pane" then
+              form = d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(owner)
+            end
+            local function open(kind, client, events, reenter)
+              local opts = {client=client,owner_win=owner}
+              if kind == "confirm" then
+                opts.title = client
+                opts.cancel_on = {
+                  is_cancelled=function() return false end,
+                  on_cancel=function() return function() table.insert(events,"off") end end,
+                }
+              else
+                opts.default = "draft"
+                if kind == "pane" then opts.pane = form:pane("entry") end
+              end
+              local new = kind == "confirm" and d.confirm or d.prompt
+              local h = new(opts,function(v)
+                table.insert(events,"done "..tostring(v))
+                if reenter and route ~= "plain" then
+                  if second == "confirm" then api.nvim_feedkeys("", "mx", false)
+                  else vim.wait(15) end
+                end
+              end)
+              local yes = kind == "confirm" and "confirm" or "submit"
+              h:on(yes,function() table.insert(events,yes) end)
+              h:on("cancel",function() table.insert(events,"cancel") end)
+              h:on("close",function(v) table.insert(events,"close "..tostring(v)) end)
+              return h
+            end
+            a,b={},{}
+            x = open(first,"a",a,true)
+            y = open(second,route=="other" and "b" or "a",b,false)
+            local function cleanup()
+              if route=="direct" then x:cancel()
+              elseif route=="default" then d.close_all()
+              else d.close_all({client="a"}) end
+              complete=true
+            end
+            if second=="confirm" then
+              vim.keymap.set("n","<F4>",cleanup,{buffer=true})
+            else
+              api.nvim_create_autocmd("InsertLeave",{buffer=0,once=true,
+                callback=function() vim.schedule(cleanup) end})
+            end
+          ]],
+            first,
+            second,
+            route
+          )
+          if second ~= "confirm" then
+            ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          end
+          ui.input(second == "confirm" and "l<F4><CR>" or "<CR>")
+          ui.eventually("both delivered", "return {complete==true and #a>=3 and #b>=3, {a,b}}")
+          local function expected(kind, yes)
+            local confirmed = kind == "confirm"
+            local value = confirmed and tostring(yes) or yes and "draft" or "nil"
+            return {
+              yes and (confirmed and "confirm" or "submit") or "cancel",
+              "close " .. value,
+              "done " .. value,
+              confirmed and "off" or nil,
+            }
+          end
+          local actual = ui.exec("x:cancel(); y:cancel(); return {a,b}")
+          if
+            not vim.deep_equal(
+              { expected(first, false), expected(second, route == "direct" or route == "other") },
+              actual
+            )
+          then
+            failures[#failures + 1] =
+              table.concat({ first, second, route, vim.inspect(actual) }, " ")
+          end
+        end)
+      end
+    end
+  end
+  assert(#failures == 0, table.concat(failures, "\n"))
+end
+
+function cases.prompt_close_all_during_release()
+  for _, embedded in ipairs({ false, true }) do
+    local f = embedded and pane_fixture()
+    local events = {}
+    local handle = prompt(
+      { client = "releasing", pane = f and f.pane or nil, default = "draft" },
+      record(events, "done")
+    )
+    local draft = api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    handle:on("submit", record(events, "submit"))
+    local fired = false
+    api.nvim_create_autocmd(f and "BufEnter" or "BufWipeout", {
+      buffer = f and f.original or draft,
+      once = true,
+      callback = function()
+        fired = true
+        devon.close_all({ client = "releasing" })
+      end,
+    })
+    request_commit(draft)
+    safe_state(draft)
+    wait_for(function()
+      return #events >= 3
+    end, "release did not finish")
+    assert(fired)
+    expect(
+      expected_terminal("cancel", arguments(), nil),
+      events,
+      "close_all still revokes during release"
+    )
+    still_closed(handle, draft)
+    if f then
+      f.destroy()
+    end
+  end
+end
+
+function cases.modal_close_all_successors()
+  for _, explicit in ipairs({ false, true }) do
+    local owner = api.nvim_get_current_win()
+    local first_error, successor, events = {}, nil, {}
+    local first = confirm({ title = "First", client = "scope" }, function(ok)
+      events[#events + 1] = ok
+      successor = confirm({ title = "New", client = "scope", owner_win = owner }, function() end)
+      if explicit then
+        devon.close_all({ client = "scope" })
+      end
+    end)
+    first:on("cancel", function()
+      error(first_error, 0)
+    end)
+    confirm({ title = "Second", client = "scope" }, function(ok)
+      events[#events + 1] = ok
+      error("second failure")
+    end)
+    local ok, err = pcall(devon.close_all, { client = "scope" })
+    assert(not ok and rawequal(first_error, err), "retain the first error")
+    expect({ false, false }, events, "finish both old requests")
+    expect(not explicit, successor:is_open(), "only a new cleanup can include a successor")
+    successor:cancel()
+  end
 end
 
 function cases.modal_cleanup_can_retry_outside_lock()

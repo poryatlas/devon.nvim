@@ -339,13 +339,25 @@ local function height_scroll(win, previous, current)
     (revealed >= math.min(0, delta) and revealed <= math.max(0, delta))
     or previous.buf ~= current.buf
     or previous.tick ~= current.tick
-    or vim.wo[win].scrolloff > 0
     or before.skipcol ~= 0
     or after.skipcol ~= 0
     or last < first
     or last - first >= math.max(previous.size[1], current.size[1])
   then
     return true
+  end
+  -- With scrolloff, classify a scroll as intentional only if both views
+  -- fit the requested context. Check the lower margin for reflow too.
+  local margin = vim.wo[win].scrolloff
+  if margin > 0 then
+    local function fits(frame)
+      local row = frame.view.lnum - frame.view.topline
+      return row >= margin and row + margin < frame.size[1]
+    end
+    last = last + margin
+    if not fits(previous) or not fits(current) or last > api.nvim_buf_line_count(current.buf) then
+      return true
+    end
   end
   local height = api.nvim_win_text_height(win, { start_row = first - 1, end_row = last - 1 })
   return height.all ~= last - first + 1 or height.fill ~= 0

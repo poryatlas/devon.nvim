@@ -147,6 +147,10 @@ function Prompt:_stop_work()
     self.timer:close()
     self.timer = nil
   end
+end
+
+function Prompt:_unregister()
+  self.phase = "closed"
   guard.unregister_instance(self.registry)
   self.registry = nil
 end
@@ -227,12 +231,12 @@ function Prompt:_settle()
     and self.lease.hidden_at_release
     and api.nvim_get_current_buf() == self.lease.orig_bufnr
   self:_restore_origin(focused or self.native_focus, restored or returned_hidden_pane)
-  -- Host callbacks during release, teardown or focus restoration can close the owner.
-  if value ~= nil and self.owner_win and not visible(self.owner_win) then
+  -- Release and focus callbacks can close the owner or revoke the whole client.
+  if self.cancel_requested or (value ~= nil and self.owner_win and not visible(self.owner_win)) then
     value = nil
   end
   self.lease, self.float = nil, nil
-  self.phase = "closed"
+  self:_unregister()
   self.events.finish(value == nil and "cancel" or "submit", value)
   if release_error then
     error(release_error.err, 0)
@@ -432,12 +436,15 @@ function Prompt:_commit(wake, queued)
   -- A nested wait can run our wake before the mapping returns its text.
   -- Recheck even on a marker since a host mapping can also emit <Ignore>.
   local busy = wake ~= "SafeState" and fn.state("m") ~= ""
-  if busy or (queued and fn.state("S") ~= "") or guard._textlocked() then
+  local locked = guard._textlocked()
+  if busy or (queued and fn.state("S") ~= "") or locked then
     if not self.commit_observer then
+      -- An expression releases textlock when it returns. A command mapping
+      -- can keep editing after it reads the last key, so wait for input idle.
       self.commit_observer = guard._after_input(function()
         self.commit_observer = nil
         self:_commit("marker")
-      end)
+      end, not locked)
     end
     return
   end
@@ -690,14 +697,7 @@ function M.open(opts, done)
   end
 
   local ok, err = pcall(function()
-    self.registry = guard.register_instance({
-      client = opts.client,
-      owned_scratch = true,
-      destroy = function()
-        self:cancel()
-        return self.phase == "closed"
-      end,
-    })
+    self.registry = guard._register_modal(opts.client, self)
     if pane then
       self.lease = pane:_takeover(create_buffer, function()
         self.lease_lost = true
@@ -744,7 +744,7 @@ function M.open(opts, done)
     end
   end)
   if not ok then
-    self.phase = "closed"
+    self:_unregister()
     self:_stop_work()
     if self.lease then
       pcall(self._restore_title, self)

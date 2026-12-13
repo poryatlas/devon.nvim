@@ -1217,6 +1217,10 @@ local function split_roundtrip(background, routes, opts)
             local function set_view(win,line,top)
               api.nvim_win_call(win,function() vim.fn.winrestview({lnum=line,topline=top}) end)
             end
+            if opts.scrolloff=="local" then vim.wo[w].scrolloff,vim.wo[other].scrolloff=1,-1
+            elseif opts.scrolloff=="global" then vim.go.scrolloff=1 end
+            if opts.reflow=="fold" then vim.cmd("15,18fold")
+            elseif opts.reflow=="wrap" then api.nvim_buf_set_lines(0,18,19,false,{string.rep("w",75)}) end
             set_view(w,20,18)
             set_view(other,40,38)
             vim.cmd("redraw!")
@@ -1225,6 +1229,7 @@ local function split_roundtrip(background, routes, opts)
               return {api.nvim_win_get_width(win),api.nvim_win_get_height(win),v.lnum,v.topline}
             end
             local expected = {view(w),view(other)}
+            if opts.reflow=="fold" then assert(vim.fn.foldclosed(18)==15 and expected[1][4]==15) end
             if vertical then assert(expected[1][1]==79-width and expected[2][1]==width) end
             local host
             if background then
@@ -1316,6 +1321,9 @@ local function split_roundtrip(background, routes, opts)
                   end
                 end
               elseif height then
+                if opts.reflow=="wrap" then
+                  assert(api.nvim_win_text_height(w,{start_row=18,end_row=18}).all>1)
+                end
                 if direction or between or auto_height or route=="height_repeat" then
                   vim.o.cmdheight=3
                   if route~="height_repeat" then vim.cmd("redraw!") end
@@ -1390,6 +1398,11 @@ local function split_roundtrip(background, routes, opts)
               assert(not api.nvim_win_is_valid(other) and #api.nvim_list_wins()==(background and 2 or 1))
             else
               local actual={view(w),view(other)}
+              if opts.scrolloff then
+                local inherited=opts.scrolloff=="global"
+                assert(vim.wo[w][0].scrolloff==(inherited and -1 or 1))
+                assert(vim.wo[w].scrolloff==1 and vim.wo[other].scrolloff==(inherited and 1 or 0))
+              end
               if route=="move" then
                 expected[2][3],expected[2][4]=60,actual[2][4]
               elseif height then
@@ -1490,8 +1503,18 @@ end
 
 function cases.height_scroll_direction()
   local routes = { "height_grow_auto", "height_shrink_auto", "height_grow", "height_shrink" }
-  split_roundtrip(false, routes, { width = 21 })
-  split_roundtrip(true, routes, { width = 21 })
+  for _, scope in ipairs({ false, "local", "global" }) do
+    split_roundtrip(false, routes, { width = 21, scrolloff = scope })
+    split_roundtrip(true, routes, { width = 21, scrolloff = scope })
+  end
+  split_roundtrip(false, { "height_repeat_auto" }, { width = 21, scrolloff = "global" })
+  for _, reflow in ipairs({ "fold", "wrap" }) do
+    split_roundtrip(
+      false,
+      { "height_shrink_auto" },
+      { width = 21, scrolloff = "local", reflow = reflow }
+    )
+  end
 end
 
 function cases.height_divider_roundtrip()

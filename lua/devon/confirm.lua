@@ -643,14 +643,7 @@ function M.open(opts, done)
     self:_settle(accepted)
   end)
   local ok, err = pcall(function()
-    self.registry = guard.register_instance({
-      client = opts.client,
-      owned_scratch = true,
-      destroy = function()
-        self:cancel()
-        return self.phase == "closed"
-      end,
-    })
+    self.registry = guard._register_modal(opts.client, self)
     self:_observe()
     if not self:_authorized() then
       self:cancel()

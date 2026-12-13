@@ -1321,7 +1321,7 @@ local function prepare_input(outer_mode, bridge)
   end
   local previous = input_guards[bufnr]
   if previous and previous.mode == mode and (bridge or not previous.bridge) then
-    return true
+    return previous
   end
   disarm(bufnr)
   local pending = { mode = mode, guards = {}, bridge = bridge }
@@ -1351,17 +1351,21 @@ local function prepare_input(outer_mode, bridge)
   end
   for _, slot in vim.spairs(groups[mode]) do
     if not slot.ownership.replaced then
-      -- An existing longer binding may outrank our single-key guard.
-      -- Expressions run before on_key. Protect them up front, leaving
-      -- active dispatchers and other host mappings visible to the caller.
+      -- A redirecting host callback may inspect or replace either
+      -- expression or ordinary mappings. Leave both visible until it
+      -- returns. Unclaimed prefixes still need a gate for raw input.
       local prefix = guard_prefix(bufnr, mode, slot.key)
       local full = vim.fn.maparg(slot.key, mode, false, true)
-      if full.lhs and (not bridge or (not slot.generation and full.expr == 1)) then
+      local short = vim.fn.maparg(prefix, mode, false, true)
+      if bridge then
+        if not slot.generation and (full.lhs or short.lhs) then
+          pending.conflict = pending.conflict or {}
+          pending.conflict[slot.lhs:byte()] = true
+        end
+      elseif full.lhs then
         plan(slot.key)
       end
-      local short = vim.fn.maparg(prefix, mode, false, true)
-      local peer = groups[mode][short.lhsraw]
-      if not bridge or not short.lhs or (short.expr == 1 and not (peer and peer.generation)) then
+      if not bridge or not short.lhs then
         plan(prefix)
       end
     end
@@ -1386,7 +1390,27 @@ local function prepare_input(outer_mode, bridge)
   if next(pending.guards) or not bridge then
     input_guards[bufnr] = pending
     synced_win, synced_buf = nil, nil
-    return true
+  end
+  return pending
+end
+
+local pending_prefix
+local function release_prefix()
+  local head = pending_prefix
+  pending_prefix = nil
+  if not head then
+    return
+  end
+  local argument
+  if head.argument and vim.fn.getchar(1) == head.argument:byte() then
+    argument = vim.fn.getcharstr(0)
+  end
+  if vim.fn.getchar(1) == head.key:byte() then
+    local first = vim.fn.getcharstr(0, { simplify = false })
+    api.nvim_feedkeys(vim.keycode(key_notation(first)), "im", false)
+  end
+  if argument then
+    api.nvim_feedkeys(argument, "im", false)
   end
 end
 
@@ -1394,6 +1418,9 @@ local function stop_observing_input()
   if key_watcher then
     vim.on_key(nil, key_watcher)
     key_watcher = nil
+    -- A redirecting callback may also detach the final subscription.
+    -- Return its pending prefix to normal lookup before retiring.
+    release_prefix()
   end
 end
 
@@ -1404,42 +1431,90 @@ local cmdline_edits = {
   [vim.keycode("<S-Insert>")] = true,
 }
 
--- on_key can see a mapped prefix after a silent focus change. Keep the
--- host mapping visible until then: the redirecting callback can inspect or
--- replace it. Expression mappings have already run by this point.
-local function redirected_prefix(mode, typed)
-  local winid, bufnr = api.nvim_get_current_win(), api.nvim_get_current_buf()
-  if winid == synced_win and bufnr == synced_buf then
+-- A host command can redirect silently. Waiting for on_key on the next
+-- mapping would let Neovim evaluate its expression before we know which
+-- window owns it. Preserve just its first key, without a synthetic sentinel
+-- visible to getchar(1), and let native lookup consume the suffix once.
+local function hold_prefix(mode, conflict, caller)
+  local byte = vim.fn.getchar(1)
+  local argument
+  -- The command can take a raw argument before changing windows. Never
+  -- split a possible host mapping to look beyond it.
+  if
+    not conflict[byte]
+    and byte >= 32
+    and byte <= 126
+    and vim.fn.mapcheck(key_notation(string.char(byte)), mode) == ""
+  then
+    argument = vim.fn.getcharstr(0)
+    byte = vim.fn.getchar(1)
+  end
+  if conflict[byte] then
+    local key = vim.fn.getcharstr(0, { simplify = false })
+    local raw = vim.keycode(key_notation(key))
+    pending_prefix = { key = key, raw = raw, mode = mode, caller = caller, argument = argument }
+    api.nvim_feedkeys(raw, "in", false)
+  end
+  if argument then
+    api.nvim_feedkeys(argument, "im", false)
+  end
+end
+
+-- on_key precedes the CR-terminated payload. Preserve Lua references as
+-- opaque decimal strings and leave unrecognized command encodings alone.
+local function before_command(mode, key, typed, conflict)
+  if typed == "" or key:byte() ~= 0x80 then
     return
   end
-  local group = slots[bufnr] and slots[bufnr][mode]
-  if not group then
+  local map = vim.fn.maparg(key_notation(typed), mode, false, true)
+  if map.expr ~= 0 then
     return
   end
-  for lhs, slot in pairs(group) do
-    if
-      not slot.generation
-      and not slot.ownership.replaced
-      and vim.startswith(lhs, typed)
-      and subscriber(slot, winid)
-    then
-      local map = vim.fn.maparg(key_notation(typed), mode, false, true)
-      if map.lhs and map.expr ~= 1 then
-        local sequence = next_entry
-        sync_current()
-        if slot.generation then
-          return {
-            lhs = typed,
-            keys = { typed },
-            mode = mode,
-            bufnr = bufnr,
-            winid = winid,
-            sequence = sequence,
-          }
-        end
-      end
-      return
+  local command
+  if key == vim.keycode("<Cmd>") and map.rhs then
+    command = vim.keycode(map.rhs):sub(#key + 1):match("^([ -~]*\r)")
+  end
+  if not (map.callback or command) then
+    return
+  end
+  local payload = {}
+  while true do
+    local byte = vim.fn.getchar(1)
+    if command and byte ~= command:byte(#payload + 1) then
+      break
     end
+    if byte == 13 then
+      payload[#payload + 1] = vim.fn.getcharstr(0)
+      hold_prefix(mode, conflict, map.callback)
+      break
+    end
+    if not command and (byte < 48 or byte > 57) then
+      break
+    end
+    payload[#payload + 1] = vim.fn.getcharstr(0)
+  end
+  if #payload > 0 then
+    api.nvim_feedkeys(table.concat(payload), "in", false)
+  end
+end
+
+-- Neovim 0.12 also notifies on_key for getchar() from a running mapping.
+-- A key read there belongs to the host, regardless of the current window.
+local function reading_argument(caller)
+  local index = 2
+  while true do
+    local frame = debug.getinfo(index, "f")
+    if not frame then
+      return false
+    end
+    if
+      frame.func == caller
+      or frame.func == vim.call
+      or frame.func == vim.api.nvim_call_function
+    then
+      return true
+    end
+    index = index + 1
   end
 end
 
@@ -1455,7 +1530,6 @@ local function observe_input(mode)
   then
     stop_observing_input()
   elseif not key_watcher then
-    local deferred
     key_watcher = vim.on_key(function(key, typed)
       if input_key then
         return
@@ -1464,34 +1538,27 @@ local function observe_input(mode)
       -- dispatcher. Its subscription cutoff ends with that native key.
       replaying_key = nil
       local current = input_mode()
-      if deferred then
-        local batch = deferred
-        if
-          current ~= batch.mode
-          or api.nvim_get_current_buf() ~= batch.bufnr
-          or api.nvim_get_current_win() ~= batch.winid
-        then
-          deferred = nil
-        elseif key == ignore and typed == ignore then
-          deferred = nil
-          replaying_key = batch
-          api.nvim_feedkeys(table.concat(batch.keys), "im", false)
-          return ""
-        else
-          batch.keys[#batch.keys + 1] = typed
-          return ""
-        end
+      local head = pending_prefix
+      if head and current ~= head.mode then
+        return
       end
-      if (current == "i" or current == "c") and typed ~= "" then
-        deferred = redirected_prefix(current, typed)
-        if deferred then
-          -- Discarding a resolved mapping also discards keys inserted
-          -- in front of its payload. Return the original input to native
-          -- lookup at the end of the batch, preserving the suffix order.
-          -- Mark this no-op as typed to distinguish it from a mapped one.
-          api.nvim_feedkeys(ignore, "nt", false)
-          return ""
+      -- If the command didn't consume its argument, release the
+      -- following prefix before Neovim batches ordinary insert text.
+      if head and head.argument == key then
+        if not reading_argument(head.caller) then
+          sync_current(true)
+          release_prefix()
         end
+        return
+      end
+      pending_prefix = nil
+      if head and key == head.key and typed == "" then
+        if reading_argument(head.caller) then
+          return
+        end
+        sync_current(true)
+        api.nvim_feedkeys(head.raw, "im", false)
+        return ""
       end
       -- A command-line character may trigger host code before the next
       -- mapping executes, but after its lhs or Lua reference was resolved.
@@ -1504,7 +1571,10 @@ local function observe_input(mode)
       elseif (current == "i" or current == "c") and key ~= typed then
         -- A host mapping can redirect without nested enter events. Cover
         -- unclaimed prefixes, leaving the host's existing maps callable.
-        prepare_input(current, true)
+        local bridge = prepare_input(current, true)
+        if bridge and bridge.conflict then
+          before_command(current, key, typed, bridge.conflict)
+        end
       end
     end)
   end
@@ -1656,6 +1726,7 @@ local function watch_focus()
         end
       end
       if name == "SafeState" then
+        pending_prefix = nil
         prune_subscriptions()
         replaying_key = nil
       end

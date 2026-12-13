@@ -142,10 +142,16 @@ function guard._textlocked()
   return not ok
 end
 
--- getchar() can consume a wake-up key. A Lua caller above a prepare
--- callback means a nested wait is still processing events. Resume once
--- we return to the native loop, without waking an idle loop or polling.
-function guard._after_unwind(callback)
+-- A Lua caller above the event callback means a nested wait is still
+-- running. A Vimscript mapping has no such frame, but state("S") stays
+-- set while it handles input, even if getchar() drained the typeahead.
+local function unwound(ready)
+  return not debug.getinfo(3, "f") and (not ready or ready())
+end
+
+-- getchar() can consume a wake-up key. Resume once we return to the
+-- native loop, without waking an idle loop or polling.
+function guard._after_unwind(callback, ready)
   local prepare = assert(vim.uv.new_prepare())
   local function cancel()
     callback = nil
@@ -154,7 +160,7 @@ function guard._after_unwind(callback)
     end
   end
   prepare:start(function()
-    if not debug.getinfo(2, "f") then
+    if unwound(ready) then
       prepare:close()
       vim.schedule(function()
         if callback then
@@ -168,8 +174,8 @@ end
 
 -- Wait for an unmapped no-op behind the current typeahead. A mapping may
 -- return no text, so neither a change event nor SafeState is guaranteed.
-function guard._after_input(callback)
-  local marker = vim.keycode("<Ignore>")
+function guard._after_input(callback, wait_mapping)
+  local marker, command = vim.keycode("<Ignore>"), vim.keycode("<Cmd>")
   local observer, cancel
   local function remove()
     if observer then
@@ -184,10 +190,22 @@ function guard._after_input(callback)
       callback()
     end
   end
-  cancel = guard._after_unwind(deliver)
+  local function ready()
+    return not wait_mapping or vim.fn.state("S") == ""
+  end
+  cancel = guard._after_unwind(deliver, ready)
   observer = vim.on_key(function(key)
-    if key == marker then
-      vim.schedule(deliver)
+    if wait_mapping ~= nil and key == command then
+      -- An expression can be followed by a command in the same burst.
+      wait_mapping = true
+    elseif key == marker then
+      vim.schedule(function()
+        -- getchar() may report the marker to on_key while the host mapping
+        -- is still running. Leave its unwind callback armed in a nested wait.
+        if unwound(ready) then
+          deliver()
+        end
+      end)
     end
   end)
   vim.api.nvim_feedkeys(marker, "n", false)
@@ -527,6 +545,7 @@ end
 ---@field id integer
 ---@field client? string
 ---@field owned_scratch boolean
+---@field modal? { cancel_requested?: boolean }
 ---@field destroy fun():boolean? A false result keeps a deferred disposal registered.
 
 ---@type { instances: table<integer, DevonLifecycleEntry> }
@@ -553,6 +572,20 @@ function guard.register_instance(entry)
   return last_instance_id
 end
 
+-- A modal remains revocable until it starts dispatching its result.
+function guard._register_modal(client, request)
+  local id = guard.register_instance({
+    client = client,
+    owned_scratch = true,
+    destroy = function()
+      request:cancel()
+      return request.phase == "closed"
+    end,
+  })
+  registry.instances[id].modal = request
+  return id
+end
+
 -- A previously lent-only window can take on a managed scratch (and return it).
 function guard._set_owned_scratch(id, owned)
   local entry = registry.instances[id]
@@ -575,6 +608,11 @@ function guard.close_all(opts)
   local matching = {}
   for _, entry in pairs(instances) do
     if (client == nil and entry.owned_scratch) or (client ~= nil and entry.client == client) then
+      -- The first destroy callback can drain input or run the event loop.
+      -- Revoke all matching candidates without calling any of their handlers.
+      if entry.modal then
+        rawset(entry.modal, "cancel_requested", true)
+      end
       matching[#matching + 1] = entry
     end
   end

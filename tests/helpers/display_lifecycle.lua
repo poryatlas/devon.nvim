@@ -468,6 +468,83 @@ function M.raw_takeover(first, second, same_window, order, route)
   end
 end
 
+-- Editing a file in the sole pristine window can replace the buffer in place.
+-- Keep the first paint queued until the new document is visible.
+function M.reused_display(kind, mounted)
+  local path = vim.fn.fnamemodify(arg[0], ":p:h:h") .. "/LICENSE"
+  local routes = { "edit", "noautocmd edit", "delete", "rename" }
+  if mounted then
+    routes[#routes + 1] = "context"
+  end
+  for _, route in ipairs(routes) do
+    local b = api.nvim_get_current_buf()
+    local widget = ui[kind].new({
+      bufnr = route ~= "context" and b or nil,
+      attachment = "lent_display",
+      flush_ms = 0,
+      columns = { { id = "label", title = "Label" } },
+      show_header = false,
+    })
+    if route == "context" then
+      widget:attach({ bufnr = b, attachment = "lent_display" })
+    elseif mounted then
+      widget:mount(0)
+    end
+    local text = "old " .. kind
+    if kind == "log" then
+      widget:append(text .. "\n")
+    else
+      widget:render({ { id = "a", cells = { label = text }, label = text } })
+    end
+    vim.b.original = true
+    if route == "delete" then
+      api.nvim_buf_delete(b, { force = true })
+      api.nvim_set_current_line("HOST")
+    elseif route == "rename" then
+      vim.cmd("file renamed-display")
+    else
+      vim.cmd((route == "context" and "edit" or route) .. " " .. vim.fn.fnameescape(path))
+      assert(line(b) == "MIT License")
+      api.nvim_win_set_cursor(0, { 3, 0 })
+    end
+    assert(api.nvim_get_current_buf() == b and (vim.b.original == true) == (route == "rename"))
+    local ns = api.nvim_create_namespace("")
+    local mark = api.nvim_buf_set_extmark(b, ns, 0, 0, {})
+    local function snapshot()
+      return {
+        api.nvim_buf_get_lines(b, 0, -1, false),
+        api.nvim_buf_get_changedtick(b),
+        api.nvim_buf_get_extmark_by_id(b, ns, mark, {}),
+        api.nvim_win_get_cursor(0),
+        vim.bo.modified,
+        vim.bo.modifiable,
+        vim.bo.filetype,
+        vim.bo.undolevels,
+      }
+    end
+    local before = snapshot()
+    if route == "context" then
+      local ok, err = pcall(widget.mount, widget, 0)
+      expect_rejection(ok, err, "incompatible")
+    end
+    assert(vim.wait(1000, function()
+      return not (widget.flush_pending or widget.paint_pending or widget.cursor_pending)
+    end, 1))
+    if route == "rename" then
+      assert(line(b):find(text, 1, true), "renamed display lost its first paint")
+      widget:destroy()
+    else
+      assert(vim.deep_equal(before, snapshot()), route .. " received " .. line(b))
+      assert(not ui.buf.record(b))
+      local grant = ui.buf.attach(b, "lent_display", { ns = ns })
+      widget:destroy()
+      assert(ui.buf.record(b).writer_token == grant and vim.deep_equal(before, snapshot()))
+      ui.buf.detach(b, grant)
+    end
+    vim.cmd("bwipeout!")
+  end
+end
+
 function M.raw_matrix()
   for _, first in ipairs({ "log", "table", "tree" }) do
     for _, second in ipairs({ "log", "table", "tree" }) do

@@ -2287,6 +2287,49 @@ function cases.recovery_requires_exact_writer_at_scheduling_and_delivery()
   end
 end
 
+function cases.reused_table_display()
+  dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua").reused_display(
+    "table",
+    true
+  )
+end
+
+function cases.reused_tree_display()
+  dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua").reused_display(
+    "tree",
+    true
+  )
+end
+
+local function record_result(failures, name, result)
+  if result.code ~= 0 or result.signal ~= 0 then
+    failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
+      name,
+      result.code,
+      result.signal,
+      result.stdout or "",
+      result.stderr or ""
+    )
+  end
+end
+
+function cases.child_exit_status()
+  local failures = {}
+  record_result(
+    failures,
+    "interrupted",
+    { code = 0, signal = 15, stdout = "out\n", stderr = "err" }
+  )
+  record_result(failures, "failed", { code = 7, signal = 0 })
+  record_result(failures, "timed out", { code = 124, signal = 15 })
+  record_result(failures, "passed", { code = 0, signal = 0 })
+  expect({
+    "interrupted (exit 0, signal 15)\nout\nerr",
+    "failed (exit 7, signal 0)\n",
+    "timed out (exit 124, signal 15)\n",
+  }, failures, "every unsuccessful child reaches the suite report")
+end
+
 if arg[1] then
   vim.o.columns, vim.o.lines = 140, 40
   vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
@@ -2315,10 +2358,8 @@ for _, name in ipairs(names) do
       script,
       name,
       vim.o.runtimepath,
-    }, { text = true })
-    :wait(10000)
-  if result.code ~= 0 then
-    failures[#failures + 1] = name .. "\n" .. result.stdout .. result.stderr
-  end
+    }, { text = true, timeout = 10000 })
+    :wait()
+  record_result(failures, name, result)
 end
 assert(#failures == 0, table.concat(failures, "\n"))

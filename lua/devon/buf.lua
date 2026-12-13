@@ -20,7 +20,16 @@ local api = vim.api
 ---@field modifiable? boolean
 ---@field _prompt_reservation? table
 
----@type table<integer, { record?: BufferOwnership, wipeout: integer, holders?: table<table,boolean>, prompt_reservation?: table }>
+---@class DevonBufferLifetime
+---@field bufnr integer
+---@field key string
+---@field owners table<table,boolean>
+
+---@type table<integer, DevonBufferLifetime>
+local lifetimes = setmetatable({}, { __mode = "v" })
+local marker
+
+---@type table<integer, { record?: BufferOwnership, wipeout: integer, lifetime: DevonBufferLifetime, holders?: table<table,boolean>, prompt_reservation?: table }>
 local tracked = {}
 local attaching
 local allocating
@@ -32,6 +41,59 @@ local window_bindings = {}
 
 local function is_positive_integer(value)
   return type(value) == "number" and value > 0 and value < math.huge and value == math.floor(value)
+end
+
+-- Neovim can reuse the initial buffer number without invalidating the handle.
+-- Its local variables survive a rename or a veto, but not this replacement,
+-- even with :noautocmd. Pending readers need identity before a writer exists.
+---@param lifetime DevonBufferLifetime
+function M._same_buffer(lifetime)
+  local b = lifetime.bufnr
+  return lifetimes[b] == lifetime and api.nvim_buf_is_valid(b) and vim.b[b][lifetime.key] == marker
+end
+
+---@return DevonBufferLifetime
+function M._pin_buffer(bufnr, owner)
+  local lifetime = lifetimes[bufnr]
+  if not lifetime or not M._same_buffer(lifetime) then
+    -- Unmounted widgets may be collected without an explicit destroy.
+    -- Reuse our own marker, never a variable supplied by the caller.
+    marker = marker or ("devon:%s"):format(vim.uv.hrtime())
+    local vars, key = vim.b[bufnr], "_devon_buffer"
+    while vars[key] ~= nil and vars[key] ~= marker do
+      key = key .. "_"
+    end
+    vars[key] = marker
+    lifetime = { bufnr = bufnr, key = key, owners = setmetatable({}, { __mode = "k" }) }
+    lifetimes[bufnr] = lifetime
+  end
+  lifetime.owners[owner] = true
+  return lifetime
+end
+
+---@param lifetime DevonBufferLifetime
+function M._unpin_buffer(lifetime, owner)
+  lifetime.owners[owner] = nil
+  if not next(lifetime.owners) and M._same_buffer(lifetime) then
+    lifetimes[lifetime.bufnr] = nil
+    vim.b[lifetime.bufnr][lifetime.key] = nil
+  end
+end
+
+local function untrack(bufnr)
+  local entry = tracked[bufnr]
+  if entry then
+    tracked[bufnr] = nil
+    pcall(api.nvim_del_autocmd, entry.wipeout)
+    M._unpin_buffer(entry.lifetime, entry)
+  end
+end
+
+local function live_entry(bufnr)
+  local entry = tracked[bufnr]
+  if entry and M._same_buffer(entry.lifetime) then
+    return entry
+  end
 end
 
 local function resolve_bufnr_readonly(bufnr)
@@ -52,12 +114,11 @@ local function resolve_bufnr(bufnr)
     return nil
   end
   if not api.nvim_buf_is_valid(bufnr) then
-    local stale = tracked[bufnr]
-    if stale then
-      tracked[bufnr] = nil
-      pcall(api.nvim_del_autocmd, stale.wipeout)
-    end
+    untrack(bufnr)
     return nil
+  end
+  if tracked[bufnr] and not live_entry(bufnr) then
+    untrack(bufnr)
   end
   return bufnr
 end
@@ -67,12 +128,12 @@ local function is_owned_mode(mode)
 end
 
 local function get_record(bufnr)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   return entry and entry.record
 end
 
 function M._can_bind(bufnr, reservation)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   if entry then
     if not entry.record then
       return false, "buffer is being destroyed"
@@ -135,9 +196,8 @@ local function arm_wipeout(bufnr, entry)
       if tracked[bufnr] ~= entry then
         return
       end
-      if not api.nvim_buf_is_valid(bufnr) then
-        tracked[bufnr] = nil
-        pcall(api.nvim_del_autocmd, entry.wipeout)
+      if not M._same_buffer(entry.lifetime) then
+        untrack(bufnr)
         return
       end
       -- A later BufWipeout handler calling vim.wait() can drain vim.schedule before wipe finishes.
@@ -170,21 +230,15 @@ local function arm_wipeout(bufnr, entry)
 end
 
 local function track(bufnr, rec)
-  assert(not tracked[bufnr], "buffer is being destroyed")
+  assert(not live_entry(bufnr), "buffer is being destroyed")
+  untrack(bufnr)
   rec = rec or { owned = false, borrow_tokens = {}, decor_ns = {} }
   local entry = { record = rec, wipeout = 0 }
   -- Defer pruning until wipeout finishes so an aborted BufWipeout retains active grants.
   arm_wipeout(bufnr, entry)
+  entry.lifetime = M._pin_buffer(bufnr, entry)
   tracked[bufnr] = entry
   return rec
-end
-
-local function untrack(bufnr)
-  local entry = tracked[bufnr]
-  if entry then
-    tracked[bufnr] = nil
-    pcall(api.nvim_del_autocmd, entry.wipeout)
-  end
 end
 
 local function read_metadata(opts)
@@ -330,7 +384,7 @@ end
 -- client. A writer grant alone never transfers ownership of a lent buffer.
 function M._hold_display(bufnr, widget)
   M._check_binding(bufnr, widget._prompt_reservation)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   local holders = entry and entry.holders
   if not holders then
     local mode
@@ -345,7 +399,7 @@ function M._hold_display(bufnr, widget)
 end
 
 function M._release_owned(bufnr, owner)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   if entry and entry.holders then
     M._release_display(bufnr, owner)
   else
@@ -354,7 +408,7 @@ function M._release_owned(bufnr, owner)
 end
 
 function M._release_display(bufnr, widget)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   if not (entry and entry.holders) then
     local pending = pending_display(bufnr)
     if pending then
@@ -550,10 +604,14 @@ function M._text_width(winid)
   return math.max(0, width - (info and info.textoff or 0)), width
 end
 
-function M._watch_raw_window(winid, bufnr, on_lost, on_visibility)
+function M._watch_raw_window(raw, on_lost, on_visibility)
+  local winid, bufnr = raw.winid, raw.bufnr
   local active, pending = true, false
   local function lost()
-    return not api.nvim_win_is_valid(winid) or api.nvim_win_get_buf(winid) ~= bufnr
+    return not api.nvim_win_is_valid(winid)
+      or api.nvim_win_get_buf(winid) ~= bufnr
+      or not raw.lifetime
+      or not M._same_buffer(raw.lifetime)
   end
 
   local id = api.nvim_create_autocmd({ "BufEnter", "BufWinEnter", "User", "SafeState" }, {
@@ -653,7 +711,7 @@ end
 ---@param bufnr integer
 function M.destroy(bufnr)
   bufnr = resolve_bufnr(bufnr)
-  local entry = tracked[bufnr]
+  local entry = live_entry(bufnr)
   if not entry or not entry.record or not entry.record.owned then
     return
   end
@@ -667,22 +725,22 @@ function M.destroy(bufnr)
     if editable then
       vim.bo[bufnr].modifiable = false
     end
-    if api.nvim_buf_is_valid(bufnr) then
+    if M._same_buffer(entry.lifetime) then
       api.nvim_buf_delete(bufnr, { force = true })
     end
-    if api.nvim_buf_is_valid(bufnr) then
+    if M._same_buffer(entry.lifetime) then
       error("failed to delete owned buffer", 0)
     end
   end)
-  if not ok and editable and api.nvim_buf_is_valid(bufnr) then
+  if not ok and editable and M._same_buffer(entry.lifetime) then
     -- Keep new bindings blocked while the rollback can run OptionSet.
     pcall(function()
       vim.bo[bufnr].modifiable = prev_modifiable
     end)
   end
-  if api.nvim_buf_is_valid(bufnr) then
+  if M._same_buffer(entry.lifetime) then
     entry.record = rec
-  else
+  elseif tracked[bufnr] == entry then
     untrack(bufnr)
   end
   if not ok then
@@ -783,6 +841,10 @@ end
 local mounted = setmetatable({}, { __mode = "v" })
 
 local function unlink(raw)
+  if raw.lifetime then
+    M._unpin_buffer(raw.lifetime, raw)
+    raw.lifetime = nil
+  end
   local prior, successor = raw.prior, raw.successor
   if prior then
     prior.successor = successor
@@ -800,6 +862,9 @@ end
 -- swapping: BufWinEnter can dispose the displaced binding synchronously.
 function M._link_restore(raw)
   local prior = mounted[raw.winid]
+  if prior and not M._same_buffer(prior.lifetime) then
+    prior = nil
+  end
   -- BufWinLeave still shows the outgoing display. The outer native swap
   -- would overwrite a mount accepted here, unlike one in BufWinEnter.
   if prior and prior.bufnr ~= prior.previous then
@@ -819,6 +884,7 @@ function M._link_restore(raw)
   if prior and raw.previous == prior.bufnr then
     raw.prior, prior.successor = prior, raw
   end
+  raw.lifetime = M._pin_buffer(raw.bufnr, raw)
   mounted[raw.winid] = raw
 end
 
@@ -843,7 +909,7 @@ local function can_restore(raw)
 end
 
 function M._restore_display(owner, raw, restore)
-  while restore and can_restore(raw) do
+  while restore and raw.lifetime and M._same_buffer(raw.lifetime) and can_restore(raw) do
     local previous = raw.previous
     raw.restoring = true
     local ok, err = pcall(owner._restore_raw, owner, raw)

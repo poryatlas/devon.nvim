@@ -2230,6 +2230,9 @@ local function one_shot_and_late_append()
   end)
 end
 
+local lifecycle = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua")
+lifecycle.reused_display("log", false)
+lifecycle.reused_display("log", true)
 streaming_and_owned_undo()
 osc_termination()
 osc_interruption()

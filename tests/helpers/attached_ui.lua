@@ -108,7 +108,8 @@ local function run(scenario, opts)
     repeat
       local ready
       ready, actual = unpack(exec(code, ...))
-      if ready then
+      -- A nil array element arrives over RPC as the truthy vim.NIL.
+      if ready and ready ~= vim.NIL then
         return
       end
       vim.wait(10, function()
