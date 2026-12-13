@@ -119,10 +119,10 @@ function Prompt:_stop_work()
   self.updates.cancel()
   self.change_delivery.cancel()
   self.finish_delivery.cancel()
-  if self.commit_retry and not self.commit_retry:is_closing() then
-    self.commit_retry:close()
+  if self.commit_observer then
+    vim.on_key(nil, self.commit_observer)
+    self.commit_observer = nil
   end
-  self.commit_retry = nil
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
     self.augroup = nil
@@ -383,7 +383,7 @@ local function queue_change(self)
   end)
 end
 
-function Prompt:_commit(value)
+function Prompt:_commit()
   if self.phase ~= "commit_requested" then
     return
   end
@@ -396,9 +396,7 @@ function Prompt:_commit(value)
     self:_finish(nil)
     return
   end
-  value = value or self:_read()
-  self:_finish(value)
-  return value
+  self:_finish(self:_read())
 end
 
 function Prompt:_request_commit()
@@ -435,21 +433,22 @@ function Prompt:_request_commit()
       return
     end
     if fn.state("moxa") == "" then
-      local value = self:_commit()
-      -- A final empty <expr> can run this wake inside vim.wait() under
-      -- textlock, with no subsequent edit event. Retry the drained value
-      -- once after a short wait, rechecking ownership and cancellation.
-      if self.phase == "commit_requested" and not self.commit_retry then
-        self.commit_retry = vim.defer_fn(function()
-          self.commit_retry = nil
-          if self.phase == "commit_requested" then
-            if value then
-              self:_commit(value)
-            else
-              self:_finish(nil)
-            end
+      self:_commit()
+      -- A last <expr> can drain scheduled work inside vim.wait() under
+      -- textlock, then return no text at all. Queue one unmapped no-op
+      -- behind it so we can resume after the mapping, regardless of duration.
+      if self.phase == "commit_requested" and not self.commit_observer then
+        local marker = vim.keycode("<Ignore>")
+        self.commit_observer = vim.on_key(function(key)
+          if key == marker then
+            vim.on_key(nil, self.commit_observer)
+            self.commit_observer = nil
+            vim.schedule(function()
+              self:_commit()
+            end)
           end
-        end, 50)
+        end)
+        api.nvim_feedkeys(marker, "n", false)
       end
     elseif api.nvim_buf_is_valid(self.bufnr) then
       api.nvim_create_autocmd({ "TextChangedI", "TextChangedP", "CursorMovedI", "CompleteDone" }, {

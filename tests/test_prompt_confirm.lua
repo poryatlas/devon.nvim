@@ -1845,6 +1845,9 @@ function cases.prompt_commit_without_safe_state()
       "complete",
       "locked",
       "empty",
+      "slow",
+      "mapped",
+      "revoked",
       "cancel",
       "redirect",
     }) do
@@ -1854,22 +1857,29 @@ function cases.prompt_commit_without_safe_state()
           api,d=vim.api,require("devon")
           host=api.nvim_get_current_win()
           api.nvim_buf_set_lines(0,0,-1,false,{"first","second"})
-          if ... then
+          if (...) then
             form=d.layout.new({mode="float",panes={{name="entry"}}})
             assert(form:open())
             api.nvim_set_current_win(host)
           end
           results={}
+          observers=vim.on_key()
           h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
             function(v)
               api.nvim_put({}, "c", false, false)
               results[#results+1]=tostring(v)
             end)
           b=api.nvim_get_current_buf()
-          vim.keymap.set("i","<F3>",function() vim.wait(10); return "" end,{buffer=true,expr=true})
+          local route=select(2,...)
+          vim.keymap.set("i","<F3>",function()
+            vim.wait((route=="empty" or route=="locked") and 10 or 100)
+            if route=="revoked" then h:cancel() end
+            return route=="mapped" and "more" or ""
+          end,{buffer=true,expr=true})
           vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(host) end,{buffer=true})
           ]],
-          embedded
+          embedded,
+          route
         )
         ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
         local ignored = route == "all" and "all" or "SafeState"
@@ -1896,12 +1906,15 @@ function cases.prompt_commit_without_safe_state()
           complete = "<CR>",
           locked = "<CR><F3>more",
           empty = "<CR><F3>",
+          slow = "<CR><F3>",
+          mapped = "<CR><F3>",
+          revoked = "<CR><F3>",
           paste = "<CR><CR>",
           cancel = "<CR><Esc>",
           redirect = "<CR><F4>",
         }
         ui.input(keys[route])
-        if route == "single" or route == "all" or route == "empty" then
+        if keys[route] == "<CR>" or keys[route] == "<CR><F3>" then
           -- Let the child drain this batch without another input or RPC.
           vim.wait(300)
           ui.input("j")
@@ -1914,6 +1927,9 @@ function cases.prompt_commit_without_safe_state()
           complete = "draftX",
           locked = "draftmore",
           empty = "draft",
+          slow = "draft",
+          mapped = "draftmore",
+          revoked = "nil",
           paste = "draft中  ไทย",
           cancel = "nil",
           redirect = "nil",
@@ -1921,11 +1937,12 @@ function cases.prompt_commit_without_safe_state()
         expect(
           { { values[route] }, ignored, false, true },
           ui.exec([[
+            assert(vim.on_key()==observers,"transient input observer was not removed")
             return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
           ]]),
           route
         )
-        if route == "single" or route == "all" or route == "empty" then
+        if keys[route] == "<CR>" or keys[route] == "<CR><F3>" then
           expect({ 2, "first" }, ui.exec("return {vim.fn.line('.'),vim.fn.getline(1)}"), route)
         end
         ui.exec([[vim.o.eventignore=""; api.nvim_exec_autocmds("SafeState",{})]])
