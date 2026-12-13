@@ -5579,6 +5579,89 @@ function cases.actions_native_prefix_arguments()
   end)
 end
 
+function cases.actions_native_prefix_pending_keys()
+  with_input(function(ui)
+    ui.exec([[
+      local api, fn = vim.api, vim.fn
+      local host = api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      local pane = api.nvim_get_current_win()
+      function prepare(mode, key, opts)
+        api.nvim_set_current_win(host)
+        api.nvim_set_current_line("a")
+        api.nvim_win_set_cursor(host,{1,0})
+        vim.v.errmsg, vim.g.label = "", ""
+        local calls = {}
+        local function original() calls[#calls+1]="host" return "H" end
+        vim.keymap.set(mode,key,original,{buffer=true,nowait=true,expr=not opts.label})
+        local sub = not opts.bare and require("devon").actions.attach(0,{
+          {mode="!",key="jk",fn=function(ctx)
+            assert(ctx.winid==pane)
+            calls[#calls+1]="pane"
+          end},
+        },{winid=pane,help_key=false})
+        local function prepend()
+          if opts.feed then api.nvim_feedkeys(opts.text or "x",opts.feed,false) end
+        end
+        local command = opts.label and ("<Cmd>let g:label='"..opts.label.."' | noautocmd wincmd w<CR>")
+        vim.keymap.set(mode,"<F4>",command or prepend,{buffer=true})
+        function result()
+          return {calls,fn.getline(1),fn.getcmdline(),api.nvim_get_current_win()==(command and pane or host),
+            vim.g.label,vim.v.errmsg}
+        end
+        function finish()
+          if sub then sub:detach() end
+          assert(fn.maparg(key,mode,false,true).callback==original)
+          vim.keymap.del(mode,key,{buffer=true})
+          vim.keymap.del(mode,"<F4>",{buffer=true})
+        end
+      end
+    ]])
+    local failures = {}
+    for _, mode in ipairs({ "i", "c" }) do
+      local function check(key, opts)
+        ui.exec("prepare(...)", mode, key, opts)
+        ui.input(mode == "i" and "i" or ":")
+        ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
+        vim.wait(25)
+        ui.input("<F4>jk")
+        local actual = ui.exec("return result()")
+        local prepended = opts.feed and (opts.text or "x") or ""
+        local text = opts.label and "" or prepended .. (key == "j" and "Hk" or "H")
+        local expected = {
+          { opts.label and "pane" or "host" },
+          (mode == "i" and text or "") .. "a",
+          mode == "c" and text or "",
+          true,
+          opts.label or "",
+          "",
+        }
+        if not vim.deep_equal(expected, actual) then
+          failures[#failures + 1] = ("%s expected %s, got %s"):format(
+            vim.inspect({ mode, key, opts }),
+            vim.inspect(expected),
+            vim.inspect(actual)
+          )
+        end
+        ui.input("<Esc>")
+        ui.eventually("leave input", [[return {vim.fn.mode()=="n"}]])
+        ui.exec("finish()")
+      end
+      for _, key in ipairs({ "j", "jk" }) do
+        for _, feed in ipairs({ false, "in", "im" }) do
+          check(key, { feed = feed, bare = true })
+          check(key, { feed = feed })
+        end
+      end
+      check("jk", { feed = "im", text = "xyz" })
+      check("j", { label = "test" })
+      check("j", { label = "中文" })
+      check("j", { label = "一𐀀" }) -- UTF-8 continuation bytes include K_SPECIAL.
+    end
+    assert(#failures == 0, table.concat(failures, "\n"))
+  end)
+end
+
 function cases.actions_command_line_batch()
   with_input(function(ui)
     ui.exec([[

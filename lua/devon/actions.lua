@@ -1472,15 +1472,15 @@ local function before_command(mode, key, typed, conflict)
   end
   local command
   if key == vim.keycode("<Cmd>") and map.rhs then
-    command = vim.keycode(map.rhs):sub(#key + 1):match("^([ -~]*\r)")
+    command = vim.keycode(map.rhs):sub(#key + 1):match("^([^%c]*\r)")
   end
   if not (map.callback or command) then
     return
   end
-  local payload = {}
+  local payload, offset = {}, 1
   while true do
     local byte = vim.fn.getchar(1)
-    if command and byte ~= command:byte(#payload + 1) then
+    if command and (byte == 0x80 or byte ~= command:byte(offset)) then
       break
     end
     if byte == 13 then
@@ -1491,10 +1491,14 @@ local function before_command(mode, key, typed, conflict)
     if not command and (byte < 48 or byte > 57) then
       break
     end
-    payload[#payload + 1] = vim.fn.getcharstr(0)
+    -- getchar(1) peeks a byte, but getcharstr consumes a complete character.
+    -- Match the encoded RHS, including escaped K_SPECIAL bytes in UTF-8.
+    local char = vim.fn.getcharstr(0)
+    payload[#payload + 1] = char
+    offset = offset + (byte < 128 and 1 or #vim.keycode(char))
   end
   if #payload > 0 then
-    api.nvim_feedkeys(table.concat(payload), "in", false)
+    api.nvim_feedkeys(table.concat(payload), "in", true)
   end
 end
 
@@ -1542,10 +1546,11 @@ local function observe_input(mode)
       if head and current ~= head.mode then
         return
       end
-      -- If the command didn't consume its argument, release the
-      -- following prefix before Neovim batches ordinary insert text.
-      if head and head.argument == key then
-        if not reading_argument(head.caller) then
+      -- A command may leave its argument unread or prepend input. Restore
+      -- remapping as soon as the held prefix is next, before Neovim batches
+      -- it with the preceding insert text.
+      if head and (head.argument == key or (typed == "" and key ~= head.key)) then
+        if not reading_argument(head.caller) and vim.fn.getchar(1) == head.key:byte() then
           sync_current(true)
           release_prefix()
         end
