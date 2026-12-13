@@ -1,4 +1,7 @@
 local api, fn = vim.api, vim.fn
+if arg[1] then
+  vim.o.runtimepath = assert(arg[2], "child runtimepath required")
+end
 local devon = require("devon")
 local buf = require("devon.buf")
 local guard = require("devon.guard")
@@ -1091,6 +1094,98 @@ function cases.prompt_takeover_respects_new_user_mappings()
   f.destroy()
 end
 
+function cases.prompt_takeover_respects_native_surfaces()
+  for _, submit in ipairs({ false, true }) do
+    for _, variant in ipairs({ "before", "during", "title", "footer", "position", "clear", "base" }) do
+      local layout = devon.layout.new({
+        mode = "float",
+        orientation = "single",
+        width = 24,
+        height = 6,
+        border = "single",
+        panes = { { name = "entry", title = "Base", footer = "footer" } },
+      })
+      assert(layout:open())
+      local pane = layout:pane("entry")
+      local id, original = pane:winid(), pane:bufnr()
+      local function surfaces()
+        local c = api.nvim_win_get_config(id)
+        return {
+          title = c.title,
+          title_pos = c.title_pos,
+          footer = c.footer,
+          footer_pos = c.footer_pos,
+        }
+      end
+      local expected = surfaces()
+      local function change(update)
+        api.nvim_win_set_config(id, update)
+        local live = surfaces()
+        for _, name in ipairs({ "title", "footer" }) do
+          if update[name] ~= nil then
+            expected[name], expected[name .. "_pos"] = live[name], live[name .. "_pos"]
+          end
+        end
+      end
+      local both = { title = "Host", footer = "User" }
+      if variant == "before" then
+        change(both)
+      elseif variant == "title" then
+        change({ title = "Host" })
+      elseif variant == "footer" then
+        change({ footer = "User" })
+      elseif variant == "position" then
+        change({
+          title = expected.title,
+          title_pos = "right",
+          footer = expected.footer,
+          footer_pos = "left",
+        })
+      end
+      local temporary = variant ~= "before" and variant ~= "during"
+      local result
+      local handle = prompt(
+        { pane = pane, title = temporary and "Filter" or nil, default = "abc" },
+        function(value)
+          result = { value }
+        end
+      )
+      local temp = pane:bufnr()
+      if temporary and variant ~= "title" and variant ~= "position" then
+        assert(vim.inspect(surfaces().title):find("Filter", 1, true))
+        expect(expected.footer, surfaces().footer, "prompt leaves the other side alone")
+      else
+        expect(expected, surfaces(), "prompt starts with host surfaces " .. variant)
+      end
+      if variant == "during" then
+        change(both)
+      elseif variant == "base" then
+        handle:update({ title = "Filter" })
+      elseif variant == "clear" then
+        change({ title = "", footer = "" })
+        handle:update({ title = "Updated" })
+      end
+      if submit then
+        request_commit(temp)
+        safe_state(temp)
+      else
+        handle:cancel()
+      end
+      wait_for(function()
+        return result ~= nil
+      end, "embedded prompt completion")
+      expect(submit and { "abc" } or {}, result, "prompt input")
+      expect(
+        { id, id, original },
+        { pane:winid(), api.nvim_get_current_win(), pane:bufnr() },
+        "original pane"
+      )
+      expect(expected, surfaces(), "prompt returns host surfaces " .. variant)
+      layout:destroy()
+    end
+  end
+end
+
 function cases.prompt_takeover_success_and_close_all()
   for _, route in ipairs({ "submit", "q", "all", "client" }) do
     local f = pane_fixture()
@@ -1223,11 +1318,12 @@ local function watch_temp(f, wrapped)
   local takeover = f.pane._takeover
   f.pane._takeover = function(pane, make, on_lost)
     return takeover(pane, function()
-      f.temp = make()
+      local temp, reservation = make()
+      f.temp = temp
       if wrapped then
         wrapped(f.temp)
       end
-      return f.temp
+      return temp, reservation
     end, on_lost)
   end
 end
@@ -1518,6 +1614,1294 @@ end
 local attached =
   dofile(vim.fs.dirname(fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua").run
 
+function cases.prompt_title_across_relayout()
+  attached(function(ui)
+    local function resize(cols)
+      ui.resize(cols, cols == 132 and 42 or cols == 120 and 40 or 24)
+    end
+    for _, variant in ipairs({
+      "base",
+      "update",
+      "title",
+      "footer",
+      "clear_title",
+      "clear_footer",
+      "pane",
+    }) do
+      local first = variant == "update" and 80 or 120
+      resize(first)
+      ui.exec([[
+        local api, d = vim.api, require("devon")
+        form = d.layout.new({mode="float", orientation="auto", border="single",
+          panes={{name="entry",title="Base",footer="Bottom"},{name="detail"}}})
+        assert(form:open() and form:focus("entry"))
+        pane = form:pane("entry")
+        id, original, result = pane:winid(), pane:bufnr(), nil
+        input = d.prompt({pane=pane, title="Filter", default="draft"}, function(value)
+          assert(result == nil)
+          result = {value}
+        end)
+        function labels()
+          local cfg = api.nvim_win_get_config(id)
+          local function label(item)
+            return item and item[1] and item[1][1] or ""
+          end
+          return {label(cfg.title), label(cfg.footer)}
+        end
+      ]])
+      ui.eventually("embedded input", [[return {vim.fn.mode()=="i"}]])
+      expect({ "Filter", "Bottom" }, ui.exec("return labels()"), variant)
+      local active, base, footer = "Filter", "Base", "Bottom"
+      if variant == "update" then
+        active = "Updated"
+        ui.exec([[input:update({title="Updated"})]])
+      elseif variant == "pane" then
+        active, base = "New", "New"
+        ui.exec([[pane:set_chrome("left", {"New"})]])
+      elseif variant ~= "base" then
+        local side = variant:match("title$") and "title" or "footer"
+        local value = variant:match("^clear") and "" or "Host"
+        ui.exec(
+          [[local side, value = ...; vim.api.nvim_win_set_config(id, {[side]=value})]],
+          side,
+          value
+        )
+        if side == "title" then
+          active, base = value, value
+        else
+          footer = value
+        end
+      end
+      for _, cols in ipairs(first == 120 and { 132, 80, 120 } or { 120, 80 }) do
+        resize(cols)
+        ui.eventually(
+          "orientation at " .. cols,
+          [[
+          local cols = ...
+          return {vim.o.columns == cols and form:orientation() == (cols == 80 and "vertical" or "horizontal")}
+        ]],
+          cols
+        )
+        expect(
+          { active, footer },
+          ui.exec([[
+          assert(input:is_open() and pane:winid()==id and vim.api.nvim_get_current_win()==id)
+          return labels()
+        ]]),
+          variant .. " at " .. cols
+        )
+      end
+      local submit = variant == "base" or variant == "footer" or variant == "clear_title"
+      ui.input(submit and "<CR>" or "<Esc>")
+      ui.eventually("prompt released", [[return {result ~= nil}]])
+      expect(
+        { base, footer },
+        ui.exec(
+          [[
+        local submit = ...
+        assert(result[1] == (submit and "draft" or nil))
+        assert(pane:winid()==id and vim.api.nvim_get_current_win()==id and pane:bufnr()==original)
+        local final = labels()
+        form:destroy()
+        return final
+      ]],
+          submit
+        ),
+        variant .. " restored"
+      )
+    end
+  end)
+end
+
+function cases.prompt_cancel_during_insert_enter()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({
+      "client",
+      "direct",
+      "burst",
+      "stable",
+      "redirect",
+      "insert",
+      "nested_enter",
+      "nested_enter_dynamic",
+      "nested_enter_read",
+      "nested_exit",
+      "nested_exit_read",
+      "nested_exit_queued",
+      "nested_exit_only_read",
+    }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"line1","line2"})
+          api.nvim_win_set_cursor(host,{1,0})
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec(
+          [[
+          local route=...
+          if route=="redirect" then
+            other=api.nvim_open_win(api.nvim_create_buf(false,true),false,{split="right",win=host})
+          end
+          observers=vim.on_key()
+          if route=="nested_enter" or route=="nested_enter_read" then
+            vim.o.eventignore="SafeState,ModeChanged"
+          end
+          if route~="stable" and route~="insert" and not route:match("^nested_exit") then
+            api.nvim_create_autocmd("InsertEnter",{once=true,callback=function()
+              assert(vim.fn.mode()=="n")
+              if route=="redirect" then api.nvim_set_current_win(other) end
+              if route=="direct" then h:cancel() else d.close_all({client="draft"}) end
+              if route=="burst" then h:cancel(); vim.wait(5) end
+              if route=="nested_enter_dynamic" then vim.o.eventignore="SafeState,ModeChanged" end
+              if route:match("^nested_enter") then vim.wait(10) end
+              if route=="nested_enter_read" then vim.fn.getchar(0) end
+            end})
+          end
+          local function open()
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+              function(v) results[#results+1]=tostring(v) end)
+            b=api.nvim_get_current_buf()
+          end
+          if route=="burst" then vim.keymap.set("n","<F4>",open,{buffer=true}) else open() end
+          ]],
+          route
+        )
+        if route == "burst" then
+          ui.input("<F4>j")
+        elseif route:match("^nested_exit") then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec(
+            [[
+            local route=...
+            vim.o.eventignore="SafeState,ModeChanged,InsertLeave"
+            d.close_all({client="draft"})
+            if route=="nested_exit_queued" then api.nvim_feedkeys("k","n",false) end
+            if route~="nested_exit_only_read" then vim.wait(20) end
+            if route:match("read$") then vim.fn.getchar(0) end
+            if route=="nested_exit_queued" then assert(vim.fn.getchar(0)==string.byte("k")) end
+          ]],
+            route
+          )
+        elseif route == "stable" or route == "insert" then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec("d.close_all({client='draft'})")
+        end
+        if route:match("^nested") then
+          vim.wait(300)
+          local ignored = route:match("^nested_enter") and "SafeState,ModeChanged"
+            or "SafeState,ModeChanged,InsertLeave"
+          expect(
+            { { "nil" }, "closed", false, true, ignored },
+            ui.exec([[
+            return {results,h.phase,api.nvim_buf_is_valid(b),vim.on_key()==observers,vim.o.eventignore}
+          ]]),
+            route
+          )
+        end
+        ui.eventually("prompt cancelled", "return {#results>0, h.phase}")
+        vim.wait(30)
+        ui.input("j")
+        vim.wait(50)
+        local insert = route == "insert"
+        local expected_mode = (insert or route == "redirect") and "i" or "n"
+        expect(
+          {
+            { "nil" },
+            true,
+            false,
+            expected_mode,
+            insert and "jline1" or "line1",
+            expected_mode == "i" and 1 or 2,
+          },
+          ui.exec([[
+          d.close_all({client="draft"})
+          return {results,api.nvim_get_current_win()==(other or host),api.nvim_buf_is_valid(b),
+            vim.fn.mode(),api.nvim_buf_get_lines(api.nvim_win_get_buf(host),0,1,false)[1],
+            api.nvim_win_get_cursor(host)[1]}
+          ]]),
+          route
+        )
+      end)
+    end
+  end
+end
+
+function cases.prompt_enter_without_more_input()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      for _, later in ipairs({ false, true }) do
+        ui.exec(
+          [[
+          local api, d = vim.api, require("devon")
+          local pane
+          if ... then
+            form = d.layout.new({mode="float", panes={{name="entry"}}})
+            assert(form:open())
+            pane = form:pane("entry")
+          end
+          results, host = {}, api.nvim_get_current_win()
+          if not pane then
+            api.nvim_buf_set_lines(0, 0, -1, false, {"one","two"})
+            api.nvim_win_set_cursor(host,{1,0})
+          end
+          input = d.prompt({default="draft", pane=pane},function(value)
+            results[#results+1] = { value, api.nvim_get_current_win() == host }
+          end)
+        ]],
+          embedded
+        )
+        ui.eventually("ready for Enter", [[return {vim.fn.mode()=="i"}]])
+        ui.input("<CR>")
+        -- Polling the child itself can produce the missing SafeState.
+        vim.wait(300)
+        if later then
+          ui.input("j")
+          vim.wait(80)
+        end
+        expect({ { "draft", true } }, ui.exec("return results"), "Enter settles before later input")
+        ui.exec(
+          [[
+          assert(not input:is_open() and vim.api.nvim_get_current_win() == host)
+          if ... and not form then assert(vim.fn.line(".") == 2) end
+          if form then form:destroy(); form=nil end
+        ]],
+          later
+        )
+      end
+    end
+  end)
+end
+
+function cases.prompt_commit_without_safe_state()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({
+      "chain_native_paste",
+      "expr_drain",
+      "native_paste",
+      "normal_native_paste",
+      "paste_read",
+      "normal_paste_read",
+      "paste_drain",
+      "normal_paste_drain",
+      "edit_read",
+      "normal_edit_read",
+      "paste_now",
+      "paste_plain",
+      "paste_peek",
+      "edit",
+      "literal_edit",
+      "normal_literal_edit",
+      "literal_ignore",
+      "normal_literal_ignore",
+      "normal_empty",
+      "normal_read",
+      "read",
+      "peek",
+      "normal_repeat",
+      "normal_double",
+      "repeat_enter",
+      "double",
+      "single",
+      "all",
+      "burst",
+      "paste",
+      "complete",
+      "locked",
+      "empty",
+      "slow",
+      "mapped",
+      "revoked",
+      "cancel",
+      "redirect",
+    }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"first","second"})
+          if (...) then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          observers=vim.on_key()
+          h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+            function(v)
+              api.nvim_put({}, "c", false, false)
+              results[#results+1]=tostring(v)
+            end)
+          b=api.nvim_get_current_buf()
+          local route=select(2,...)
+          vim.keymap.set("i","<F3>",function()
+            vim.wait((route=="slow" or route=="mapped" or route=="revoked") and 100 or 10)
+            if route:match("read$") then vim.fn.getchar(0) end
+            if route=="expr_drain" then
+              assert(vim.fn.getchar(0)==string.byte("k"))
+              assert(vim.fn.getchar(0)==0)
+              vim.wait(12)
+            end
+            if route=="peek" then vim.fn.getchar(1) end
+            if route=="revoked" then h:cancel() end
+            if route:match("literal_") then return "<Ignore>" end
+            return route=="mapped" and "more" or ""
+          end,{buffer=true,expr=true})
+          vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(host) end,{buffer=true})
+          vim.keymap.set("i","<F5>",function() vim.wait(10); return "more" end,{buffer=true,expr=true})
+          if route:match("native_paste$") then
+            local wait = route=="chain_native_paste" and "" or "call wait(10, 0) | "
+            vim.keymap.set("i","<F6>",
+              "<Cmd>" .. wait .. "call getchar(0) | call wait(12, 0) | " ..
+              "call nvim_paste('more', v:false, -1)<CR>",{buffer=true})
+            return
+          end
+          vim.keymap.set("i","<F6>",function()
+            vim.wait(10)
+            if route:match("_drain$") then
+              assert(vim.fn.getchar(0)==string.byte("k"))
+              assert(vim.fn.getchar(0)==0)
+            elseif route:match("_read$") or route=="paste_now" then
+              assert(vim.fn.getchar(0)==0)
+            elseif route=="paste_peek" then
+              vim.fn.getchar(1)
+            end
+            if route:find("paste_") or route:find("edit_read") then
+              if route~="paste_now" then vim.wait(12) end
+            end
+            if route:find("paste_") then
+              assert(api.nvim_paste("more",false,-1))
+            else
+              api.nvim_buf_set_text(0,0,5,0,5,{"more"})
+            end
+            assert(api.nvim_get_current_line()=="draftmore")
+          end,{buffer=true})
+          ]],
+          embedded,
+          route
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        local ignored = route:match("^normal_") and "" or route == "all" and "all" or "SafeState"
+        ui.exec([[vim.o.eventignore=...]], ignored)
+        if route == "paste" then
+          ui.rpc("nvim_paste", "中\n\nไทย", true, -1)
+        elseif route == "complete" then
+          ui.exec([[
+            vim.o.completeopt="menuone,noinsert,noselect"
+            vim.fn.complete(1,{"draftX","draftY"})
+          ]])
+          ui.eventually("completion visible", "return {vim.fn.pumvisible()==1}")
+          ui.input("<C-n><CR>")
+          ui.eventually(
+            "accept only",
+            "return {vim.fn.pumvisible()==0 and vim.fn.getline(1)=='draftX'}"
+          )
+          expect(0, ui.exec("return #results"), "accept does not commit")
+        end
+        local keys = {
+          chain_native_paste = "<CR><F3><F6>",
+          expr_drain = "<CR><F3>k",
+          native_paste = "<CR><F6>",
+          normal_native_paste = "<CR><F6>",
+          paste_read = "<CR><F6>",
+          normal_paste_read = "<CR><F6>",
+          paste_drain = "<CR><F6>k",
+          normal_paste_drain = "<CR><F6>k",
+          edit_read = "<CR><F6>",
+          normal_edit_read = "<CR><F6>",
+          paste_now = "<CR><F6>",
+          paste_plain = "<CR><F6>",
+          paste_peek = "<CR><F6>",
+          edit = "<CR><F6>",
+          literal_edit = "<CR><F3><F6>",
+          normal_literal_edit = "<CR><F3><F6>",
+          literal_ignore = "<CR><F3><F5>",
+          normal_literal_ignore = "<CR><F3><F5>",
+          normal_empty = "<CR><F3>",
+          normal_read = "<CR><F3>",
+          read = "<CR><F3>",
+          peek = "<CR><F3>",
+          normal_repeat = "<CR><F3><CR>",
+          normal_double = "<CR><F3><F3>",
+          repeat_enter = "<CR><F3><CR>",
+          double = "<CR><F3><F3>",
+          single = "<CR>",
+          all = "<CR>",
+          burst = "<CR>more<CR>",
+          complete = "<CR>",
+          locked = "<CR><F3>more",
+          empty = "<CR><F3>",
+          slow = "<CR><F3>",
+          mapped = "<CR><F3>",
+          revoked = "<CR><F3>",
+          paste = "<CR><CR>",
+          cancel = "<CR><Esc>",
+          redirect = "<CR><F4>",
+        }
+        ui.input(keys[route])
+        local later = keys[route] == "<CR>" or keys[route]:match("^<CR><F[36]>")
+        if later then
+          -- Let the child drain this batch without another input or RPC.
+          vim.wait(300)
+          ui.input("j")
+        end
+        ui.eventually("prompt finished", "return {#results>0, h.phase}")
+        local values = {
+          chain_native_paste = "draftmore",
+          expr_drain = "draft",
+          native_paste = "draftmore",
+          normal_native_paste = "draftmore",
+          paste_read = "draftmore",
+          normal_paste_read = "draftmore",
+          paste_drain = "draftmore",
+          normal_paste_drain = "draftmore",
+          edit_read = "draftmore",
+          normal_edit_read = "draftmore",
+          paste_now = "draftmore",
+          paste_plain = "draftmore",
+          paste_peek = "draftmore",
+          edit = "draftmore",
+          literal_edit = "draftmore",
+          normal_literal_edit = "draftmore",
+          literal_ignore = "draftmore",
+          normal_literal_ignore = "draftmore",
+          normal_empty = "draft",
+          normal_read = "draft",
+          read = "draft",
+          peek = "draft",
+          normal_repeat = "draft",
+          normal_double = "draft",
+          repeat_enter = "draft",
+          double = "draft",
+          single = "draft",
+          all = "draft",
+          burst = "draftmore",
+          complete = "draftX",
+          locked = "draftmore",
+          empty = "draft",
+          slow = "draft",
+          mapped = "draftmore",
+          revoked = "nil",
+          paste = "draft中  ไทย",
+          cancel = "nil",
+          redirect = "nil",
+        }
+        expect(
+          { { values[route] }, ignored, false, true },
+          ui.exec([[
+            assert(vim.v.errmsg=="",vim.v.errmsg)
+            assert(vim.on_key()==observers,"transient input observer was not removed")
+            return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
+          ]]),
+          route
+        )
+        if later then
+          expect({ 2, "first" }, ui.exec("return {vim.fn.line('.'),vim.fn.getline(1)}"), route)
+        end
+        ui.exec([[vim.o.eventignore=""; api.nvim_exec_autocmds("SafeState",{})]])
+        vim.wait(15)
+        expect(1, ui.exec("return #results"), "late SafeState cannot submit twice")
+      end)
+    end
+  end
+end
+
+local function modal_cancel_in_expression(read)
+  for _, route in ipairs({ "cancel", "revoke", "float", "pane" }) do
+    for _, ignored in ipairs({ "SafeState", "" }) do
+      attached(function(ui)
+        local is_prompt = route == "float" or route == "pane"
+        ui.exec(
+          [[
+          local route,is_prompt,read=...
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"first","second"})
+          events,observers={},vim.on_key()
+          function prepares()
+            local count=0
+            vim.uv.walk(function(h)
+              if h:get_type()=="prepare" and not h:is_closing() then count=count+1 end
+            end)
+            return count
+          end
+          initial_prepares=prepares()
+          local function emit(kind)
+            api.nvim_put({}, "c", false, false)
+            table.insert(events,kind)
+          end
+          if route=="pane" then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          local token={
+            is_cancelled=function() return revoked==true end,
+            on_cancel=function(_,fn)
+              notify=fn
+              return function() emit("unsub") end
+            end,
+          }
+          local function done(v) emit("done "..tostring(v)) end
+          if is_prompt then
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},done)
+          else
+            h=d.confirm({client="draft",title="Check",cancel_on=token},done)
+          end
+          b=api.nvim_get_current_buf()
+          h:on("cancel",function() emit("cancel") end)
+          h:on("close",function(v) emit("close "..tostring(v)) end)
+          h:on(is_prompt and "submit" or "confirm",function() emit("unexpected") end)
+          vim.keymap.set(is_prompt and "i" or "n","<F3>",function()
+            if route=="cancel" then h:cancel()
+            elseif route=="revoke" then revoked=true;notify()
+            else d.close_all({client="draft"}) end
+            vim.wait(10)
+            if read then vim.fn.getchar(0) end
+            deferred=not h:is_open() and #events==0 and api.nvim_buf_is_valid(b)
+            return ""
+          end,{expr=true,buffer=true})
+          ]],
+          route,
+          is_prompt,
+          read
+        )
+        if is_prompt then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec("vim.o.eventignore=...", ignored)
+        ui.input(is_prompt and "<F3>" or "l<F3>")
+        -- No RPC, explicit cleanup or second input to wake a stranded cancellation.
+        vim.wait(500)
+        local expected = is_prompt and { "cancel", "close nil", "done nil" }
+          or { "cancel", "close false", "done false", "unsub" }
+        expect(
+          { true, expected, "closed", false, true, true, ignored, true },
+          ui.exec([[
+            return {deferred,events,h.phase,api.nvim_buf_is_valid(b),
+              api.nvim_get_current_win()==host,vim.on_key()==observers,vim.o.eventignore,prepares()==initial_prepares}
+          ]]),
+          route
+        )
+        ui.input("j")
+        ui.eventually("host owns j", "return {vim.fn.line('.')==2}")
+        ui.exec([[
+          vim.o.eventignore=""
+          successor=d.confirm({client="draft",title="Next"},function() end)
+          h:cancel()
+          if notify then notify() end
+          api.nvim_exec_autocmds("SafeState",{})
+        ]])
+        vim.wait(20)
+        expect({ expected, true }, ui.exec("return {events,successor:is_open()}"), "late wake")
+        ui.exec([[d.close_all({client="draft"}); assert(not successor:is_open())]])
+      end)
+    end
+  end
+end
+
+function cases.modal_cancel_in_expression()
+  modal_cancel_in_expression(false)
+end
+
+function cases.modal_cancel_after_read()
+  modal_cancel_in_expression(true)
+end
+
+function cases.modal_close_all_snapshot()
+  local failures = {}
+  for _, first in ipairs({ "confirm", "prompt" }) do
+    for _, second in ipairs({ "confirm", "prompt", "pane" }) do
+      for _, route in ipairs({ "client", "direct", "other", "plain", "default" }) do
+        attached(function(ui)
+          ui.exec(
+            [[
+            local first, second, route = ...
+            local api, d = vim.api, require("devon")
+            local owner = api.nvim_get_current_win()
+            local form
+            if second == "pane" then
+              form = d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(owner)
+            end
+            local function open(kind, client, events, reenter)
+              local opts = {client=client,owner_win=owner}
+              if kind == "confirm" then
+                opts.title = client
+                opts.cancel_on = {
+                  is_cancelled=function() return false end,
+                  on_cancel=function() return function() table.insert(events,"off") end end,
+                }
+              else
+                opts.default = "draft"
+                if kind == "pane" then opts.pane = form:pane("entry") end
+              end
+              local new = kind == "confirm" and d.confirm or d.prompt
+              local h = new(opts,function(v)
+                table.insert(events,"done "..tostring(v))
+                if reenter and route ~= "plain" then
+                  if second == "confirm" then api.nvim_feedkeys("", "mx", false)
+                  else vim.wait(15) end
+                end
+              end)
+              local yes = kind == "confirm" and "confirm" or "submit"
+              h:on(yes,function() table.insert(events,yes) end)
+              h:on("cancel",function() table.insert(events,"cancel") end)
+              h:on("close",function(v) table.insert(events,"close "..tostring(v)) end)
+              return h
+            end
+            a,b={},{}
+            x = open(first,"a",a,true)
+            y = open(second,route=="other" and "b" or "a",b,false)
+            local function cleanup()
+              if route=="direct" then x:cancel()
+              elseif route=="default" then d.close_all()
+              else d.close_all({client="a"}) end
+              complete=true
+            end
+            if second=="confirm" then
+              vim.keymap.set("n","<F4>",cleanup,{buffer=true})
+            else
+              api.nvim_create_autocmd("InsertLeave",{buffer=0,once=true,
+                callback=function() vim.schedule(cleanup) end})
+            end
+          ]],
+            first,
+            second,
+            route
+          )
+          if second ~= "confirm" then
+            ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          end
+          ui.input(second == "confirm" and "l<F4><CR>" or "<CR>")
+          ui.eventually("both delivered", "return {complete==true and #a>=3 and #b>=3, {a,b}}")
+          local function expected(kind, yes)
+            local confirmed = kind == "confirm"
+            local value = confirmed and tostring(yes) or yes and "draft" or "nil"
+            return {
+              yes and (confirmed and "confirm" or "submit") or "cancel",
+              "close " .. value,
+              "done " .. value,
+              confirmed and "off" or nil,
+            }
+          end
+          local actual = ui.exec("x:cancel(); y:cancel(); return {a,b}")
+          if
+            not vim.deep_equal(
+              { expected(first, false), expected(second, route == "direct" or route == "other") },
+              actual
+            )
+          then
+            failures[#failures + 1] =
+              table.concat({ first, second, route, vim.inspect(actual) }, " ")
+          end
+        end)
+      end
+    end
+  end
+  assert(#failures == 0, table.concat(failures, "\n"))
+end
+
+function cases.prompt_close_all_during_release()
+  for _, embedded in ipairs({ false, true }) do
+    local f = embedded and pane_fixture()
+    local events = {}
+    local handle = prompt(
+      { client = "releasing", pane = f and f.pane or nil, default = "draft" },
+      record(events, "done")
+    )
+    local draft = api.nvim_get_current_buf()
+    watch_terminal(handle, "cancel", events)
+    handle:on("submit", record(events, "submit"))
+    local fired = false
+    api.nvim_create_autocmd(f and "BufEnter" or "BufWipeout", {
+      buffer = f and f.original or draft,
+      once = true,
+      callback = function()
+        fired = true
+        devon.close_all({ client = "releasing" })
+      end,
+    })
+    request_commit(draft)
+    safe_state(draft)
+    wait_for(function()
+      return #events >= 3
+    end, "release did not finish")
+    assert(fired)
+    expect(
+      expected_terminal("cancel", arguments(), nil),
+      events,
+      "close_all still revokes during release"
+    )
+    still_closed(handle, draft)
+    if f then
+      f.destroy()
+    end
+  end
+end
+
+function cases.modal_close_all_successors()
+  for _, explicit in ipairs({ false, true }) do
+    local owner = api.nvim_get_current_win()
+    local first_error, successor, events = {}, nil, {}
+    local first = confirm({ title = "First", client = "scope" }, function(ok)
+      events[#events + 1] = ok
+      successor = confirm({ title = "New", client = "scope", owner_win = owner }, function() end)
+      if explicit then
+        devon.close_all({ client = "scope" })
+      end
+    end)
+    first:on("cancel", function()
+      error(first_error, 0)
+    end)
+    confirm({ title = "Second", client = "scope" }, function(ok)
+      events[#events + 1] = ok
+      error("second failure")
+    end)
+    local ok, err = pcall(devon.close_all, { client = "scope" })
+    assert(not ok and rawequal(first_error, err), "retain the first error")
+    expect({ false, false }, events, "finish both old requests")
+    expect(not explicit, successor:is_open(), "only a new cleanup can include a successor")
+    successor:cancel()
+  end
+end
+
+function cases.modal_cleanup_can_retry_outside_lock()
+  for _, open in ipairs({ prompt, confirm }) do
+    local failure = {}
+    local calls = 0
+    local h = open({ title = "Retry", client = "retry" }, function()
+      calls = calls + 1
+      error("later failure")
+    end)
+    h:on("cancel", function()
+      error(failure, 0)
+    end)
+    during_textlock(function()
+      devon.close_all({ client = "retry" })
+      expect(0, calls, "cannot dispose under textlock")
+    end)
+    local ok, err = pcall(devon.close_all, { client = "retry" })
+    assert(not ok and rawequal(failure, err), "retry must deliver and preserve the first error")
+    devon.close_all({ client = "retry" })
+    expect(1, calls, "a retry must not duplicate the result")
+  end
+end
+
+function cases.prompt_missed_mode_change()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({ "<CR>", "<Esc>", "mixed" }) do
+      local mixed = route == "mixed"
+      local key = mixed and "<CR>" or route
+      local ignored = mixed and "ModeChanged,SafeState" or "ModeChanged"
+      attached(function(ui)
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          host=api.nvim_get_current_win()
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+            function(v) results[#results+1]=tostring(v) end)
+          b=api.nvim_get_current_buf()
+        ]],
+          embedded
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        ui.exec(
+          [[
+          local ignored,mixed=...
+          vim.o.eventignore=ignored
+          if mixed then vim.wo.eventignorewin="InsertLeave" end
+        ]],
+          ignored,
+          mixed
+        )
+        ui.input(key)
+        ui.eventually("left insert", "return {vim.fn.mode()=='n'}")
+        ui.eventually("finish without ModeChanged", "return {#results>0,h.phase}")
+        expect(
+          { key == "<CR>" and "draft" or "nil", ignored, false, true },
+          ui.exec([[
+          return {results[1],vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
+        ]]),
+          "settle without changing host options"
+        )
+        ui.exec([[
+          vim.o.eventignore=""
+          d.close_all({client="draft"})
+          api.nvim_exec_autocmds("ModeChanged",{pattern="i:n"})
+        ]])
+        expect(1, ui.exec("return #results"), "late notification cannot settle twice")
+      end)
+    end
+  end
+end
+
+function cases.prompt_reentry_without_mode_change()
+  for _, embedded in ipairs({ false, true }) do
+    for _, redirect in ipairs({ false, true }) do
+      local routes = { "", "ModeChanged", "ModeChanged,InsertLeave", "all", "mixed", "late" }
+      for _, route in ipairs(routes) do
+        local ignored = (route == "mixed" or route == "late") and "ModeChanged" or route
+        attached(function(ui)
+          ui.exec(
+            [[
+            api,d=vim.api,require("devon")
+            host=api.nvim_get_current_win()
+            other=api.nvim_open_win(api.nvim_create_buf(false,true),false,{split="right"})
+            if ... then
+              form=d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(host)
+            end
+            results,observers={},vim.on_key()
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+              function(v) results[#results+1]=tostring(v) end)
+            b=api.nvim_get_current_buf()
+            vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(other) end,{buffer=true})
+            ]],
+            embedded
+          )
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec(
+            [[
+            local ignored,route=...
+            vim.o.eventignore=ignored
+            if route=="mixed" then vim.wo.eventignorewin="InsertLeave" end
+            if route=="late" then
+              api.nvim_create_autocmd("InsertLeavePre",{once=true,callback=function()
+                vim.wo.eventignorewin="InsertLeave"
+                masked=true
+              end})
+            end
+          ]],
+            ignored,
+            route
+          )
+          ui.input(redirect and "<Esc>iX<F4>" or "<Esc>iX")
+          vim.wait((route == "mixed" or route == "late") and 300 or 100)
+          if route == "late" then
+            expect(true, ui.exec("return masked"), "InsertLeavePre changed the local mask")
+          end
+          expect(
+            { { "nil" }, ignored, false, true, "i", "closed", true },
+            ui.exec(
+              [[
+              return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),
+                api.nvim_get_current_win()==(... and other or host),vim.fn.mode(),h.phase,
+                vim.on_key()==observers}
+            ]],
+              redirect
+            ),
+            "settle despite immediate reentry with eventignore=" .. ignored
+          )
+          ui.input("Z")
+          ui.eventually("host owns input", "return {vim.fn.getline(1)=='Z'}")
+          ui.exec([[
+            vim.o.eventignore=""
+            d.close_all({client="draft"})
+            d.close_all({client="draft"})
+            api.nvim_exec_autocmds("ModeChanged",{pattern="i:n"})
+            api.nvim_exec_autocmds("InsertLeave",{})
+          ]])
+          vim.wait(15)
+          expect(1, ui.exec("return #results"), "late leave and cleanup cannot cancel twice")
+        end)
+      end
+    end
+  end
+end
+
+function cases.prompt_exit_mask_changed_after_request()
+  local ignored = "ModeChanged,InsertLeave,SafeState"
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({
+      "commit",
+      "escape",
+      "cancel",
+      "cleanup",
+      "read",
+      "commit_read",
+      "escape_read",
+      "commit_queued_read",
+      "escape_queued_read",
+    }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results,observers={},vim.on_key()
+          h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+            function(v) results[#results+1]=tostring(v) end)
+          b=api.nvim_get_current_buf()
+        ]],
+          embedded
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        ui.exec(
+          [[
+          local route,mask=...
+          local function suppress() vim.o.eventignore=mask end
+          if route=="read" then
+            h:cancel()
+            vim.wait(20)
+            assert(vim.fn.getchar(0)==0)
+          elseif route:match("_read$") then
+            suppress()
+            api.nvim_create_autocmd("InsertLeavePre",{once=true,callback=function()
+              if route=="commit_queued_read" then api.nvim_feedkeys("k","n",false) end
+              vim.wait(20)
+              read=vim.fn.getchar(0)
+            end})
+          elseif route=="cancel" or route=="cleanup" then
+            if route=="cancel" then h:cancel() else d.close_all({client="draft"}) end
+            suppress()
+            vim.wait(10)
+          else
+            api.nvim_create_autocmd("InsertLeavePre",{once=true,callback=suppress})
+          end
+        ]],
+          route,
+          ignored
+        )
+        local commit = route:match("^commit")
+        if commit or route:match("^escape") then
+          ui.input(commit and "<CR>" or route == "escape_queued_read" and "<Esc>k" or "<Esc>")
+        end
+        if route:match("_read$") then
+          vim.wait(300)
+          expect("closed", ui.exec("return h.phase"), route)
+          if route:match("queued") then
+            expect(string.byte("k"), ui.exec("return read"), route)
+          end
+        end
+        ui.eventually("settle without more input " .. route, "return {h.phase=='closed',h.phase}")
+        expect(
+          {
+            { commit and "draft" or "nil" },
+            route == "read" and "" or ignored,
+            false,
+            true,
+            "n",
+            true,
+          },
+          ui.exec([[
+            return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),
+              api.nvim_get_current_win()==host,vim.fn.mode(),vim.on_key()==observers}
+          ]]),
+          route
+        )
+        ui.exec([[
+          vim.o.eventignore=""
+          api.nvim_exec_autocmds("InsertLeave",{})
+          api.nvim_exec_autocmds("SafeState",{})
+          d.close_all({client="draft"})
+        ]])
+        vim.wait(15)
+        expect(1, ui.exec("return #results"), "no duplicate after late events")
+      end)
+    end
+  end
+end
+
+function cases.prompt_cancel_during_insert_leave()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({ "client", "direct", "control" }) do
+      for _, key in ipairs({ "<Esc>", "<CR>" }) do
+        attached(function(ui)
+          ui.exec(
+            [[
+            local embedded,route=...
+            api,d=vim.api,require("devon")
+            host=api.nvim_get_current_win()
+            api.nvim_set_current_line("HOST")
+            if embedded then
+              form=d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(host)
+            end
+            events,observers={},vim.on_key()
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+              function(v) table.insert(events,"done "..tostring(v)) end)
+            b=api.nvim_get_current_buf()
+            api.nvim_create_autocmd("InsertLeave",{buffer=b,once=true,callback=function()
+              if route=="direct" then
+                h:cancel()
+              elseif route=="client" then
+                vim.schedule(function() d.close_all({client="draft"}) end)
+                vim.wait(15)
+              end
+              table.insert(events,api.nvim_get_current_buf()==b and "draft" or "host")
+              api.nvim_set_current_line("PREFILTER")
+              table.insert(events,"written")
+            end})
+          ]],
+            embedded,
+            route
+          )
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.input(key)
+          ui.eventually(
+            "prompt closed after host write",
+            "return {h.phase=='closed' and #events==3}"
+          )
+          local done = route == "control" and key == "<CR>" and "done draft" or "done nil"
+          expect(
+            { { "draft", "written", done }, true, "HOST", false, true },
+            ui.exec([[
+              h:cancel()
+              d.close_all({client="draft"})
+              return {events,api.nvim_get_current_win()==host,api.nvim_get_current_line(),
+                api.nvim_buf_is_valid(b),vim.on_key()==observers}
+            ]]),
+            route .. key .. " must wait for InsertLeave to release the draft"
+          )
+        end)
+      end
+    end
+  end
+end
+
+function cases.prompt_exit_during_native_commands()
+  for _, embedded in ipairs({ false, true }) do
+    for _, nested in ipairs({ false, true }) do
+      for _, key in ipairs({ "<Esc>", "<CR>" }) do
+        attached(function(ui)
+          ui.exec(
+            [[
+            local embedded,nested=...
+            api,d=vim.api,require("devon")
+            host=api.nvim_get_current_win()
+            api.nvim_set_current_line("HOST")
+            if embedded then
+              form=d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(host)
+            end
+            results={}
+            h=d.prompt({default="draft",pane=form and form:pane("entry")},
+              function(v) results[#results+1]=tostring(v) end)
+            b=api.nvim_get_current_buf()
+            api.nvim_create_autocmd("InsertLeavePre",{buffer=b,once=true,nested=nested,
+              callback=function()
+                vim.cmd("normal! l")
+                vim.wait(20)
+                results[#results+1]=api.nvim_get_current_buf()==b and "draft active" or "lost"
+                api.nvim_set_current_line("PREFILTER")
+              end})
+          ]],
+            embedded,
+            nested
+          )
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.input(key)
+          ui.eventually("prompt closed", "return {h.phase=='closed'}")
+          expect(
+            { { "draft active", key == "<CR>" and "draft" or "nil" }, true, "HOST", false },
+            ui.exec([[
+              return {results,api.nvim_get_current_win()==host,
+                vim.fn.getline(1),api.nvim_buf_is_valid(b)}
+            ]]),
+            "nested :normal must not release the draft inside InsertLeavePre"
+          )
+        end)
+      end
+    end
+  end
+end
+
+function cases.prompt_native_redirect_into_another_client()
+  attached(function(ui)
+    ui.exec([[
+      a,d=vim.api,require("devon")
+      other=d.win.new("float",{client="other",height=7,attachment="owned_editable",
+        enter=false,win_opts={winfixbuf=false}})
+      w=assert(other:open())
+      old=a.nvim_win_get_buf(w)
+      a.nvim_buf_set_lines(old,0,-1,false,vim.fn["repeat"]({"HOST"},100))
+      a.nvim_win_call(w,function()vim.fn.winrestview({lnum=34,topline=32})end)
+      saved=a.nvim_win_call(w,vim.fn.winsaveview)
+      results={}
+      h=d.prompt({client="draft",default="draft"},function(v) results[#results+1]=v end)
+      b=a.nvim_get_current_buf()
+    ]])
+    ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+    ui.exec("a.nvim_win_set_buf(w,b)")
+    ui.eventually("return the unrelated window", "return {a.nvim_win_get_buf(w)==old}")
+    ui.input("<CR>")
+    ui.eventually("submit after native redirect", "return {h.phase=='closed'}")
+    expect(
+      { { "draft" }, true, true, true, false, "", true },
+      ui.exec([[
+        return {results,other:is_open(),other:bufnr()==old,a.nvim_win_get_buf(w)==old,
+          a.nvim_buf_is_valid(b),vim.v.errmsg,vim.deep_equal(saved,a.nvim_win_call(w,vim.fn.winsaveview))}
+      ]]),
+      "a native switch to a temporary draft cannot transfer its ownership"
+    )
+  end)
+end
+
+function cases.prompt_hidden_burst()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({ "query", "edit", "insert", "visible" }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          api.nvim_set_current_line("line1")
+          host=api.nvim_get_current_win()
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+        ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec(
+          [[
+          local route=...
+          results,seen={},{}
+          local h=d.prompt({default="draft",pane=form and form:pane("entry")},function(v)
+            results[#results+1]=tostring(v)
+          end)
+          local id=api.nvim_get_current_win()
+          for _,n in ipairs({4,5}) do
+            vim.keymap.set("i","<F"..n..">",function()
+              if route~="visible" then api.nvim_win_set_config(id,{hide=n==4}) end
+              if route~="edit" then seen[#seen+1]={h:is_open(),vim.fn.getline(1)} end
+            end,{buffer=true})
+          end
+        ]],
+          route
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        ui.input("<F4>j<F5><CR>")
+        ui.eventually("prompt burst", "return {#results>0,results}")
+        local valid = route == "visible"
+        expect({ valid and "draftj" or "nil" }, ui.exec("return results"), route)
+        if route ~= "edit" then
+          expect({ { valid, "draft" }, { valid, "draftj" } }, ui.exec("return seen"), route)
+        end
+        ui.eventually(
+          "host input",
+          "return {api.nvim_get_current_win()==host and vim.fn.mode()==...}",
+          route == "insert" and "i" or "n"
+        )
+        ui.input("x")
+        ui.eventually(
+          "next key",
+          "return {api.nvim_get_current_line()==...}",
+          route == "insert" and "xline1" or "ine1"
+        )
+      end)
+    end
+  end
+end
+
+function cases.prompt_hidden_input()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      for _, route in ipairs({ "enter", "reshow", "insert", "redirect" }) do
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          host, results = api.nvim_get_current_win(), {}
+          api.nvim_buf_set_lines(0, 0, -1, false, {"line1","line2"})
+          api.nvim_win_set_cursor(host,{1,0})
+          if ... then
+            form = d.layout.new({mode="float", panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+        ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", [[return {vim.fn.mode()=="i"}]])
+        end
+        ui.exec([[
+          input=d.prompt({default="draft",pane=form and form:pane("entry")},function(v)
+            results[#results+1]=tostring(v)
+          end)
+          id=api.nvim_get_current_win()
+        ]])
+        ui.eventually("prompt ready", [[return {vim.fn.mode()=="i"}]])
+        ui.exec(
+          [[
+          api.nvim_win_set_config(id,{hide=true})
+          assert(api.nvim_get_current_win()==id)
+          if ... then
+            other=api.nvim_open_win(api.nvim_win_get_buf(host),true,{split="right",win=host})
+          end
+        ]],
+          route == "redirect"
+        )
+        if route == "enter" then
+          ui.input("<CR>")
+        elseif route == "reshow" then
+          ui.input("j")
+          vim.wait(80)
+          ui.exec(
+            [[if api.nvim_win_is_valid(id) then api.nvim_win_set_config(id,{hide=false}) end]]
+          )
+        end
+        local mode = (route == "insert" or route == "redirect") and "i" or "n"
+        ui.eventually(
+          "cancel hidden prompt " .. route,
+          [[
+          return {#results>0 and vim.fn.mode()==...,results,vim.fn.mode()}
+        ]],
+          mode
+        )
+        expect({ "nil" }, ui.exec("return results"), route)
+        if route == "enter" then
+          ui.input("j")
+          ui.eventually("native j", [[return {vim.fn.line(".")==2 and vim.fn.getline(1)=="line1"}]])
+        end
+        ui.exec([[
+          assert(api.nvim_get_current_win()==(other or host),vim.inspect({host,id,other,api.nvim_get_current_win(),form~=nil}))
+          if other then api.nvim_win_close(other,true); other=nil end
+          if form then form:destroy(); form=nil end
+        ]])
+        ui.input("<Esc>")
+        ui.eventually("host normal", [[return {vim.fn.mode()=="n"}]])
+      end
+    end
+  end)
+end
+
 function cases.prompt_commit_lifetime()
   attached(function(ui)
     ui.exec([[
@@ -1542,6 +2926,72 @@ function cases.prompt_commit_lifetime()
       assert(vim.deep_equal(PromptResult,{"1","中//ไทย!"}),vim.inspect(PromptResult))
       assert(vim.v.errmsg=="",vim.v.errmsg)
     ]])
+  end)
+end
+
+function cases.prompt_attached_prefix_width()
+  attached(function(ui)
+    for _, embedded in ipairs({ false, true }) do
+      ui.exec(
+        [[
+        local api, d = vim.api, require("devon")
+        p = { results = {} }
+        if ... then
+          p.layout = d.layout.new({ mode = "float", orientation = "single", width = 8, height = 6,
+            panes = { { name = "entry" } } })
+          assert(p.layout:open())
+        end
+        local h = d.prompt({ pane = p.layout and p.layout:pane("entry"), width = 8,
+          prompt = ("·"):rep(7), default = "x", padding = 0, icons = "ascii" },
+          function(value) table.insert(p.results, value or false) end)
+        p.win = h.float or h.lease.window
+        p.buf, p.id, p.mark = h.bufnr, h.winid, h.prefix_mark
+        p.tick = api.nvim_buf_get_changedtick(p.buf)
+        function p.read()
+          local mark = api.nvim_buf_get_extmark_by_id(p.buf, h.ns, p.mark, { details = true })
+          return { mark[3].virt_text[1][1], api.nvim_win_get_cursor(p.id), vim.fn.getline(1),
+            api.nvim_buf_get_changedtick(p.buf) == p.tick, vim.fn.pumvisible() }
+        end
+      ]],
+        embedded
+      )
+      ui.eventually("enter insert", "return { vim.fn.mode() == 'i' }")
+      local function check(cmd, expected, menu)
+        ui.exec(cmd)
+        ui.eventually(
+          cmd,
+          [[
+          local prefix, menu = ...
+          local value = p.read()
+          return { vim.deep_equal(value, { prefix, { 1, 1 }, "x", true, menu }), value }
+        ]],
+          expected,
+          menu or 0
+        )
+      end
+      local full = ("·"):rep(7)
+      check("vim.wo[p.id].number = true", "··>")
+      check("vim.o.ambiwidth = 'double'", "·>")
+      check("vim.o.ambiwidth = 'single'", "··>")
+      check("vim.wo[p.id].number = false", full)
+      check("vim.o.ambiwidth = 'double'", "···>")
+      check("vim.o.ambiwidth = 'single'", full)
+      check("vim.fn.setcellwidths({ { 183, 183, 2 } })", "···>")
+      check("vim.fn.setcellwidths({})", full)
+      check("p.win:update({ width = 5 })", "···>")
+      check("p.win:update({ width = 8 })", full)
+      ui.exec(
+        [[vim.o.completeopt = "menuone,noinsert,noselect"; vim.fn.complete(1, { "xaa", "xbb" })]]
+      )
+      check("vim.o.ambiwidth = 'double'", "···>", 1)
+      ui.input("<C-e><CR>")
+      ui.eventually("single submission", "return { #p.results > 0, p.results }")
+      ui.exec([[
+        vim.o.ambiwidth = "single"
+        if p.layout then p.layout:destroy() end
+        assert(vim.deep_equal(p.results, { "x" }))
+      ]])
+    end
   end)
 end
 
@@ -1670,6 +3120,340 @@ function cases.confirm_loss_precedes_reentrant_replacement()
   expect(0, #rows.model_listeners, "model listeners released")
   expect(nil, next(rows.targets), "no stale observations")
   rows:destroy()
+end
+
+function cases.confirm_external_loss_precedes_reentrant_replacement()
+  local owner = api.nvim_get_current_win()
+  for _, route in ipairs({
+    "remove",
+    "hide",
+    "fold",
+    "other source",
+    "other id",
+    "recursive",
+    "error",
+    "new during query",
+  }) do
+    local listeners, answers = {}, {}
+    local present, visible = true, true
+    local model = {}
+    local on_loss
+    function model:_membership(id)
+      if self ~= model or id ~= "x" then
+        return true, true
+      end
+      if not present and on_loss then
+        local callback = on_loss
+        on_loss = nil
+        return callback()
+      end
+      return present, visible
+    end
+    function model:_on_model_change(callback)
+      listeners[#listeners + 1] = callback
+      return function()
+        for i, fn in ipairs(listeners) do
+          if fn == callback then
+            return table.remove(listeners, i)
+          end
+        end
+        error("duplicate unsubscribe")
+      end
+    end
+    local function publish(exists, shown)
+      present, visible = exists, shown
+      for _, changed in ipairs(vim.list_slice(listeners)) do
+        changed()
+      end
+    end
+    local function open(widget, id, hidden, done)
+      return confirm({
+        title = "Review",
+        owner_win = owner,
+        bind = { widget = widget, id = id, cancel_on_hidden = hidden },
+      }, done)
+    end
+    local first = open(model, "x", true, function(ok)
+      assert(answers.first == nil)
+      answers.first = ok
+      assert(#listeners >= 1, "unsubscribe after delivery")
+      publish(true, true)
+      keys("l<CR>")
+    end)
+    local second = open(
+      route == "other source" and vim.tbl_extend("force", {}, model) or model,
+      route == "other id" and "y" or "x",
+      route == "hide",
+      function(ok)
+        assert(answers.second == nil)
+        answers.second = ok
+      end
+    )
+    publish(true, true)
+    assert(first:is_open() and second:is_open())
+    if route == "error" then
+      on_loss = function()
+        error("membership unavailable")
+      end
+      fails(function()
+        publish(false, false)
+      end, "membership unavailable")
+    else
+      if route == "recursive" or route == "new during query" then
+        on_loss = function()
+          publish(true, true)
+          if route == "new during query" then
+            open(model, "x", true, function(ok)
+              answers.during = ok
+            end)
+            return false, false
+          end
+          return true, true
+        end
+      end
+      publish(route == "hide" or route == "fold", false)
+    end
+    local survives = route == "fold" or route == "other source" or route == "other id"
+    local expected = { first = false, second = survives }
+    if route == "new during query" then
+      expected.during = true
+    end
+    expect(expected, answers, route)
+    assert(not first:is_open() and not second:is_open())
+    local replacement = open(model, "x", true, function(ok)
+      answers.new = ok
+    end)
+    keys("l<CR>")
+    assert(answers.new and not replacement:is_open())
+    expect(0, #listeners, "external subscriptions released")
+  end
+end
+
+function cases.confirm_batch_external_loss()
+  attached(function(ui)
+    for _, route in ipairs({
+      "both",
+      "reverse",
+      "only x",
+      "fold",
+      "hide",
+      "cancel",
+      "recursive",
+      "cross",
+      "cross first",
+      "failure",
+    }) do
+      ui.exec(
+        [[
+        local route = ...
+        local confirm, owner = require("devon").confirm, vim.api.nvim_get_current_win()
+        local model, listeners, rows = {}, {}, { x = true, y = true }
+        local result, handles = { releases = 0 }, {}
+        DevonBatch = result
+        function model:_membership(id)
+          if id == "x" and rows.x == nil and route == "cross first" then handles.y:cancel() end
+          if id == "y" and rows.y == nil and not self.queried then
+            self.queried = true
+            if route == "cancel" then handles.y:cancel() end
+            if route == "cross" then handles.x:cancel() end
+            if route == "failure" then error("query failed", 0) end
+            if route == "recursive" then listeners[2]() end
+          end
+          return rows[id] ~= nil, rows[id] == true
+        end
+        function model:_on_model_change(fn)
+          listeners[#listeners + 1] = fn
+          return function()
+            assert(result[fn == listeners[1] and "x" or "y"] ~= nil)
+            result.releases = result.releases + 1
+          end
+        end
+        local function open(id)
+          handles[id] = confirm({
+            title = id, owner_win = owner,
+            bind = { widget = model, id = id, cancel_on_hidden = route == "hide" },
+          }, function(ok)
+            assert(result[id] == nil)
+            result[id] = ok
+            if route == "failure" and id == "x" then error("listener failed", 0) end
+            rows = { x = true, y = true }
+          end)
+        end
+        open("x")
+        open("y")
+        rows = {}
+        if route == "only x" then rows.y = true end
+        if route == "fold" or route == "hide" then rows.y = false end
+        local first = route == "reverse" and 2 or 1
+        local ok, err = pcall(listeners[first])
+        if route == "failure" then assert(not ok and err == "query failed", err)
+        else assert(ok, err) end
+        listeners[3 - first]()
+      ]],
+        route
+      )
+      -- An old dialog may still be selected after the first callback restored both IDs.
+      ui.input("l<CR>")
+      ui.eventually(route, "return { DevonBatch.releases == 2, DevonBatch }")
+      expect(
+        { x = false, y = route == "fold" or route == "only x", releases = 2 },
+        ui.exec("return DevonBatch"),
+        route
+      )
+    end
+  end)
+end
+
+function cases.confirm_batch_visibility()
+  for _, route in ipairs({ "owner", "dialog", "visible" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(0,true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        local listeners, model, target, armed = {}, {}
+        events={}
+        local function record(id, value) table.insert(events, id.." "..value) end
+        function model:_membership(id)
+          if armed and target then
+            if id=="x" then
+              a.nvim_win_set_config(target,{hide=true})
+            else
+              assert(a.nvim_win_get_config(target).hide)
+              a.nvim_win_set_config(target,{hide=false})
+              armed=false
+            end
+          end
+          return true,true
+        end
+        function model:_on_model_change(fn)
+          local id = #listeners==0 and "x" or "y"
+          table.insert(listeners,fn)
+          return function() record(id,"off") end
+        end
+        local function open(id)
+          local h=require("devon").confirm({
+            title=id,owner_win=owner,bind={widget=model,id=id},
+          },function(ok) record(id,"done "..tostring(ok)) end)
+          for _,event in ipairs({"cancel","confirm"}) do
+            h:on(event,function() record(id,event) end)
+          end
+          h:on("close",function(ok) record(id,"close "..tostring(ok)) end)
+          return h
+        end
+        x=open("x")
+        open("y")
+        if route=="owner" then target=owner
+        elseif route=="dialog" then target=a.nvim_get_current_win() end
+        vim.keymap.set("n","<F4>",function()
+          armed=true
+          listeners[1]()
+          listeners[2]()
+          -- After y closes, the trailing Enter can reach x.
+          xSurvived=x:is_open()
+          delivered=vim.deepcopy(events)
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually(route, "return { #events >= 4, events }")
+      local expected = {}
+      if route == "owner" then
+        expected = { "x cancel", "x close false", "x done false", "x off" }
+      end
+      local yes = route == "visible"
+      vim.list_extend(expected, {
+        yes and "y confirm" or "y cancel",
+        "y close " .. tostring(yes),
+        "y done " .. tostring(yes),
+        "y off",
+      })
+      expect(expected, ui.exec("return ... and events or delivered", yes), route)
+      expect(route ~= "owner", ui.exec("x:cancel(); return xSurvived"), route)
+    end)
+  end
+end
+
+function cases.confirm_input_during_peer_query()
+  attached(function(ui)
+    for _, route in ipairs({
+      "outside",
+      "refresh",
+      "remove x",
+      "replace y",
+      "revoke",
+      "edit",
+      "failure",
+    }) do
+      ui.exec(
+        [[
+        local route = ...
+        local api, d = vim.api, require("devon")
+        local owner = api.nvim_get_current_win()
+        local model, listeners, rows = {}, {}, { x = true, y = true }
+        local token, armed, y = d.guard.token()
+        local events = {}
+        batchResult = { events = events }
+        function model:_membership(id)
+          if id == "x" and armed then
+            armed = false
+            if route ~= "outside" then
+              -- Drain the actual Enter that arrived with F4, without injecting a key.
+              api.nvim_feedkeys("", "mx", false)
+              assert(#events == 0, "peer delivered before membership checks finished")
+            end
+            if route == "revoke" then token:cancel() end
+            if route == "edit" then y:update({ title = "Changed" }) end
+          end
+          if id == "y" and route == "failure" and batchResult.started then error("query", 0) end
+          return rows[id] == true, rows[id] == true
+        end
+        function model:_on_model_change(fn)
+          listeners[#listeners + 1] = fn
+          return function()
+            if fn == listeners[2] then table.insert(events, "release") end
+          end
+        end
+        x = d.confirm({ title = "x", owner_win = owner, bind = { widget = model, id = "x" } },
+          function(ok) assert(not ok) end)
+        y = d.confirm({ title = "y", owner_win = owner, cancel_on = token,
+          bind = { widget = model, id = "y" } }, function(ok)
+          table.insert(events, "done " .. tostring(ok))
+        end)
+        for _, event in ipairs({ "confirm", "cancel" }) do
+          y:on(event, function() table.insert(events, event) end)
+        end
+        y:on("close", function(ok) table.insert(events, "close " .. tostring(ok)) end)
+        vim.keymap.set("n", "<F4>", function()
+          if route == "remove x" then rows.x = nil end
+          if route == "replace y" then rows.y = nil end
+          armed, batchResult.started = true, true
+          local ok, err = pcall(listeners[1])
+          if not ok then batchResult.failure = err end
+          listeners[2]()
+          if route == "replace y" then rows.y = true; listeners[1](); listeners[2]() end
+        end, { buffer = true })
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually(route, "return { #batchResult.events >= 4, batchResult }")
+      local yes = route == "outside" or route == "refresh" or route == "remove x"
+      expect({
+        yes and "confirm" or "cancel",
+        "close " .. tostring(yes),
+        "done " .. tostring(yes),
+        "release",
+      }, ui.exec("x:cancel(); return batchResult.events"), route)
+      expect(
+        route == "failure" and "query" or "",
+        ui.exec("return batchResult.failure or ''"),
+        route
+      )
+    end
+  end)
 end
 
 function cases.confirm_final_authorization()
@@ -1868,6 +3652,492 @@ function cases.confirm_failed_construction_releases_early_subscriptions()
   expect(0, #rows.model_listeners, "model subscription released")
   expect(nil, next(rows.targets), "observation released")
   rows:destroy()
+end
+
+function cases.confirm_hidden_input()
+  for _, route in ipairs({ "cancel", "dialog", "owner", "redirect", "replace", "close" }) do
+    attached(function(ui)
+      ui.exec([[
+        api=vim.api
+        api.nvim_set_current_line("line1")
+        origin=api.nvim_get_current_win()
+        owner=api.nvim_open_win(0,false,{relative="editor",row=0,col=0,
+          width=24,height=6,border="none"})
+      ]])
+      ui.input("i")
+      ui.eventually("original insert", [[return {vim.fn.mode()=="i"}]])
+      ui.exec([[
+        results={}
+        dialog=require("devon").confirm({title="Approve?",owner_win=owner},function(v)
+          results[#results+1]=v
+        end)
+        id=api.nvim_get_current_win()
+      ]])
+      ui.eventually("confirm normal", [[return {vim.fn.mode()=="n"}]])
+      if route == "cancel" then
+        ui.input("q")
+      else
+        ui.exec(
+          [[
+          local route=...
+          if route=="redirect" or route=="close" then
+            other=api.nvim_open_win(api.nvim_win_get_buf(origin),false,{split="right",win=origin})
+            if route=="close" then api.nvim_win_close(origin,true)
+            else api.nvim_set_current_win(other) end
+          elseif route=="replace" then
+            api.nvim_win_set_buf(origin,api.nvim_create_buf(false,true))
+          end
+          api.nvim_win_set_config(route=="owner" and owner or id,{hide=true})
+        ]],
+          route
+        )
+      end
+      ui.eventually("cancel " .. route, [[return {#results>0}]])
+      expect({ false }, ui.exec("return results"), route)
+      local restore = route == "cancel" or route == "dialog" or route == "owner"
+      expect(restore and "i" or "n", ui.exec("return vim.fn.mode()"), route)
+      if restore then
+        ui.input("x")
+        ui.eventually("preserve insert", [[return {vim.fn.getline(1)=="xline1"}]])
+      else
+        assert(ui.exec("return not other or api.nvim_get_current_win()==other"))
+      end
+    end)
+  end
+end
+
+function cases.confirm_owner_during_teardown()
+  for _, restore in ipairs({ "visible", "hidden", "WinEnter", "BufWipeout" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local api,restore=vim.api,...
+        local owner=api.nvim_open_win(api.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        results={}
+        local function record(event) results[#results+1]=event end
+        local h=require("devon").confirm({title="Approve?",owner_win=owner},
+          function(value) record("done "..tostring(value)) end)
+        h:on("confirm",function() record("confirm") end)
+        h:on("cancel",function() record("cancel") end)
+        h:on("close",function(value) record("close "..tostring(value)) end)
+        local dialog=api.nvim_get_current_win()
+        api.nvim_create_autocmd("WinClosed",{pattern=tostring(dialog),once=true,callback=function()
+          if restore~="visible" then api.nvim_win_set_config(owner,{hide=true}) end
+        end})
+        api.nvim_create_autocmd("BufWinLeave",{buffer=0,once=true,callback=function()
+          left=api.nvim_win_get_config(owner).hide
+        end})
+        if restore=="WinEnter" or restore=="BufWipeout" then
+          api.nvim_create_autocmd(restore,{once=true,callback=function()
+            api.nvim_win_set_config(owner,{hide=false})
+            restored=true
+          end})
+        end
+      ]],
+        restore
+      )
+      ui.input("l<CR>")
+      ui.eventually("owner during close", "return {#results==3,results}")
+      local allowed = restore == "visible"
+      expect(not allowed, ui.exec("return left"), "owner visibility at BufWinLeave")
+      if restore == "WinEnter" or restore == "BufWipeout" then
+        assert(ui.exec("return restored"))
+      end
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+      }, ui.exec("return results"), restore)
+    end)
+  end
+end
+
+function cases.confirm_hidden_burst()
+  for _, route in ipairs({ "dialog", "owner", "visible" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local api,route=vim.api,...
+        local owner=api.nvim_open_win(0,false,{relative="editor",row=0,col=0,width=22,height=4,border="none"})
+        calls,queries={},{}
+        local handle=require("devon").confirm({title="Approve?",owner_win=owner},function(value)
+          calls[#calls+1]=value
+        end)
+        local target=route=="owner" and owner or api.nvim_get_current_win()
+        for _,n in ipairs({4,5}) do
+          vim.keymap.set("n","<F"..n..">",function()
+            if route~="visible" then api.nvim_win_set_config(target,{hide=n==4}) end
+            queries[#queries+1]=handle:is_open()
+          end,{buffer=true})
+        end
+      ]],
+        route
+      )
+      ui.input("l<F4><F5><CR>")
+      ui.eventually("confirm burst", "return {#calls>0,calls}")
+      local allowed = route == "visible"
+      expect({ allowed }, ui.exec("return calls"), route)
+      expect({ allowed, allowed }, ui.exec("return queries"), route .. " visibility")
+    end)
+  end
+end
+
+function cases.confirm_hidden_during_membership()
+  for _, route in ipairs({ "dialog", "owner", "visible", "error", "reenter" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(a.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        local notify,target,checking
+        results={}
+        local function record(s) results[#results+1]=s end
+        local source={
+          _on_model_change=function(_,cb)
+            notify=cb
+            return function() record("off") end
+          end,
+          _membership=function()
+            if checking then
+              checking=false
+              if route~="visible" then a.nvim_win_set_config(target,{hide=true}) end
+              if route=="error" then error("membership failed") end
+              if route=="reenter" then notify() end
+            end
+            return true,true
+          end,
+        }
+        local h=require("devon").confirm({title="Approve?",owner_win=owner,bind={widget=source,id="x"}},
+          function(v)record("done "..tostring(v))end)
+        target=route=="owner" and owner or a.nvim_get_current_win()
+        h:on("confirm",function() record("confirm") end)
+        h:on("cancel",function() record("cancel") end)
+        h:on("close",function(v) record("close "..tostring(v)) end)
+        vim.keymap.set("n","<F4>",function()
+          checking=true
+          local ok,err=pcall(notify)
+          checked=not checking and (route=="error" and not ok and tostring(err):find("membership failed",1,true)~=nil
+            or route~="error" and ok)
+        end,{buffer=true})
+        vim.keymap.set("n","<F5>",function()
+          assert(a.nvim_win_get_config(target).hide==(route~="visible"))
+          a.nvim_win_set_config(target,{hide=false})
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input("l<F4><F5><CR>")
+      ui.eventually("membership result", "return {#results>=4,results}")
+      assert(ui.exec("return checked"))
+      local allowed = route == "visible"
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+        "off",
+      }, ui.exec("return results"), route)
+    end)
+  end
+end
+
+function cases.confirm_last_select_listener()
+  for _, route in ipairs({ "owner", "dialog", "peer", "visible", "error" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(a.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        results={}
+        local function record(s) results[#results+1]=s end
+        local token={is_cancelled=function() return false end,
+          on_cancel=function()return function()record("off")end end}
+        local h=require("devon").confirm({title="Approve?",owner_win=owner,cancel_on=token},
+          function(v)record("done "..tostring(v))end)
+        local target=route=="dialog" and a.nvim_get_current_win() or owner
+        h:on("select",function()
+          if route~="visible" then a.nvim_win_set_config(target,{hide=true}) end
+          if route=="error" then error("select failed") end
+        end)
+        if route=="peer" then h:on("select",function()record("unexpected")end) end
+        h:on("confirm",function()record("confirm")end)
+        h:on("cancel",function()record("cancel")end)
+        h:on("close",function(v)record("close "..tostring(v))end)
+        vim.keymap.set("n","<F4>",function()
+          assert(a.nvim_win_get_config(target).hide==(route~="visible"))
+          a.nvim_win_set_config(target,{hide=false})
+        end,{buffer=true})
+        if route=="error" then
+          vim.keymap.set("n","l",function()
+            local ok,err=pcall(h._select,h,"confirm")
+            assert(not ok and tostring(err):find("select failed",1,true))
+          end,{buffer=true})
+        end
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually("select cleanup", "return {#results>=4,results}")
+      local allowed = route == "visible"
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+        "off",
+      }, ui.exec("return results"), route)
+    end)
+  end
+end
+
+function cases.confirm_visibility_at_window_boundary()
+  for _, route in ipairs({ "visible", "dialog", "owner" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local host=a.nvim_get_current_win()
+        local owner=a.nvim_open_win(a.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        results={}
+        local function record(s) results[#results+1]=s end
+        local token={is_cancelled=function() return false end,
+          on_cancel=function()return function()record("token off")end end}
+        local source={_membership=function()return true,true end,
+          _on_model_change=function()return function()record("source off")end end}
+        local h=require("devon").confirm({title="Approve?",owner_win=owner,cancel_on=token,
+          bind={widget=source,id="x"}},function(v)record("done "..tostring(v))end)
+        h:on("confirm",function()record("confirm")end)
+        h:on("cancel",function()record("cancel")end)
+        h:on("close",function(v)record("close "..tostring(v))end)
+        local dialog=a.nvim_get_current_win()
+        local target=route=="owner" and owner or dialog
+        vim.keymap.set("n","<F4>",function()
+          if route~="visible" then a.nvim_win_set_config(target,{hide=true}) end
+          a.nvim_create_autocmd("WinEnter",{once=true,callback=function()
+            assert(a.nvim_get_current_win()==host)
+            observed=a.nvim_win_get_config(target).hide
+          end})
+          a.nvim_set_current_win(host)
+          if route~="visible" then a.nvim_win_set_config(target,{hide=false}) end
+          a.nvim_set_current_win(dialog)
+        end,{buffer=true})
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually("visibility on focus change", "return {#results>=5,results}")
+      local allowed = route == "visible"
+      expect(not allowed, ui.exec("return observed"), "observed at WinEnter")
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+        "token off",
+        "source off",
+      }, ui.exec("return results"), route)
+    end)
+  end
+end
+
+function cases.confirm_visibility_during_open()
+  for _, route in ipairs({ "visible", "dialog", "owner" }) do
+    local owner = api.nvim_open_win(0, true, {
+      relative = "editor",
+      row = 0,
+      col = 0,
+      width = 40,
+      height = 8,
+      border = "none",
+    })
+    local results, calls, hidden = {}, 0, nil
+    local function record_result(value)
+      results[#results + 1] = value
+    end
+    local source = {
+      _on_model_change = function()
+        return function()
+          record_result("source off")
+        end
+      end,
+      _membership = function()
+        calls = calls + 1
+        if calls == 2 and route ~= "visible" then
+          hidden = route == "owner" and owner or api.nvim_get_current_win()
+          api.nvim_win_set_config(hidden, { hide = true })
+        end
+        return true, true
+      end,
+    }
+    local token = {
+      on_cancel = function()
+        return function()
+          record_result("token off")
+        end
+      end,
+      is_cancelled = function()
+        if hidden then
+          assert(api.nvim_win_get_config(hidden).hide)
+          api.nvim_win_set_config(hidden, { hide = false })
+          hidden = nil
+        end
+        return false
+      end,
+    }
+    local h = confirm({
+      title = "Approve?",
+      owner_win = owner,
+      cancel_on = token,
+      bind = { widget = source, id = "x" },
+    }, record_result)
+    if h:is_open() then
+      keys("l<CR>")
+    end
+    api.nvim_win_close(owner, true)
+    expect({ route == "visible", "token off", "source off" }, results, route)
+    expect(false, h:is_open(), "opening request settled")
+  end
+end
+
+function cases.confirm_owner_during_subscription()
+  local owner = api.nvim_open_win(0, true, {
+    relative = "editor",
+    row = 0,
+    col = 0,
+    width = 40,
+    height = 8,
+    border = "none",
+  })
+  local results = {}
+  local token = {
+    on_cancel = function()
+      api.nvim_win_set_config(owner, { hide = true })
+      return function()
+        results[#results + 1] = "off"
+      end
+    end,
+    is_cancelled = function()
+      api.nvim_win_set_config(owner, { hide = false })
+      return false
+    end,
+  }
+  local h = devon.confirm({ title = "Approve?", owner_win = owner, cancel_on = token }, function(ok)
+    results[#results + 1] = ok
+  end)
+  if h:is_open() then
+    keys("l<CR>")
+  end
+  api.nvim_win_close(owner, true)
+  expect({ false, "off" }, results, "owner hidden by subscription")
+end
+
+function cases.confirm_native_visibility()
+  attached(function(ui)
+    for _, route in ipairs({
+      "dialog",
+      "selected",
+      "owner",
+      "query",
+      "reshow",
+      "final_enter",
+      "unload",
+      "cleanup",
+      "closed",
+      "visible",
+    }) do
+      ui.exec(
+        [[
+        local api, route = vim.api, ...
+        events = {}
+        local function report(value) events[#events + 1] = value end
+        local host = api.nvim_get_current_win()
+        local owner = api.nvim_open_win(0, true, {
+          relative="editor", row=0, col=0, width=24, height=6, border="none",
+        })
+        local function hide(id) api.nvim_win_set_config(id, {hide=true}) end
+        local token = {
+          on_cancel = function() return function() report("release") end end,
+          is_cancelled = function()
+            if dialog and dialog.phase == "finishing" then
+              if route == "query" then hide(owner) end
+              if route == "final_enter" then
+                hide(owner)
+                api.nvim_set_current_win(host)
+                api.nvim_win_set_config(owner, {hide=false})
+              end
+              if route == "reshow" then api.nvim_win_set_config(owner, {hide=false}) end
+            end
+            return false
+          end,
+        }
+        dialog = nil
+        local source = {
+          _membership = function()
+            if dialog and dialog.phase == "finishing" then
+              if route == "reshow" then hide(owner) end
+              if route == "cleanup" then api.nvim_win_set_config(owner, {hide=false}) end
+            end
+            return true, true
+          end,
+          _on_model_change = function() return function() report("unbound") end end,
+        }
+        dialog = require("devon").confirm({title="Approve?", owner_win=owner, cancel_on=token,
+          bind={widget=source, id="x"}},
+          function(value) report("done " .. tostring(value)) end)
+        local id = api.nvim_get_current_win()
+        dialog:on("cancel", function() report("cancel") end)
+        dialog:on("confirm", function() report("confirm") end)
+        dialog:on("close", function(value) report("close " .. tostring(value)) end)
+        dialog:on("select", function() if route == "selected" then hide(id) end end)
+        if route == "cleanup" then
+          api.nvim_create_autocmd("WinClosed", {
+            pattern=tostring(id), once=true, callback=function() hide(owner) end,
+          })
+        end
+        local observed
+        if route == "unload" or route == "final_enter" then
+          if route == "unload" then
+            api.nvim_create_autocmd("BufUnload", {
+              buffer=0, once=true, callback=function() hide(owner) end,
+            })
+          end
+          api.nvim_create_autocmd(route=="unload" and "BufWipeout" or "WinEnter", {
+            callback=function()
+              if api.nvim_win_get_config(owner).hide then
+                observed=true
+                if route=="unload" then api.nvim_win_set_config(owner,{hide=false}) end
+                return true
+              end
+            end,
+          })
+        end
+        if route == "dialog" then hide(id); assert(api.nvim_get_current_win() == id) end
+        if route == "owner" then hide(owner) end
+        if route == "closed" then api.nvim_win_close(owner, true) end
+        cleanup = function()
+          if route=="unload" or route=="final_enter" then assert(observed,route) end
+          assert(not dialog:is_open() and not api.nvim_win_is_valid(id))
+          if api.nvim_win_is_valid(owner) then api.nvim_win_close(owner, true) end
+          return events
+        end
+      ]],
+        route
+      )
+      if route ~= "closed" then
+        ui.input("l<CR>")
+      end
+      ui.eventually("settle " .. route, "return { #events >= 4, events }")
+      local yes = route == "visible"
+      expect({
+        yes and "confirm" or "cancel",
+        "close " .. tostring(yes),
+        "done " .. tostring(yes),
+        "release",
+        "unbound",
+      }, ui.exec("return cleanup()"), route)
+    end
+  end)
 end
 
 function cases.confirm_keyboard_navigation_and_presentation()
@@ -2351,14 +4621,50 @@ function cases.modal_option_validation()
 end
 
 vim.o.columns, vim.o.lines = 120, 40
+if arg[1] then
+  assert(cases[arg[1]], "unknown modal case " .. arg[1])()
+  return
+end
+
+-- These attached editors spend most of the test waiting for a quiet
+-- input boundary. Overlap that wait with the remaining modal cases.
+local independent = "prompt_commit_without_safe_state"
+local child = vim.system({
+  vim.v.progpath,
+  "--headless",
+  "-u",
+  "NONE",
+  "-i",
+  "NONE",
+  "-n",
+  "--noplugin",
+  "-l",
+  fn.fnamemodify(arg[0], ":p"),
+  independent,
+  vim.o.runtimepath,
+}, { text = true })
+cases[independent] = nil
 local names = vim.tbl_keys(cases)
 table.sort(names)
+local failures = {}
 for _, name in ipairs(names) do
   -- A test of an initial refusal must run without an insert request left by a prior case.
   vim.cmd.stopinsert()
   vim.v.errmsg = ""
   local ok, err = xpcall(cases[name], debug.traceback)
   if not ok then
-    error(name .. "\n" .. err, 0)
+    failures[#failures + 1] = name .. "\n" .. err
+    break
   end
 end
+local result = child:wait()
+if result.code ~= 0 or result.signal ~= 0 then
+  failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
+    independent,
+    result.code,
+    result.signal,
+    result.stdout or "",
+    result.stderr or ""
+  )
+end
+assert(#failures == 0, table.concat(failures, "\n"))

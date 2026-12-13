@@ -295,12 +295,11 @@ local function attempt(errors, work, ...)
 end
 
 function Log:_register()
-  local owned = self.scratch ~= nil
-  if self.registry_id and owned == self.registry_owned then
+  local owned = self.creating_scratch == true or self.scratch ~= nil or self.display_holds ~= nil
+  if self.registry_id then
+    guard._set_owned_scratch(self.registry_id, owned)
     return
   end
-  guard.unregister_instance(self.registry_id)
-  self.registry_owned = owned
   self.registry_id = guard.register_instance({
     client = self.opts.client,
     owned_scratch = owned,
@@ -328,6 +327,7 @@ function Log:_attachment_for(info, releasing_writer)
     or info.role == "code"
     or not (integer(bufnr, 1) and api.nvim_buf_is_valid(bufnr))
     or (self.preferred_bufnr and self.preferred_bufnr ~= bufnr)
+    or (self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime))
   then
     return
   end
@@ -346,6 +346,10 @@ function Log:_attachment_for(info, releasing_writer)
   end
 
   local token = record and record.writer_token
+  -- A second reader may only join the existing grant, never replace it.
+  if next(self.contexts) and not rawequal(token, self.writer) then
+    return
+  end
   if
     token
     and not (state.bufnr == bufnr and state.attachment == mode and rawequal(self.writer, token))
@@ -358,6 +362,24 @@ function Log:_attachment_for(info, releasing_writer)
   return mode, token
 end
 
+-- Diagnostics count only visible readers. On window loss a hidden reader
+-- also keeps the standalone buffer live, and WinClosed still lists the exit.
+local function has_reader(self, departing)
+  local bufnr = self.state.bufnr
+  if live_grant(bufnr, self.ns, self.writer) then
+    for _, id in ipairs(fn.win_findbuf(bufnr)) do
+      if
+        id ~= departing
+        and shows(id, bufnr)
+        and (departing or not api.nvim_win_get_config(id).hide)
+      then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 function Log:_claim(info)
   local state = self.state
   local mode, token = self:_attachment_for(info)
@@ -365,11 +387,26 @@ function Log:_claim(info)
   self.ns = self.ns or api.nvim_create_namespace("")
   token = token
     or buf.attach(info.bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
+  if self.preferred_bufnr then
+    self.scratch = buf._hold_display(info.bufnr, self)
+  elseif not info._layout_managed and info.bufnr ~= self.scratch then
+    -- Direct contexts have no pane to keep the display alive. This
+    -- temporary grant must not replace the log's own standalone scratch.
+    buf._reserve_display(self, info.bufnr)
+  end
   local previous, previous_token = state.bufnr, self.writer
+  -- The first pane or raw mount can share an existing standalone grant.
+  -- Keep its identity across subsequent mounts, in either disposal order.
+  if self.standalone then
+    local shared = rawequal(previous_token, token) or self.reader_bufnr == info.bufnr
+    self.standalone_writer = shared and token or nil
+  end
   if previous ~= info.bufnr then
     self.projection, self.ready_views = nil, {}
   end
   state.bufnr, state.attachment, self.writer = info.bufnr, mode, token
+  -- Direct readers and mounted readers share one projection and icon source.
+  theme._set_active_icons(self, self.opts.icons, has_reader)
   if previous_token and not rawequal(token, previous_token) then
     release_writer(previous, self.ns, previous_token)
   end
@@ -379,24 +416,45 @@ end
 function Log:_scratch()
   if not self.scratch or not api.nvim_buf_is_valid(self.scratch) then
     assert(not self.creating_scratch, "log scratch creation is already in progress")
+    -- BufNew can synchronously close the client before a first direct
+    -- reader or raw mount has acquired a buffer or a writer.
+    local registered = self.registry_id
     self.creating_scratch = true
-    local ok, created = pcall(buf.create_scratch, { role = "log", client = self.opts.client })
+    self:_register()
+    local ok, created =
+      pcall(buf.create_scratch, { role = "log", client = self.opts.client, _owner = self })
     self.creating_scratch = nil
     if not ok then
+      if
+        not registered
+        and not self.has_content
+        and not self.stream_started
+        and not self.writer
+        and not self.display_holds
+      then
+        guard.unregister_instance(self.registry_id)
+        self.registry_id = nil
+      elseif self.registry_id then
+        self:_register()
+      end
       error(created, 0)
-    end
-    if self.state.destroyed then
-      buf.destroy(created)
-      error("log was destroyed while creating its buffer")
     end
     self.scratch = created
     self:_register()
+    if self.state.destroyed then
+      -- Keep a failed wipeout reachable for a later cleanup retry.
+      self:destroy()
+      return nil
+    end
   end
   return self.scratch
 end
 
 function Log:_standalone_buffer()
   local state = self.state
+  if self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime) then
+    return
+  end
   if state.bufnr and api.nvim_buf_is_valid(state.bufnr) then
     return state.bufnr
   end
@@ -411,21 +469,62 @@ function Log:_standalone_buffer()
   end
 end
 
-local function view_width(windows)
-  local width
+local function view_width(windows, closing)
+  local current = api.nvim_get_current_tabpage()
+  local width, background, empty
   for _, winid in ipairs(windows) do
-    local info = fn.getwininfo(winid)[1]
-    local available = api.nvim_win_get_width(winid) - (info and info.textoff or 0)
-    width = math.min(width or available, available)
+    if
+      winid ~= closing
+      and api.nvim_win_is_valid(winid)
+      and not api.nvim_win_get_config(winid).hide
+    then
+      local available = buf._text_width(winid)
+      if available == 0 then
+        empty = 0
+      elseif api.nvim_win_get_tabpage(winid) == current then
+        width = math.min(width or available, available)
+      else
+        background = math.min(background or available, available)
+      end
+    end
   end
-  return math.max(1, width or vim.o.columns)
+  return width or background or empty or vim.o.columns
+end
+
+-- A reader may simply display log:bufnr() without mounting a widget.
+-- Observe the shared width once per log, including native hide/reveal.
+function Log:_watch_readers(width)
+  self.reader_width = width
+  if not width then
+    if self.reader_watch then
+      pcall(api.nvim_del_autocmd, self.reader_watch)
+      self.reader_watch = nil
+    end
+  elseif not self.reader_watch then
+    self.reader_watch = api.nvim_create_autocmd(
+      { "WinResized", "VimResized", "WinClosed", "TabEnter", "SafeState" },
+      {
+        callback = function(ev)
+          local bufnr = self.state.bufnr
+          if not live_grant(bufnr, self.ns, self.writer) then
+            self:_stop_paint()
+            return
+          end
+          local closing = ev.event == "WinClosed" and tonumber(ev.match)
+          if view_width(fn.win_findbuf(bufnr), closing) ~= self.reader_width then
+            self:_request_paint()
+          end
+        end,
+      }
+    )
+  end
 end
 
 local function overlay_line(kind, message, icons_spec, width)
   local label, highlight = unpack(overlays[kind])
   message = message or label
   local fragments = type(message) == "string" and { { message, highlight } } or message
-  local icons = theme.resolve_icons(icons_spec)
+  local icons = theme._measure_icons(icons_spec)
   if kind == "loading" and icons.loading ~= "" then
     fragments = vim.list_extend({ { icons.loading .. " ", highlight } }, fragments)
   end
@@ -460,12 +559,9 @@ function Log:_draw()
   local old_count = ready_source and api.nvim_buf_line_count(bufnr) or 0
   local old_records = was_ready and projection.records
   local old_tail = old_records and (old_records[#old_records] or 0) or old_count
-  local visible_windows, views = {}, {}
-  for _, winid in ipairs(fn.win_findbuf(bufnr)) do
+  local windows, views = fn.win_findbuf(bufnr), {}
+  for _, winid in ipairs(windows) do
     if shows(winid, bufnr) then
-      if not api.nvim_win_get_config(winid).hide then
-        visible_windows[#visible_windows + 1] = winid
-      end
       local saved = ready and self.ready_views[winid]
       if not saved then
         local view = save_view(winid)
@@ -485,7 +581,7 @@ function Log:_draw()
   end
 
   local padding = self.opts.padding or 0
-  local width = (not ready or padding > 0) and view_width(visible_windows)
+  local width = (not ready or padding > 0) and view_width(windows)
   if padding > 0 and width <= 2 * padding then
     padding = 0
   end
@@ -517,6 +613,10 @@ function Log:_draw()
     return
   end
 
+  -- Only overlays contain fitted text. Their reflow must not replace the
+  -- saved views of readers who were following or reviewing the real log.
+  theme._watch_widths(self, not ready and Log._request_paint or nil)
+  self:_watch_readers(width)
   self.projection = { kind = kind, records = ready and records or nil, revision = revision }
   if not ready then
     if ready_source then
@@ -562,12 +662,15 @@ end
 
 function Log:_paint()
   local state = self.state
-  if
-    state.destroyed
-    or not self.has_content
-    or not state.bufnr
-    or not api.nvim_buf_is_valid(state.bufnr)
-  then
+  if state.destroyed or not self.has_content or self.creating_scratch then
+    return
+  end
+  -- Fast ready transitions merge the queue immediately. Only allocate
+  -- after textlock, and let BufNew updates feed this same paint.
+  if self.standalone and #state.ring_lines > 0 then
+    self:_standalone_buffer()
+  end
+  if state.destroyed or not state.bufnr or not api.nvim_buf_is_valid(state.bufnr) then
     return
   end
   if self.painting then
@@ -623,8 +726,6 @@ function Log:_schedule_flush()
   if self.flush_pending then
     return
   end
-  -- Register the pending work before yielding to a client-scoped close_all().
-  self:_register()
   self.flush_pending = true
   local token = self.flush_guard:next()
   local function current()
@@ -667,9 +768,18 @@ function Log:append(chunks)
     chunks = { chunks }
   end
   assert(type(chunks) == "table", "log chunks must be a string or a list of strings")
+  local received = false
   for _, chunk in ipairs(chunks) do
     assert(type(chunk) == "string", "log chunks must be strings")
+    received = received or chunk ~= ""
   end
+  if not received then
+    return
+  end
+  -- A partial line or escape sequence is already client-owned work,
+  -- even though it requires neither a timer nor a buffer yet.
+  self.stream_started = true
+  self:_register()
   parse(state, chunks)
   if state.queue_count > 0 then
     self:_schedule_flush()
@@ -681,6 +791,7 @@ function Log:clear()
   if state.destroyed then
     return
   end
+  self:_register()
   self:_cancel_flush()
   empty_queue(state)
   state.ring_lines, state.record_numbers, state.last_record = {}, {}, 0
@@ -707,7 +818,6 @@ function Log:set_state(kind, message)
     if state.queue_count > 0 then
       self:_cancel_flush()
       self:_merge_queue()
-      self:_standalone_buffer()
     end
   elseif message ~= nil and type(message) ~= "string" then
     assert(vim.islist(message), "log state message must be a string or a fragment list")
@@ -718,7 +828,10 @@ function Log:set_state(kind, message)
     state.state_kind, self.message = kind, message
     self.has_content = true
   end
-  self.paint_delivery.run()
+  if self.has_content then
+    self:_register()
+    self.paint_delivery.run()
+  end
 end
 
 function Log:bufnr()
@@ -726,6 +839,18 @@ function Log:bufnr()
   assert(not vim.in_fast_event(), "log:bufnr() requires the main loop")
   local previous = self.state.bufnr
   local bufnr = assert(self:_standalone_buffer(), "log requires a live display buffer")
+  -- A caller can display this buffer before the first paint acquires a
+  -- writer. Remember the buffer, but still require a live reader on detach.
+  if self.standalone then
+    self.reader_bufnr = bufnr
+  elseif
+    (bufnr == self.preferred_bufnr or bufnr == self.scratch)
+    and live_grant(bufnr, self.ns, self.writer)
+  then
+    -- A direct reader can arrive after a mount acquired the writer. Keep
+    -- only this grant eligible for continuation, never a successor's.
+    self.standalone_writer = self.writer
+  end
   if previous ~= bufnr and self.has_content then
     self:_request_paint()
   end
@@ -733,7 +858,7 @@ function Log:bufnr()
 end
 
 -- Preserve the caller's buffer even if it would normally be wiped when hidden.
-function Log:_restore_raw(raw, token)
+function Log:_restore_raw(raw)
   if not shows(raw.winid, raw.bufnr) or not api.nvim_buf_is_valid(raw.previous) then
     return
   end
@@ -741,10 +866,6 @@ function Log:_restore_raw(raw, token)
     if ctx.winid == raw.winid then
       return
     end
-  end
-  local record = buf.record(raw.bufnr)
-  if record and record.writer_token and not rawequal(record.writer_token, token) then
-    return
   end
   if raw.previous ~= raw.bufnr then
     buf._swap_display_buffer(raw.winid, raw.bufnr, raw.previous)
@@ -754,6 +875,15 @@ function Log:_restore_raw(raw, token)
   end
 end
 
+function Log:_stop_paint()
+  self.standalone_writer, self.reader_bufnr = nil, nil
+  theme._set_active_icons(self, nil)
+  self.paint_pending, self.repaint = false, nil
+  self.paint_delivery.cancel()
+  self:_watch_readers(nil)
+  theme._watch_widths(self, nil)
+end
+
 function Log:_detach(ctx, restore)
   local entry = self.contexts[ctx]
   if not entry then
@@ -761,6 +891,7 @@ function Log:_detach(ctx, restore)
   end
   self.contexts[ctx] = nil
   local errors, token = {}, self.writer
+  local prior = entry.prior
   if entry.raw then
     for _, id in ipairs(entry.raw.autocmds) do
       pcall(api.nvim_del_autocmd, id)
@@ -770,20 +901,109 @@ function Log:_detach(ctx, restore)
     end
   end
   if not next(self.contexts) then
-    self.paint_pending = false
-    self.paint_delivery.cancel()
-    theme._set_active_icons(self, nil)
-    self.writer = nil
-    attempt(errors, release_writer, self.state.bufnr, self.ns, token)
+    if
+      prior
+      and prior.bufnr == self.state.bufnr
+      and token
+      and not live_grant(self.state.bufnr, self.ns, token)
+    then
+      prior.revoked = true
+    end
+    if
+      prior
+      and not prior.revoked
+      and prior.detach_generation == self.detach_generation
+      and prior.writer
+      and rawequal(prior.writer, token)
+      and not self.state.destroyed
+    then
+      self.standalone = true
+    elseif
+      not prior
+      and not restore
+      and not ctx._replacing_widget
+      and not self.state.destroyed
+      and token
+      and ((entry.raw and ctx.bufnr == self.scratch) or rawequal(token, self.standalone_writer))
+      and has_reader(self, ctx.winid)
+    then
+      self.standalone = true
+      if self.reader_width and not self.painting then
+        self:_request_paint()
+      end
+    else
+      self:_stop_paint()
+      self.writer = nil
+      attempt(errors, release_writer, self.state.bufnr, self.ns, token)
+    end
   end
   if entry.unsubscribe then
     attempt(errors, entry.unsubscribe)
   end
-  if restore and entry.raw then
-    attempt(errors, self._restore_raw, self, entry.raw, token)
+  if entry.raw then
+    attempt(errors, buf._restore_display, self, entry.raw, restore)
+  end
+  if
+    self.display_holds
+    and not self.pending_restores
+    and not self.state.destroyed
+    and not next(self.contexts)
+  then
+    attempt(errors, buf._sync_displays, self, nil)
+    guard._set_owned_scratch(self.registry_id, self.scratch ~= nil or self.display_holds ~= nil)
   end
   if errors[1] then
     error(errors[1], 0)
+  end
+end
+
+local function prior_claim(self)
+  local bufnr = self.state.bufnr
+  local writer = self.standalone and self.writer
+  -- An expired writer cannot resume as an unclaimed standalone reader.
+  local revoked = writer and not live_grant(bufnr, self.ns, writer)
+  return {
+    bufnr = bufnr,
+    attachment = self.state.attachment,
+    standalone = self.standalone,
+    detach_generation = self.detach_generation,
+    scratch = self.scratch,
+    registered = self.registry_id,
+    writer = not revoked and writer or nil,
+    revoked = revoked,
+    reader_bufnr = self.reader_bufnr,
+  }
+end
+
+local function rollback_claim(self, prior)
+  if self.state.destroyed or self.pending_restores or next(self.contexts) then
+    return
+  end
+  -- A failed implicit mount must not redirect subsequent standalone output.
+  self.standalone = prior.standalone
+    and not prior.revoked
+    and prior.detach_generation == self.detach_generation
+  self.reader_bufnr = self.standalone and prior.reader_bufnr or nil
+  if self.state.bufnr ~= prior.bufnr then
+    self.projection, self.ready_views = nil, {}
+  end
+  self.state.bufnr, self.state.attachment = prior.bufnr, prior.attachment
+  if self.scratch and self.scratch ~= prior.scratch then
+    -- If deletion is vetoed, keep both the claim and its cleanup registration.
+    buf._release_display(self.scratch, self)
+    self.scratch = prior.scratch
+  end
+  if self.standalone and prior.writer and not self.writer and self:_attachment_for(prior) then
+    self:_claim(prior)
+    if self.has_content then
+      self:_request_paint()
+    end
+  end
+  if prior.registered or self.has_content or self.stream_started or self.display_holds then
+    self:_register()
+  else
+    guard.unregister_instance(self.registry_id)
+    self.registry_id = nil
   end
 end
 
@@ -791,10 +1011,10 @@ function Log:attach(ctx)
   if self.contexts[ctx] then
     return self:on_resize(ctx)
   end
+  local prior = prior_claim(self)
+  local entry = { prior = prior }
   self:_claim(ctx)
-  local entry = {}
   self.contexts[ctx], self.standalone = entry, false
-  theme._set_active_icons(self, self.opts.icons)
   local ok, err = pcall(function()
     if ctx.on_dispose then
       local unsubscribe = ctx.on_dispose(function()
@@ -812,7 +1032,12 @@ function Log:attach(ctx)
   end)
   if not ok then
     pcall(self._detach, self, ctx, false)
+    pcall(rollback_claim, self, prior)
     error(err, 0)
+  end
+  entry.prior = nil
+  if self.contexts[ctx] ~= entry then
+    rollback_claim(self, prior)
   end
 end
 
@@ -820,11 +1045,16 @@ function Log:detach(ctx)
   if ctx then
     return self:_detach(ctx, true)
   end
+  -- A full detach also withdraws standalone claims saved by in-flight
+  -- mounts, even before their first paint or after disposal of the context.
+  self.detach_generation = self.detach_generation + 1
   local errors = {}
+  attempt(errors, buf._retry_restores, self)
   for _, bound in ipairs(vim.tbl_keys(self.contexts)) do
     attempt(errors, self._detach, self, bound, true)
   end
-  if self.standalone and self.writer then
+  if self.standalone then
+    self:_stop_paint()
     local token = self.writer
     self.standalone, self.writer = false, nil
     attempt(errors, release_writer, self.state.bufnr, self.ns, token)
@@ -862,11 +1092,14 @@ function Log:mount(target)
   local bufnr = self.preferred_bufnr or (next(self.contexts) and state.bufnr) or previous_scratch
   local previous = api.nvim_win_get_buf(winid)
   assert(previous == bufnr or not vim.wo[winid].winfixbuf, "raw log window has winfixbuf enabled")
-  local ctx, standalone = { winid = winid }, self.standalone
+  local ctx, prior = { winid = winid }, prior_claim(self)
   local ok, err = pcall(function()
-    if not bufnr or (bufnr == previous_scratch and not api.nvim_buf_is_valid(bufnr)) then
+    if
+      not self.preferred_bufnr
+      and (not bufnr or (bufnr == previous_scratch and not api.nvim_buf_is_valid(bufnr)))
+    then
       assert(self.opts.attachment ~= "lent_display", "lent log mount requires a display buffer")
-      bufnr = self:_scratch()
+      bufnr = assert(self:_scratch(), "log was destroyed while creating its buffer")
     end
     assert(shows(winid, previous), "raw log window changed during mount")
     ctx.bufnr = bufnr
@@ -879,8 +1112,10 @@ function Log:mount(target)
       mounting = true,
     }
     self:_claim(ctx)
-    self.contexts[ctx], self.standalone = { raw = raw }, false
+    local entry = { raw = raw, prior = prior }
+    self.contexts[ctx], self.standalone = entry, false
     local token = self.writer
+    buf._link_restore(raw)
     if previous ~= bufnr then
       buf._swap_display_buffer(winid, previous, bufnr)
     end
@@ -889,53 +1124,44 @@ function Log:mount(target)
       "raw log mount lost its window, buffer, or writer grant"
     )
     raw.mounting = nil
-    theme._set_active_icons(self, self.opts.icons)
     raw.autocmds[1] = api.nvim_create_autocmd("WinClosed", {
       pattern = tostring(winid),
       callback = function()
         self:_detach(ctx, false)
       end,
     })
-    raw.unwatch = buf._watch_raw_window(winid, bufnr, function()
+    raw.unwatch = buf._watch_raw_window(raw, function()
       self:_detach(ctx, false)
     end)
-    raw.autocmds[2] = api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
-      callback = function(event)
-        local resized = vim.v.event.windows
-        if event.event == "VimResized" or (resized and vim.tbl_contains(resized, winid)) then
-          self:on_resize(ctx)
-        end
-      end,
-    })
+    buf._inherit_restore(raw)
+    entry.prior = nil
     if self.has_content then
       self:_request_paint()
     end
   end)
   if not ok then
     pcall(self._detach, self, ctx, true)
-    if not self.state.destroyed and not next(self.contexts) then
-      self.standalone = standalone
-      if self.scratch and self.scratch ~= previous_scratch then
-        pcall(buf.destroy, self.scratch)
-        if not api.nvim_buf_is_valid(self.scratch) then
-          self.scratch = nil
-          self:_register()
-        end
-      end
-    end
+    pcall(rollback_claim, self, prior)
     error(err, 0)
   end
 end
 
 function Log:destroy()
   local state = self.state
-  if self.destroying or (state.destroyed and not self.scratch) then
+  if
+    self.destroying
+    or (
+      state.destroyed
+      and not self.scratch
+      and not self.display_holds
+      and not self.pending_restores
+    )
+  then
     return
   end
   self.destroying, state.destroyed = true, true
   local errors = {}
-  self.paint_pending = false
-  self.paint_delivery.cancel()
+  self:_stop_paint()
   attempt(errors, self._cancel_flush, self)
   empty_queue(state)
   state.ring_lines, state.record_numbers = {}, {}
@@ -943,13 +1169,22 @@ function Log:destroy()
   self.ready_views, self.projection, self.message = {}, nil, nil
   attempt(errors, self.detach, self)
   state.bufnr = nil
-  if self.scratch then
-    attempt(errors, buf.destroy, self.scratch)
-    if not api.nvim_buf_is_valid(self.scratch) then
-      self.scratch = nil
-    end
+  if self.preferred_lifetime then
+    buf._unpin_buffer(self.preferred_lifetime, self)
+    self.preferred_lifetime = nil
   end
-  if not self.scratch then
+  if self.pending_restores then
+    self.destroying = nil
+    error(errors[1], 0)
+  end
+  if self.scratch then
+    attempt(errors, function()
+      buf._release_display(self.scratch, self)
+      self.scratch = nil
+    end)
+  end
+  attempt(errors, buf._sync_displays, self, nil)
+  if not self.scratch and not self.display_holds then
     guard.unregister_instance(self.registry_id)
     self.registry_id = nil
   end
@@ -1002,6 +1237,7 @@ function M.new(opts)
     opts = opts,
     preferred_bufnr = preferred,
     standalone = true,
+    detach_generation = 0,
     contexts = {},
     ready_views = {},
     flush_guard = guard.new(),
@@ -1019,7 +1255,6 @@ function M.new(opts)
     -- Keep accepted lines in the bounded queue until the drain can paint.
     self:_cancel_flush()
     self:_merge_queue()
-    self:_standalone_buffer()
     if state.state_kind == "ready" or not self.projection then
       self.paint_delivery.cancel()
       self:_paint()
@@ -1028,6 +1263,7 @@ function M.new(opts)
   if preferred ~= nil then
     state.attachment =
       assert(self:_attachment_for({ bufnr = preferred }), "invalid log display buffer")
+    self.preferred_lifetime = buf._pin_buffer(preferred, self)
   end
   self._can_attach = function(info, releasing_writer)
     local mode, token = self:_attachment_for(info, releasing_writer)

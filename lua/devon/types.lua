@@ -252,7 +252,7 @@
 
 ---@class DevonActionsHandle
 ---@field detach fun(self: DevonActionsHandle)
----@field open_help fun(self: DevonActionsHandle): DevonWin
+---@field open_help fun(self: DevonActionsHandle): DevonWin | nil -- Returns the open help window or nil if it does not fit
 
 ---@class DevonWin
 ---@field open fun(self: DevonWin): integer | nil

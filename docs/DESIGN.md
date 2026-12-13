@@ -377,7 +377,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 
 ---@class DevonActionsHandle
 ---@field detach fun(self: DevonActionsHandle)
----@field open_help fun(self: DevonActionsHandle): DevonWin
+---@field open_help fun(self: DevonActionsHandle): DevonWin | nil -- Returns the open help window or nil if it does not fit
 
 ---@class DevonWin
 ---@field open fun(self: DevonWin): integer | nil
@@ -598,6 +598,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 - **`ui.log.new({ bufnr?, attachment?, max_lines?, max_queue_bytes?, max_partial_bytes?, follow?, flush_ms?, ... })`**:
   - **`v0.1.0`** provides `:append(chunks)`, `:clear()`, `:set_follow(bool)`, `:set_state`, `:mount`, `:bufnr`, and `:destroy`. It sets local `undolevels = -1` on owned logs before first write, bounds displayed lines, queued bytes, and unterminated partial-line length, strips ANSI and handles `\r` overwrites, adjusts each reader's cursor and `topline` on top-trim, and drops late appends after destruction.
 - **`ui.prompt(opts, done) -> DevonHandle`** accepts `DevonStyle` and uses `filetype = "devon_prompt"` in a float or embedded layout pane (`opts.pane`). It coalesces `on_change` outside textlock (`E565`). A `<CR>` commit request waits for queued TUI input (including same-burst bracketed paste) before reading live lines and joining them with `join_newlines` (default `" "`, preserving whitespace). It invalidates pending `on_change`, closes, restores eligible focus, and invokes `done(val | nil)` once. It handles completion-menu `<CR>`, `i_<C-c>`, cancel-from-`on_change`, and chaining. `handle:update({ title?, prompt? })` changes presentation.
+  - Reserve the prompt buffer for its float or pane lease before setting its name and filetype. When leaving Insert mode, wait for host autocommands to return so a nested `:normal` cannot release the draft early.
   - An embedded prompt takes over a visible managed display pane, suspending its widget, pane actions, and layout close keys. Hidden or closed panes and panes with `borrowed_readonly` or `role = "code"` are ineligible. The captured value is submitted only after successful pane restoration. If restoration loses the binding or writer grant, the successor is preserved and the prompt follows the cancellation path.
 - **`ui.confirm(opts, done) -> DevonConfirmHandle`** accepts `DevonStyle`, requires a title and preselects Cancel. `<CR>` submits a provisional choice. Only explicit confirmation of the current presentation can yield `done(true)`. The backend must revalidate the target and version before execution.
   - `handle:update({ title?, message?, confirm_label?, cancel_label? })` changes presentation and resets the choice to Cancel when wording changes. Level 1 rejects `preview`, `on_regenerate`, `arm_delay_ms`, `enabled`, and `reason` in options and patches, even when a field is set to `false` or `0`. It reports `has("confirm.preview") == false`.

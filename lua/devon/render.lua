@@ -20,7 +20,7 @@ local default_priority = 4096
 ---@field row_to_id table<integer, string>
 ---@field row_meta table<integer, table>
 
----@type table<integer, { caches: table<integer, RenderCache>, wipeout: integer }>
+---@type table<integer, { caches: table<integer, RenderCache>, wipeout: integer, lifetime: DevonBufferLifetime }>
 local tracked = {}
 local stack_groups = {}
 local stack_refresh_registered = false
@@ -308,6 +308,7 @@ end
 local function untrack(bufnr, entry)
   tracked[bufnr] = nil
   pcall(api.nvim_del_autocmd, entry.wipeout)
+  buf._unpin_buffer(entry.lifetime, entry)
 end
 
 local function arm_wipeout(bufnr, entry)
@@ -315,7 +316,7 @@ local function arm_wipeout(bufnr, entry)
     local check
     local function verify()
       local active = tracked[bufnr] == entry
-      local valid = active and api.nvim_buf_is_valid(bufnr)
+      local valid = active and buf._same_buffer(entry.lifetime)
       -- A later handler can drain scheduled callbacks while the autocmd is still running.
       if valid and vim.fn.state("x") ~= "" then
         check = check or vim.uv.new_check()
@@ -754,6 +755,10 @@ local function apply_internal(bufnr, ns, doc, opts, writer_token)
     end
     check_access()
     local entry = tracked[bufnr]
+    if entry and not buf._same_buffer(entry.lifetime) then
+      untrack(bufnr, entry)
+      entry = nil
+    end
     local cache = entry and entry.caches[ns]
     local tick = api.nvim_buf_get_changedtick(bufnr)
     local tick_matches = cache and cache.changedtick == tick
@@ -802,6 +807,7 @@ local function apply_internal(bufnr, ns, doc, opts, writer_token)
     if not entry then
       entry = { caches = {}, wipeout = 0 }
       arm_wipeout(bufnr, entry)
+      entry.lifetime = buf._pin_buffer(bufnr, entry)
       tracked[bufnr] = entry
     end
     entry.caches[ns] = {
@@ -1470,12 +1476,19 @@ function RowEngine:_refresh_geometry(tabpage)
     end
     if participating then
       local winid = participant.winid
-      local info = fn.getwininfo(winid)[1]
-      local win_width = api.nvim_win_get_width(winid)
-      local width = math.max(1, win_width - (info and info.textoff or 0))
-      min_width = math.min(min_width or width, width)
+      local width, win_width = buf._text_width(winid)
+      participant.text_width = width
+      -- Keep the view and chrome active when only the gutter is visible.
+      -- Only windows with text cells constrain the shared projection.
+      if width > 0 then
+        min_width = math.min(min_width or width, width)
+      end
       visible[#visible + 1] = participant
-      if self.opts.padding == nil and api.nvim_win_get_config(winid).relative == "" then
+      if
+        width > 0
+        and self.opts.padding == nil
+        and api.nvim_win_get_config(winid).relative == ""
+      then
         padding = 0
       end
       if participant.kind == "raw" and participant.set_right_chrome then
@@ -1494,7 +1507,7 @@ function RowEngine:_refresh_geometry(tabpage)
   if not min_width or min_width - 2 * padding < 1 then
     padding = 0
   end
-  local width = min_width and min_width - 2 * padding
+  local width = min_width and min_width - 2 * padding or (#visible > 0 and 0 or nil)
   if self.effective_width ~= width or self.effective_padding ~= padding or chrome_resized then
     self.effective_width, self.effective_padding = width, padding
     self.input_version = self.input_version + 1
@@ -1690,18 +1703,20 @@ function RowEngine:_paint(visible, context, tabpage, retry)
   end
 
   self.projection = projected
-  for _, participant in ipairs(visible) do
-    if ready and is_visible(participant, api.nvim_get_current_tabpage()) then
-      restore_row(participant, views[participant], projected, dataset)
-      participant.saved_ready_view = nil
-    end
-  end
+  -- Adding or removing the hidden-column winbar can move the native topline.
+  -- Restore each reader only once its final text area is known.
   local errors = {}
   for _, participant in ipairs(visible) do
     if participant.set_right_chrome and is_visible(participant, api.nvim_get_current_tabpage()) then
       local count = projected.hidden_cols
       local fragments = count > 0 and { { ("+%d cols"):format(count), "DevonDim" } } or nil
       attempt(errors, participant.set_right_chrome, fragments)
+    end
+  end
+  for _, participant in ipairs(visible) do
+    if ready and is_visible(participant, api.nvim_get_current_tabpage()) then
+      restore_row(participant, views[participant], projected, dataset)
+      participant.saved_ready_view = nil
     end
   end
   raise_first(errors)
@@ -1781,10 +1796,11 @@ function RowEngine:_drain()
       #visible > 0
       and (requested or (self:_same_inputs(retry.paint) and self:_owns_writer(retry.paint)))
     then
+      local ambiwidth, cellwidths = theme._widths(self)
       local inputs = {
-        icons = theme.resolve_icons(self.opts.icons),
-        ambiwidth = vim.o.ambiwidth,
-        cellwidths = fn.getcellwidths(),
+        icons = theme._measure_icons(self.opts.icons),
+        ambiwidth = ambiwidth,
+        cellwidths = cellwidths,
       }
       if self.format_inputs and not vim.deep_equal(self.format_inputs, inputs) then
         self.input_version = self.input_version + 1
@@ -1813,8 +1829,8 @@ end
 ---@field winid? integer
 ---@field set_right_chrome? fun(fragments: DevonFragment[] | nil)
 ---@field saved_ready_view? table
----@field prev_raw_buf? integer
----@field prev_raw_view? table
+---@field previous? integer
+---@field view? table
 ---@field cursor_autocmd? integer
 ---@field resize_autocmd? integer
 ---@field close_autocmd? integer
@@ -1830,6 +1846,7 @@ function RowEngine:_attachment_for(info, releasing_writer)
   local bufnr = info.bufnr
   if
     self.destroyed
+    or self.creating_scratch
     or info.role == "code"
     or not (is_integer(bufnr) and bufnr > 0 and api.nvim_buf_is_valid(bufnr))
   then
@@ -1840,6 +1857,7 @@ function RowEngine:_attachment_for(info, releasing_writer)
   if
     not display_mode(mode)
     or (self.preferred_bufnr and self.preferred_bufnr ~= bufnr)
+    or (self.preferred_lifetime and not buf._same_buffer(self.preferred_lifetime))
     or (self.opts.attachment and self.opts.attachment ~= mode)
     or (next(self.participants) and (self.bound_bufnr ~= bufnr or self.attachment ~= mode))
     or (rec and (rec.role == "code" or (rec.mode and rec.mode ~= mode)))
@@ -1849,6 +1867,10 @@ function RowEngine:_attachment_for(info, releasing_writer)
     return
   end
   local token = rec and rec.writer_token
+  -- A second reader may only join the existing grant, never replace it.
+  if next(self.participants) and not rawequal(token, self.writer_token) then
+    return
+  end
   if token and not (self.bound_bufnr == bufnr and rawequal(self.writer_token, token)) then
     if rawequal(token, releasing_writer) then
       return mode
@@ -1877,6 +1899,12 @@ function RowEngine:_claim(participant, info)
   self.ns = self.ns or api.nvim_create_namespace("")
   token = token
     or buf.attach(bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
+  if self.preferred_bufnr then
+    self.scratch_bufnr = buf._hold_display(bufnr, self)
+  elseif not info._layout_managed and bufnr ~= self.scratch_bufnr then
+    -- The display belongs to the direct attachment, not to future mounts.
+    buf._reserve_display(self, bufnr)
+  end
   if self.bound_bufnr ~= bufnr or self.attachment ~= mode then
     self.ready_views = {}
     self.projection = empty_projection(self.live_selection)
@@ -1886,6 +1914,8 @@ function RowEngine:_claim(participant, info)
   self.bound_bufnr, self.attachment, self.writer_token = bufnr, mode, token
   self.participants[participant.key] = participant
   self.attachment_generation = self.attachment_generation + 1
+  -- Both on_dispose and the raw window swap can synchronously close us.
+  self:_register()
 end
 
 function RowEngine:_release_writer()
@@ -1958,18 +1988,20 @@ function RowEngine:_watch(participant)
   })
   local function refresh_visibility(visible)
     local in_tab = visible and api.nvim_win_get_tabpage(winid) == api.nvim_get_current_tabpage()
-    if participant.visible ~= in_tab then
+    if
+      participant.visible ~= in_tab or (in_tab and participant.text_width ~= buf._text_width(winid))
+    then
       self:on_resize(participant.kind == "pane" and participant.key or nil)
     end
   end
   if participant.kind == "raw" then
-    participant.unwatch_raw = buf._watch_raw_window(winid, participant.bufnr, function()
+    participant.unwatch_raw = buf._watch_raw_window(participant, function()
       self:_dispose(participant, false)
     end, refresh_visibility)
-  elseif api.nvim_win_is_valid(winid) and api.nvim_win_get_config(winid).relative ~= "" then
+  else
     participant.visibility_autocmd = api.nvim_create_autocmd("SafeState", {
       callback = function()
-        -- Native hide/reveal can leave the layout binding and dimensions intact.
+        -- Hide/reveal and gutter changes can leave physical dimensions intact.
         refresh_visibility(is_visible(participant) == true)
       end,
     })
@@ -1977,12 +2009,13 @@ function RowEngine:_watch(participant)
 end
 
 function RowEngine:_register()
-  local owned = self.scratch_bufnr ~= nil
-  if self.registry_id and self.registry_owned == owned then
+  local owned = self.creating_scratch == true
+    or self.scratch_bufnr ~= nil
+    or self.display_holds ~= nil
+  if self.registry_id then
+    guard._set_owned_scratch(self.registry_id, owned)
     return
   end
-  guard.unregister_instance(self.registry_id)
-  self.registry_owned = owned
   self.registry_id = guard.register_instance({
     client = self.opts.client,
     owned_scratch = owned,
@@ -1990,6 +2023,22 @@ function RowEngine:_register()
       self:destroy()
     end,
   })
+end
+
+-- A host can hide a reader or replace its buffer before the next paint.
+-- Diagnostics must inspect current bindings without refreshing geometry.
+local function has_visible_reader(self)
+  if
+    self.destroyed or not live_writer(self.bound_bufnr, self.ns, self.attachment, self.writer_token)
+  then
+    return false
+  end
+  for _, participant in pairs(self.participants) do
+    if is_visible(participant) then
+      return true
+    end
+  end
+  return false
 end
 
 function RowEngine:_finish_attach(participant)
@@ -2007,11 +2056,32 @@ function RowEngine:_finish_attach(participant)
         end
       end,
     })
-  self:_register()
-  theme._set_active_icons(self, self.opts.icons)
+  theme._set_active_icons(self, self.opts.icons, has_visible_reader)
+  theme._watch_widths(self, RowEngine._request_paint)
   local visible, changed = self:_refresh_geometry()
   if participant.visible or changed or (#visible > 0 and not self.projection.state_kind) then
     self:_request_paint()
+  end
+end
+
+local function rollback_claim(self, prior, registered)
+  if self.pending_restores then
+    return
+  end
+  if self.scratch_bufnr and self.scratch_bufnr ~= prior and not next(self.participants) then
+    if pcall(buf._release_display, self.scratch_bufnr, self) then
+      self.scratch_bufnr = nil
+    else
+      self:_register() -- A vetoed cleanup must remain reachable by close_all.
+    end
+  end
+  if not self.destroyed and not next(self.participants) and not self.scratch_bufnr then
+    if registered or self.display_holds then
+      self:_register()
+    else
+      guard.unregister_instance(self.registry_id)
+      self.registry_id = nil
+    end
   end
 end
 
@@ -2029,6 +2099,7 @@ function RowEngine:attach(ctx)
     visible = false,
     set_right_chrome = ctx._set_right_chrome,
   }
+  local prior, registered = self.scratch_bufnr, self.registry_id
   self:_claim(participant, ctx)
   if ctx.winid then
     participant.saved_ready_view = self.ready_views[ctx.winid]
@@ -2051,7 +2122,10 @@ function RowEngine:attach(ctx)
   end)
   if not ok then
     pcall(self._dispose, self, participant, false)
+    rollback_claim(self, prior, registered)
     error(err, 0)
+  elseif participant.disposed then
+    rollback_claim(self, prior, registered)
   end
 end
 
@@ -2073,8 +2147,8 @@ function RowEngine:on_resize(ctx)
   end
 end
 
-function RowEngine:_restore_raw(participant, token)
-  local winid, previous = participant.winid, participant.prev_raw_buf
+function RowEngine:_restore_raw(participant)
+  local winid, previous = participant.winid, participant.previous
   if not (previous and api.nvim_buf_is_valid(previous) and displays(participant)) then
     return
   end
@@ -2083,16 +2157,12 @@ function RowEngine:_restore_raw(participant, token)
       return
     end
   end
-  local rec = buf.record(participant.bufnr)
-  if rec and rec.writer_token and not rawequal(rec.writer_token, token) then
-    return
-  end
   if previous ~= participant.bufnr then
     buf._swap_display_buffer(winid, participant.bufnr, previous)
   end
   if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == previous then
     api.nvim_win_call(winid, function()
-      fn.winrestview(participant.prev_raw_view)
+      fn.winrestview(participant.view)
     end)
   end
 end
@@ -2109,7 +2179,7 @@ function RowEngine:_dispose(participant, restore_raw)
   end
   stop_watching(participant)
 
-  local errors, token = {}, self.writer_token
+  local errors = {}
   if not next(self.participants) then
     self.drain_delivery.cancel()
     if self.tab_autocmd then
@@ -2117,6 +2187,7 @@ function RowEngine:_dispose(participant, restore_raw)
       self.tab_autocmd = nil
     end
     theme._set_active_icons(self, nil)
+    theme._watch_widths(self, nil)
     attempt(errors, self._release_writer, self)
   end
   if participant.unsubscribe then
@@ -2125,8 +2196,20 @@ function RowEngine:_dispose(participant, restore_raw)
   if participant.set_right_chrome then
     attempt(errors, participant.set_right_chrome, nil)
   end
-  if restore_raw and participant.kind == "raw" then
-    attempt(errors, self._restore_raw, self, participant, token)
+  if participant.kind == "raw" then
+    attempt(errors, buf._restore_display, self, participant, restore_raw)
+  end
+  if
+    self.display_holds
+    and not self.pending_restores
+    and not self.destroyed
+    and not next(self.participants)
+  then
+    attempt(errors, buf._sync_displays, self, nil)
+    guard._set_owned_scratch(
+      self.registry_id,
+      self.scratch_bufnr ~= nil or self.display_holds ~= nil
+    )
   end
   local visible, changed = self:_refresh_geometry()
   if not self.destroyed and #visible > 0 and (changed or not self.projection.state_kind) then
@@ -2146,6 +2229,7 @@ function RowEngine:detach(ctx)
     return
   end
   local errors = {}
+  attempt(errors, buf._retry_restores, self)
   for _, participant in pairs(vim.tbl_extend("force", {}, self.participants)) do
     attempt(errors, self._dispose, self, participant, true)
   end
@@ -2154,6 +2238,7 @@ end
 
 function RowEngine:mount(target)
   assert(not self.destroyed, "cannot mount a destroyed row widget")
+  assert(not self.creating_scratch, "row scratch creation is already in progress")
   if type(target) == "table" then
     return target:mount(self)
   end
@@ -2181,28 +2266,38 @@ function RowEngine:mount(target)
     winid = winid,
     mounting = true,
     visible = false,
-    prev_raw_buf = api.nvim_win_get_buf(winid),
-    prev_raw_view = api.nvim_win_call(winid, fn.winsaveview),
+    previous = api.nvim_win_get_buf(winid),
+    view = api.nvim_win_call(winid, fn.winsaveview),
   }
-  local created
+  local prior, registered = self.scratch_bufnr, self.registry_id
   local ok, err = pcall(function()
-    if not bufnr or (bufnr == self.scratch_bufnr and not api.nvim_buf_is_valid(bufnr)) then
+    if
+      not self.preferred_bufnr
+      and (not bufnr or (bufnr == prior and not api.nvim_buf_is_valid(bufnr)))
+    then
       assert(self.opts.attachment ~= "lent_display", "lent raw mount requires a display buffer")
-      created = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
+      -- BufNew can run default or client cleanup before creation returns.
+      self.creating_scratch = true
+      self:_register()
+      bufnr =
+        buf.create_scratch({ role = self.adapter.kind, client = self.opts.client, _owner = self })
+      self.creating_scratch = nil
+      -- Roll back only this claim if BufFilePost already handed off the display.
+      self.scratch_bufnr = bufnr
       assert(not self.destroyed, "row widget was destroyed during raw mount")
-      self.scratch_bufnr, bufnr = created, created
     end
     assert(
-      api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.prev_raw_buf,
+      api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.previous,
       "raw mount window changed during setup"
     )
     participant.bufnr = bufnr
     self:_claim(participant, { bufnr = bufnr })
     local token = self.writer_token
+    buf._link_restore(participant)
     if not displays(participant) then
-      buf._swap_display_buffer(winid, participant.prev_raw_buf, bufnr)
+      buf._swap_display_buffer(winid, participant.previous, bufnr)
     end
-    if self.adapter.raw_chrome and displays(participant) and not participant.disposed then
+    if not participant.disposed and self.adapter.raw_chrome and displays(participant) then
       local setter = self.adapter.raw_chrome(winid, bufnr, participant.key)
       if setter and participant.disposed then
         setter(nil)
@@ -2218,25 +2313,24 @@ function RowEngine:mount(target)
       "raw mount lost its window, buffer, or writer grant"
     )
     self:_finish_attach(participant)
+    if not participant.disposed then
+      buf._inherit_restore(participant)
+    end
   end)
   if not ok then
+    self.creating_scratch = nil
     pcall(self._dispose, self, participant, true)
-    if created and not next(self.participants) then
-      local rec = buf.record(created)
-      if not rec or not rec.writer_token then
-        pcall(buf.destroy, created)
-      end
-      if self.scratch_bufnr == created and not api.nvim_buf_is_valid(created) then
-        self.scratch_bufnr = nil
-      end
-    end
+    rollback_claim(self, prior, registered)
     error(err, 0)
   end
 end
 
 function RowEngine:destroy()
   local first = not self.destroyed
-  if self.destroying or not (first or self.scratch_bufnr) then
+  if
+    self.destroying
+    or not (first or self.scratch_bufnr or self.display_holds or self.pending_restores)
+  then
     return
   end
   self.destroying, self.destroyed = true, true
@@ -2251,13 +2345,20 @@ function RowEngine:destroy()
   self.drain_delivery.cancel()
   local errors = {}
   attempt(errors, self.detach, self)
-  if self.scratch_bufnr then
-    attempt(errors, buf.destroy, self.scratch_bufnr)
-    if not api.nvim_buf_is_valid(self.scratch_bufnr) then
-      self.scratch_bufnr = nil
-    end
+  if self.preferred_lifetime then
+    buf._unpin_buffer(self.preferred_lifetime, self)
+    self.preferred_lifetime = nil
   end
-  if not self.scratch_bufnr then
+  if self.scratch_bufnr and not self.pending_restores then
+    attempt(errors, function()
+      buf._release_display(self.scratch_bufnr, self)
+      self.scratch_bufnr = nil
+    end)
+  end
+  if not self.pending_restores then
+    attempt(errors, buf._sync_displays, self, nil)
+  end
+  if not self.scratch_bufnr and not self.display_holds and not self.pending_restores then
     guard.unregister_instance(self.registry_id)
     self.registry_id = nil
   end
@@ -2308,6 +2409,9 @@ function M._new_row_engine(adapter)
     input_version = 0,
     attachment_generation = 0,
   }, RowEngine)
+  if preferred_bufnr then
+    engine.preferred_lifetime = buf._pin_buffer(preferred_bufnr, engine)
+  end
   engine._can_attach = function(info, releasing_writer)
     local mode, token = engine:_attachment_for(info, releasing_writer)
     return mode ~= nil, token

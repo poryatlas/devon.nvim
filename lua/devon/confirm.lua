@@ -9,6 +9,7 @@ local api, fn = vim.api, vim.fn
 local M = {}
 local Confirm = {}
 Confirm.__index = Confirm
+local external_bindings, external_serial = {}, 0
 
 local reserved = { "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }
 
@@ -112,28 +113,105 @@ local function geometry(opts, presentation, doc)
   return config, padding
 end
 
+local function visible(winid)
+  return api.nvim_win_is_valid(winid) and not api.nvim_win_get_config(winid).hide
+end
+
 function Confirm:_owns_buffer()
   return self.winid ~= nil
     and self.float:is_open()
     and api.nvim_win_get_buf(self.winid) == self.bufnr
 end
 
+function Confirm:_visible()
+  return self:_owns_buffer() and visible(self.winid) and visible(self.opts.owner_win)
+end
+
+function Confirm:_lose_ui()
+  if self.phase == "closed" or self.cancel_requested then
+    return
+  end
+  self.cancel_requested = true
+  if self.phase == "open" then
+    vim.schedule(function()
+      self:_finish()
+    end)
+  end
+end
+
 function Confirm:is_open()
-  return self.phase == "open"
-    and not self.cancel_requested
-    and (vim.in_fast_event() or self:_owns_buffer())
+  if self.phase ~= "open" or self.cancel_requested then
+    return false
+  end
+  if vim.in_fast_event() or self:_visible() then
+    return true
+  end
+  -- A host can hide and show the window in a single input burst.
+  -- Latch the observation now, but never close a window inside a query.
+  self:_lose_ui()
+  return false
+end
+
+-- Once lost, an owner cannot be reinstated by a later host callback.
+function Confirm:_check_owner()
+  if self.phase ~= "closed" and not vim.in_fast_event() and not visible(self.opts.owner_win) then
+    self:_lose_ui()
+  end
+end
+
+-- The second opening query already has a dialog. Before creation and
+-- after intentional teardown only the owner participates in authorization.
+function Confirm:_check_ui()
+  if self.cancel_requested or vim.in_fast_event() then
+    return
+  end
+  if self.phase == "open" or (self.phase == "opening" and self.winid) then
+    if not self:_visible() then
+      self:_lose_ui()
+    end
+  else
+    self:_check_owner()
+  end
 end
 
 -- An error in a query, event or cleanup must not prevent the remaining steps.
 function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
+  -- A query can hide another dialog or a shared owner until the next
+  -- query. Check the original batch while that loss is still observable.
+  if self.batch then
+    for _, peer in ipairs(self.batch.peers) do
+      peer:_check_ui()
+    end
+  else
+    self:_check_ui()
+  end
   if not ok and not self.failure then
     self.failure = { err = value }
+    if self.batch and not self.batch.failure then
+      self.batch.failure = self.failure
+    end
   end
   return ok, value, extra
 end
 
-function Confirm:_member()
+-- A query may notify observers, recreate the ID and even open a new dialog.
+-- Only invalidate requests that already existed when the query began.
+local function invalidate_external(binding, through, hidden_only)
+  for request, serial in pairs(external_bindings) do
+    local other = request.binding
+    if
+      serial <= through
+      and rawequal(other.widget, binding.widget)
+      and other.id == binding.id
+      and (not hidden_only or other.cancel_on_hidden)
+    then
+      request.target_lost = true
+    end
+  end
+end
+
+function Confirm:_member(through)
   local binding = self.binding
   if not binding then
     return true
@@ -141,18 +219,23 @@ function Confirm:_member()
   if self.target then
     return not self.target.invalid
   end
+  if self.target_lost then
+    return false
+  end
   if self.checking_member then
+    invalidate_external(binding, self.checking_member, false)
     return false -- Reentered before the previous query could establish membership.
   end
-  self.checking_member = true
+  through = through or external_serial
+  self.checking_member = through
   local ok, present, visible = self:_attempt(function()
     return binding.widget:_membership(binding.id)
   end)
   self.checking_member = nil
-  return ok
-    and present == true
-    and (not binding.cancel_on_hidden or visible == true)
-    and not self.cancel_requested
+  if not ok or present ~= true or visible ~= true then
+    invalidate_external(binding, through, ok and present == true)
+  end
+  return ok and not self.target_lost and not self.cancel_requested
 end
 
 function Confirm:_authorized()
@@ -167,38 +250,115 @@ function Confirm:_authorized()
       return false
     end
   end
-  return not self.cancel_requested and not (self.target and self.target.invalid)
+  return not self.cancel_requested
+    and not self.target_lost
+    and not (self.target and self.target.invalid)
+end
+
+-- A single external notification can remove several IDs. Defer delivery
+-- for every old request from this source before invoking even the first
+-- query: one query can cancel another request whose done() restores the IDs.
+function Confirm:_model_changed(binding)
+  if self.batch then
+    self:_member(self.batch.through)
+    return
+  end
+  local peers = {}
+  local batch = { through = external_serial, accepted = {}, peers = peers }
+  for request in pairs(external_bindings) do
+    if not request.batch and rawequal(request.binding.widget, binding.widget) then
+      request.batch = batch
+      peers[#peers + 1] = request
+    end
+  end
+  table.sort(peers, function(a, b)
+    return external_bindings[a] < external_bindings[b]
+  end)
+  local checked = {}
+  local function check(request)
+    local id = request.binding.id
+    if not checked[id] and not request.cancel_requested and not request.target_lost then
+      checked[id] = true
+      request:_member(batch.through)
+    end
+  end
+  check(self)
+  for _, request in ipairs(peers) do
+    check(request)
+  end
+  for _, request in ipairs(peers) do
+    request.batch = nil
+  end
+  -- A failed listener must not keep a sibling subscribed or hide a query error.
+  for _, request in ipairs(peers) do
+    local cancelled = request.target_lost or request.cancel_requested
+    local accepted = batch.accepted[request]
+    if cancelled or accepted then
+      local ok, err = pcall(cancelled and request.cancel or request._finish, request, accepted)
+      if not ok and not batch.failure then
+        batch.failure = { err = err }
+      end
+    end
+  end
+  if batch.failure then
+    error(batch.failure.err, 0)
+  end
 end
 
 function Confirm:_observe()
+  -- The dialog itself only exists for part of the authorization lifetime.
+  self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.registry, { clear = true })
+  api.nvim_create_autocmd({
+    "WinClosed",
+    "WinEnter",
+    "WinLeave",
+    "BufEnter",
+    "BufWinLeave",
+    "BufUnload",
+    "BufDelete",
+    "BufWipeout",
+  }, {
+    group = self.augroup,
+    callback = function()
+      -- A host may restore a hidden dialog before the next key or SafeState.
+      -- Check both windows while the dialog belongs to this request.
+      self:_check_ui()
+    end,
+  })
+  self:_check_owner()
   local binding = self.binding
   if binding then
     local function changed()
       -- Never query the token here: its own query may notify the model.
-      if self.phase ~= "closed" and not self.cancel_requested and not self:_member() then
+      if self.phase == "closed" or self.cancel_requested then
+        return
+      end
+      if not self.target then
+        self:_model_changed(binding)
+      elseif not self:_member() then
         self:cancel()
       end
     end
     self.target =
       render._observe_target(binding.widget, binding.id, binding.cancel_on_hidden, changed)
     if not self.target then
+      external_serial = external_serial + 1
+      external_bindings[self] = external_serial
       self.unsubs[#self.unsubs + 1] = binding.widget:_on_model_change(changed)
+      self:_check_owner()
     end
   end
   if self.token then
     self.unsubs[#self.unsubs + 1] = self.token:on_cancel(function()
       self:cancel()
     end)
+    self:_check_owner()
   end
 end
 
 function Confirm:_dispose_ui()
   self.finish_delivery.cancel()
   self.updates.cancel()
-  if self.augroup then
-    pcall(api.nvim_del_augroup_by_id, self.augroup)
-    self.augroup = nil
-  end
   if self.float then
     self:_attempt(self.float.destroy, self.float)
     self.float = nil
@@ -210,6 +370,11 @@ end
 
 function Confirm:_unregister()
   self.phase = "closed"
+  if self.augroup then
+    pcall(api.nvim_del_augroup_by_id, self.augroup)
+    self.augroup = nil
+  end
+  external_bindings[self] = nil
   guard.unregister_instance(self.registry)
   self.registry = nil
   if self.target then
@@ -233,23 +398,41 @@ function Confirm:_finish(accepted, external)
     self.native_closed = true
     self.cancel_requested = true
   end
+  if self.batch then
+    -- Enter can arrive while a peer is being checked. Keep the original
+    -- wording for final validation, without letting a later Enter replace it.
+    if accepted then
+      local pending = self.batch.accepted
+      pending[self] = pending[self] or accepted
+    else
+      self.cancel_requested = true
+    end
+    return
+  end
   self.finish_delivery.run(accepted)
 end
 
 function Confirm:_settle(accepted)
+  if self.batch then
+    -- A delivery deferred under textlock can resume inside a model query.
+    return self:_finish(accepted)
+  end
   local external = self.native_closed
   if self.float and not self.float:is_open() and not external then
     self.float:_reconcile_modal_close()
     return
   end
   self.phase = "finishing"
-  local owns_buffer = self:_owns_buffer()
-  local focused = owns_buffer and api.nvim_get_current_win() == self.winid
+  local was_visible = self:_visible()
+  local focused = api.nvim_get_current_win() == self.winid and self:_owns_buffer()
   self:_dispose_ui()
   local origin = self.origin
   if
     origin.insert
     and api.nvim_get_current_win() == origin.winid
+    and api.nvim_get_current_tabpage() == origin.tabpage
+    and api.nvim_get_current_buf() == origin.bufnr
+    and visible(origin.winid)
     and (focused or (external and self.native_focus))
   then
     self:_attempt(vim.cmd.startinsert)
@@ -257,13 +440,13 @@ function Confirm:_settle(accepted)
   -- Both sources remain subscribed through the last reentrant query. Only
   -- internal operations may run between this decision and the first event.
   local confirmed = accepted ~= nil
-    and owns_buffer
+    and was_visible
     and self:_authorized()
     and not self.failure
     and accepted == self.requested_presentation
     and accepted == self.presentation
     and self.choice == "confirm"
-    and api.nvim_win_is_valid(self.opts.owner_win)
+    and visible(self.opts.owner_win)
   self:_unregister()
   self:_attempt(self.events.finish, confirmed and "confirm" or "cancel", confirmed)
   self:_unsubscribe()
@@ -360,8 +543,12 @@ function Confirm:_bind_keys()
   local function map(keys, desc, action)
     for _, key in ipairs(keys) do
       vim.keymap.set("n", key, function()
-        if api.nvim_get_current_win() == self.winid and self:is_open() then
-          action()
+        if api.nvim_get_current_win() == self.winid and self.phase == "open" then
+          if not self:_visible() then
+            self:cancel()
+          elseif not self.cancel_requested then
+            action()
+          end
         end
       end, { buffer = self.bufnr, silent = true, desc = desc })
     end
@@ -385,11 +572,22 @@ function Confirm:_bind_keys()
 end
 
 function Confirm:_watch()
-  self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.bufnr, { clear = true })
+  -- Native hide leaves the handle valid and may leave keyboard focus on it.
+  api.nvim_create_autocmd("SafeState", {
+    group = self.augroup,
+    callback = function()
+      if self.phase == "open" and not self:is_open() then
+        return true
+      end
+    end,
+  })
   api.nvim_create_autocmd("BufWinLeave", {
     group = self.augroup,
     buffer = self.bufnr,
     callback = function()
+      if self.phase ~= "open" then
+        return
+      end
       vim.schedule(function()
         if self.phase == "open" and not self:_owns_buffer() then
           self:cancel()
@@ -402,10 +600,7 @@ function Confirm:_watch()
     pattern = tostring(self.opts.owner_win),
     once = true,
     callback = function()
-      self.cancel_requested = true
-      vim.schedule(function()
-        self:_finish()
-      end)
+      self:_lose_ui()
     end,
   })
 end
@@ -420,7 +615,12 @@ function M.open(opts, done)
   local events = guard._modal_events({ "select", "confirm", "cancel", "close" }, done)
   local self = setmetatable({
     phase = "opening",
-    origin = { winid = api.nvim_get_current_win(), insert = fn.mode() == "i" },
+    origin = {
+      winid = api.nvim_get_current_win(),
+      tabpage = api.nvim_get_current_tabpage(),
+      bufnr = api.nvim_get_current_buf(),
+      insert = fn.mode() == "i",
+    },
     token = opts.cancel_on,
     binding = opts.bind and vim.tbl_extend("force", {}, opts.bind),
     choice = "cancel",
@@ -443,13 +643,7 @@ function M.open(opts, done)
     self:_settle(accepted)
   end)
   local ok, err = pcall(function()
-    self.registry = guard.register_instance({
-      client = opts.client,
-      owned_scratch = true,
-      destroy = function()
-        self:cancel()
-      end,
-    })
+    self.registry = guard._register_modal(opts.client, self)
     self:_observe()
     if not self:_authorized() then
       self:cancel()
@@ -481,7 +675,7 @@ function M.open(opts, done)
     self:_focus_choice(#doc.lines, column + padding)
     self:_watch()
     self:_bind_keys()
-    if not self:_authorized() or not api.nvim_win_is_valid(win_opts.owner_win) then
+    if not self:_authorized() or not self:_visible() then
       self:cancel()
     end
   end)

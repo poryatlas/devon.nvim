@@ -104,6 +104,8 @@ Run `:checkhealth devon` for the installed revision’s requirements. To check f
 
 **Progress and sessions.** Use distinct process-wide keys such as `alpha:build` and `beta:build`. Reusing a key replaces the previous task even if `source` differs. Level 1 preserves independent snapshots in most-recent-first order and expires terminal state only for the matching key and generation. Return `devon.status()` directly from a statusline expression. When building a format string, use `devon.status({ escape_statusline = true })` once so `50%` displays correctly. Before saving a session, the host calls `devon.close_all({ client = "alpha" })` on the main loop for each client to clean up. Handle any failure before saving. Progress survives window cleanup within the process.
 
+**Prompt drafts.** A prompt destroys its temporary buffer on close. Devon rejects attempts to bind another window to that buffer. Save the text in `on_change` or `done` if you need it later.
+
 <a name="readme-architecture"></a>
 
 ## Layered Architecture

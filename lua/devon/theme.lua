@@ -231,6 +231,43 @@ function M._on_theme_change(fn)
   theme_change_listeners[#theme_change_listeners + 1] = fn
 end
 
+-- setcellwidths() has no OptionSet event. Sample it once for all live
+-- surfaces at SafeState, and also remember changes seen during explicit paints.
+local width_listeners = {}
+local width_events, ambiwidth, cellwidths
+
+function M._widths(painting)
+  local mode, ranges = vim.o.ambiwidth, vim.fn.getcellwidths()
+  if mode ~= ambiwidth or not vim.deep_equal(ranges, cellwidths) then
+    ambiwidth, cellwidths = mode, ranges
+    for source, refresh in pairs(width_listeners) do
+      if source ~= painting then
+        refresh(source)
+      end
+    end
+  end
+  return mode, ranges
+end
+
+function M._watch_widths(source, refresh)
+  width_listeners[source] = refresh
+  if refresh and not width_events then
+    ambiwidth, cellwidths = vim.o.ambiwidth, vim.fn.getcellwidths()
+    local function check()
+      M._widths()
+    end
+    width_events = {
+      api.nvim_create_autocmd("OptionSet", { pattern = "ambiwidth", callback = check }),
+      api.nvim_create_autocmd("SafeState", { callback = check }),
+    }
+  elseif width_events and not next(width_listeners) then
+    for _, id in ipairs(width_events) do
+      pcall(api.nvim_del_autocmd, id)
+    end
+    width_events, ambiwidth, cellwidths = nil, nil, nil
+  end
+end
+
 function M.ensure_highlights()
   if state.initialized then
     return
@@ -283,7 +320,8 @@ local function icon_preset_and_overrides(spec)
   return spec, {}
 end
 
-local function measure_icons(instance_spec)
+-- Background reflow must not replace diagnostics from an explicit resolution.
+function M._measure_icons(instance_spec)
   local host_spec = type(instance_spec) ~= "string" and state.host_icons or nil
   local host_preset, host_overrides = icon_preset_and_overrides(host_spec)
   local instance_preset, instance_overrides = icon_preset_and_overrides(instance_spec)
@@ -346,7 +384,7 @@ end
 ---@param instance_spec? DevonIconsSpec
 ---@return table[]
 function M.inspect_icons(instance_spec)
-  local _, diagnostics = measure_icons(instance_spec)
+  local _, diagnostics = M._measure_icons(instance_spec)
   return diagnostics
 end
 
@@ -381,7 +419,7 @@ end
 ---@param instance_spec? DevonIconsSpec
 ---@return table<string, string>
 function M.resolve_icons(instance_spec)
-  local icons, diagnostics = measure_icons(instance_spec)
+  local icons, diagnostics = M._measure_icons(instance_spec)
   local source = instance_spec == nil and "icons" or "instance_icons"
   replace_diagnostics(source, diagnostics)
   return icons

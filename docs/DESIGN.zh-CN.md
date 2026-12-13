@@ -377,7 +377,7 @@ devon.nvim/
 
 ---@class DevonActionsHandle
 ---@field detach fun(self: DevonActionsHandle)
----@field open_help fun(self: DevonActionsHandle): DevonWin
+---@field open_help fun(self: DevonActionsHandle): DevonWin | nil -- 成功时返回已打开的帮助窗口，空间不足时返回 nil
 
 ---@class DevonWin
 ---@field open fun(self: DevonWin): integer | nil
@@ -598,6 +598,7 @@ devon.nvim/
 - **`ui.log.new({ bufnr?, attachment?, max_lines?, max_queue_bytes?, max_partial_bytes?, follow?, flush_ms?, ... })`：**
   - **`v0.1.0`** 提供 `:append(chunks)`、`:clear()`、`:set_follow(bool)`、`:set_state`、`:mount`、`:bufnr` 与 `:destroy`。自有日志首次写入前设局部 `undolevels = -1`，限制显示行数、待刷字节与未换行半行长度，剥离 ANSI 并处理 `\r` 覆盖，顶部裁剪时按窗口修正光标与 `topline`，销毁后忽略迟到追加。
 - **`ui.prompt(opts, done) -> DevonHandle`** 接受 `DevonStyle`，在浮窗或嵌入式布局窗格（`opts.pane`）中使用 `filetype = "devon_prompt"`。在文本锁（`E565`）外合并派发 `on_change`。`<CR>` 提交请求等待待处理终端输入（含同批括号粘贴）应用后，再读取实时行并按 `join_newlines`（默认 `" "`，保留空白）拼接。随后作废待发 `on_change`、关闭、恢复适用的焦点并调用一次 `done(val | nil)`。支持补全菜单 `<CR>`、`i_<C-c>`、在 `on_change` 中取消和回调串联。`handle:update({ title?, prompt? })` 修改展示内容。
+  - 创建提示缓冲区时，在设置名称和文件类型之前为本次请求保留绑定权。只有提示浮窗或接管窗格可使用它。退出插入模式时，等待宿主自动命令返回，避免把嵌套 `:normal` 误判为用户退出。
   - 嵌入式提示框接管可见的受管显示窗格，并暂停其控件、窗格动作与布局关闭键。隐藏、已关闭、`borrowed_readonly` 或 `role = "code"` 的窗格均不可接管。仅在成功恢复窗格后才提交已读取的值。恢复期间如果失去绑定或写入授权，则保留接替的绑定，提示框按取消处理。
 - **`ui.confirm(opts, done) -> DevonConfirmHandle`** 接受 `DevonStyle`，要求提供标题，预选取消。`<CR>` 仅提交候选选择。只有显式确认当前展示内容才可能得到 `done(true)`。执行前须由后端复核目标和版本。
   - `handle:update({ title?, message?, confirm_label?, cancel_label? })` 修改展示内容，措辞变化时重新选中取消。等级 1 的选项与更新均拒绝 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 和 `reason`，即使字段值为 `false` 或 `0`。`has("confirm.preview") == false`。

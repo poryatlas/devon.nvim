@@ -159,6 +159,283 @@ do
   end
 end
 
+do
+  local saved = vim.o.ambiwidth
+  vim.o.ambiwidth = "double"
+  local function warnings()
+    local lines = {}
+    for line in health():gmatch("[^\n]+") do
+      if line:find("warn unicode_width_fallback", 1, true) then
+        lines[#lines + 1] = line
+      end
+    end
+    table.sort(lines)
+    return lines
+  end
+  local function reader(log)
+    return api.nvim_open_win(log:bufnr(), false, {
+      relative = "editor",
+      row = 0,
+      col = 0,
+      width = 18,
+      height = 3,
+      border = "none",
+    })
+  end
+  local function loading()
+    local log = devon.log.new({ icons = "unicode", flush_ms = 0 })
+    log:set_state("loading", "abc")
+    return log
+  end
+  local log = loading()
+  assert(#warnings() == 0, "undisplayed log")
+  local id = reader(log)
+  local b = log:bufnr()
+  assert(vim.wait(500, function()
+    return api.nvim_buf_get_lines(b, 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+  end))
+  local direct = warnings()
+  assert(#direct > 0, "direct reader missed visible ASCII fallback")
+  local second = reader(log)
+  local tick = api.nvim_buf_get_changedtick(b)
+  assert(vim.deep_equal(direct, warnings()) and vim.deep_equal(direct, warnings()))
+  assert(api.nvim_buf_get_changedtick(b) == tick)
+  api.nvim_win_close(second, true)
+  api.nvim_win_set_config(id, { hide = true })
+  assert(#warnings() == 0, "hidden reader")
+  api.nvim_win_set_config(id, { hide = false })
+  vim.o.ambiwidth = "single"
+  assert(#warnings() == 0)
+  vim.o.ambiwidth = "double"
+  assert(vim.deep_equal(direct, warnings()))
+  api.nvim_win_close(id, true)
+  assert(#warnings() == 0, "last direct reader closed")
+  local function mixed_readers(route, mode, late, retry)
+    local display
+    if mode == "lent_display" then
+      display = api.nvim_create_buf(false, false)
+    elseif mode == "owned_display" then
+      display = devon.buf.create_scratch()
+    end
+    local mixed =
+      devon.log.new({ bufnr = display, attachment = mode, icons = "unicode", flush_ms = 0 })
+    if not late then
+      mixed:set_state("loading", "abcdefgh")
+    end
+    local narrow
+    if late == "mount-first" then
+      narrow = api.nvim_open_win(0, false, {
+        relative = "editor",
+        width = 8,
+        height = 3,
+        row = 5,
+        col = 0,
+        border = "none",
+      })
+      mixed:mount(narrow)
+    end
+    local target = mixed:bufnr()
+    if not late then
+      assert(vim.wait(500, function()
+        return devon.buf.record(target).writer_token ~= nil
+      end))
+    end
+    if narrow then
+      assert(vim.deep_equal(direct, warnings()), "mounted reader already visible")
+    else
+      assert(#warnings() == 0, "standalone writer has no visible reader")
+    end
+    local wide = reader(mixed)
+    if retry then
+      narrow = api.nvim_open_win(0, false, {
+        relative = "editor",
+        row = 5,
+        col = 0,
+        width = 8,
+        height = 3,
+        border = "none",
+      })
+    else
+      narrow = narrow or reader(mixed)
+    end
+    api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
+    local redirected
+    if retry then
+      redirected = api.nvim_create_buf(false, true)
+      api.nvim_create_autocmd("BufWinEnter", {
+        buffer = target,
+        once = true,
+        callback = function()
+          api.nvim_win_set_buf(narrow, redirected)
+        end,
+      })
+      local ok, err = pcall(mixed.mount, mixed, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == redirected and api.nvim_win_get_buf(wide) == target)
+      assert(#warnings() == 0, "failed first mount contributes no diagnostics")
+    end
+    local panel
+    if route == "layout" or route == "raw-first" then
+      panel = devon.layout.new({
+        client = "pane",
+        panes = {
+          { name = "p", bufnr = target, attachment = mode or "owned_display", widget = mixed },
+        },
+      })
+      assert(panel:open())
+    end
+    if late ~= "mount-first" then
+      mixed:mount(narrow)
+    end
+    if late then
+      mixed:set_state("loading", "abcdefgh")
+    end
+    if retry then
+      assert(#direct == 6 and api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... abc>")
+    end
+    assert(vim.deep_equal(direct, warnings()), "mixed readers")
+    if route == "layout" then
+      panel:close()
+    end
+    if route ~= "replace" then
+      api.nvim_win_close(narrow, true)
+    else
+      api.nvim_win_set_buf(narrow, api.nvim_create_buf(false, true))
+    end
+    if route == "raw-first" then
+      panel:close()
+    end
+    api.nvim_exec_autocmds("SafeState", {})
+    local settled = false
+    vim.schedule(function()
+      settled = true
+    end)
+    assert(vim.wait(500, function()
+      return settled
+    end))
+    local remaining = warnings()
+    assert(
+      vim.deep_equal(direct, remaining),
+      ("remaining direct reader after %s%s: expected %d warnings, got %d"):format(
+        retry and "failed mount, retry, and " or "",
+        route,
+        #direct,
+        #remaining
+      )
+    )
+    if retry then
+      assert(api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... abcdefgh")
+    end
+    mixed:set_state("loading", "ABCDEFGH")
+    assert(vim.deep_equal(direct, warnings()), "updated direct reader")
+    if retry then
+      assert(api.nvim_buf_get_lines(target, 0, 1, true)[1] == "... ABCDEFGH")
+    end
+    if route == "close" then
+      api.nvim_win_close(wide, true)
+    else
+      mixed:detach()
+    end
+    assert(#warnings() == 0, "last reader gone or writer detached")
+    mixed:destroy()
+    if panel then
+      panel:destroy()
+    end
+    assert(#warnings() == 0, "release mixed diagnostics")
+    for _, winid in ipairs({ wide, narrow }) do
+      if api.nvim_win_is_valid(winid) then
+        api.nvim_win_close(winid, true)
+      end
+    end
+    if display then
+      api.nvim_buf_delete(display, { force = true })
+    end
+    if redirected then
+      api.nvim_buf_delete(redirected, { force = true })
+    end
+  end
+  mixed_readers("close", "lent_display", true, true)
+  mixed_readers("close", "owned_display", true, true)
+  for _, route in ipairs({ "close", "replace", "layout", "raw-first" }) do
+    for _, late in ipairs({ false, true, "mount-first" }) do
+      mixed_readers(route, nil, late)
+      mixed_readers(route, "lent_display", late)
+      mixed_readers(route, "owned_display", late)
+    end
+  end
+  id = reader(log)
+  log:mount(id)
+  assert(vim.deep_equal(direct, warnings()), "same diagnostics after explicit mount")
+  local other = loading()
+  local other_id = reader(other)
+  assert(vim.wait(500, function()
+    return api.nvim_buf_get_lines(other:bufnr(), 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+  end))
+  assert(vim.deep_equal(direct, warnings()))
+  log:destroy()
+  assert(vim.deep_equal(direct, warnings()), "keep the other live source")
+  other:destroy()
+  assert(#warnings() == 0, "destroyed logs")
+  for _, kind in ipairs({ "table", "tree" }) do
+    local display = devon[kind].new({
+      icons = "unicode",
+      columns = kind == "table" and { { id = "label", title = "Label" } } or nil,
+    })
+    local function mount(row)
+      local win = api.nvim_open_win(0, false, {
+        relative = "editor",
+        row = row,
+        col = 0,
+        width = 18,
+        height = 5,
+        border = "none",
+      })
+      display:mount(win)
+      return win
+    end
+    local a, b = mount(0), mount(6)
+    local target = api.nvim_win_get_buf(a)
+    display:set_state("loading", "abc")
+    assert(vim.wait(500, function()
+      return api.nvim_buf_get_lines(target, 0, 1, false)[1]:find("... abc", 1, true) ~= nil
+    end))
+    assert(vim.deep_equal(direct, warnings()))
+    api.nvim_win_set_config(a, { hide = true })
+    assert(vim.deep_equal(direct, warnings()), "second reader")
+    api.nvim_win_set_config(b, { hide = true })
+    api.nvim_exec_autocmds("SafeState", {})
+    assert(#warnings() == 0, kind .. " hidden readers")
+    api.nvim_win_set_config(b, { hide = false })
+    local before = api.nvim_buf_get_changedtick(target)
+    assert(vim.deep_equal(direct, warnings()) and vim.deep_equal(direct, warnings()))
+    assert(api.nvim_buf_get_changedtick(target) == before)
+    api.nvim_win_set_buf(b, api.nvim_get_current_buf())
+    assert(#warnings() == 0, kind .. " replaced reader")
+    api.nvim_win_set_config(a, { hide = false })
+    local independent = loading()
+    local live = reader(independent)
+    assert(vim.wait(500, function()
+      return api.nvim_buf_get_lines(independent:bufnr(), 0, 1, false)[1]:find("... abc", 1, true)
+        ~= nil
+    end))
+    display:destroy()
+    assert(vim.deep_equal(direct, warnings()), "independent reader")
+    independent:destroy()
+    assert(#warnings() == 0, kind .. " destroyed")
+    for _, win in ipairs({ a, b, live }) do
+      if api.nvim_win_is_valid(win) then
+        api.nvim_win_close(win, true)
+      end
+    end
+  end
+  for _, winid in ipairs({ id, other_id }) do
+    if api.nvim_win_is_valid(winid) then
+      api.nvim_win_close(winid, true)
+    end
+  end
+  vim.o.ambiwidth = saved
+end
+
 local function main_loop()
   assert(not vim.in_fast_event())
   api.nvim_get_current_win()
@@ -373,6 +650,7 @@ end
 for _, signature in ipairs({
   "ui.chrome.fit(slots, width, opts?) -> ChromeFitResult",
   "ui.actions.attach(bufnr, specs, opts?) -> DevonActionsHandle",
+  "handle:open_help() -> DevonWin?",
   "ui.help(specs, opts?) -> DevonWin?",
   "ui.help.attach(bufnr, specs, opts?)",
   "ui.render.apply(bufnr, ns, doc, opts?)",

@@ -271,27 +271,163 @@ local function target_window(opts)
   end
 end
 
+-- The API command wrappers consume their arguments before running Lua.
+-- Check the bottom ordinary frame, including its winbar and status row,
+-- before trusting the foreground option in an otherwise opaque call.
+function M._mismatched_height()
+  local frame = vim.fn.winlayout()
+  local status = vim.o.laststatus
+  local rows = (status >= 2 or (status == 1 and frame[1] ~= "leaf")) and 1 or 0
+  while frame[1] ~= "leaf" do
+    frame = frame[2][#frame[2]]
+  end
+  local bottom = vim.api.nvim_win_get_position(frame[2])[1] + vim.api.nvim_win_get_height(frame[2])
+  return bottom + rows + vim.o.cmdheight ~= vim.o.lines
+end
+
+local function is_borrowed_call(frame, level, thread, watch_commands)
+  if frame.func == vim.call then
+    -- vim.fn.win_execute and vim.fn.call tail-call vim.call.
+    local _, name
+    if thread then
+      _, name = debug.getlocal(thread, level, 1)
+      if name == "call" then
+        _, name = debug.getlocal(thread, level, 2)
+      end
+    else
+      _, name = debug.getlocal(level + 1, 1)
+      if name == "call" then
+        _, name = debug.getlocal(level + 1, 2)
+      end
+    end
+    return name == "win_execute"
+  end
+  local api = vim.api
+  if
+    frame.func == api.nvim_call_function
+    or frame.func == api.nvim_exec2
+    or frame.func == api.nvim_command
+    or frame.func == api.nvim_cmd
+    or frame.func == api.nvim_eval
+  then
+    return watch_commands or M._mismatched_height()
+  end
+  return frame.func == vim.api.nvim_win_call
+end
+
+-- win_call runs its callback on the main Lua thread. A suspended caller
+-- can be reached through a chain of resume arguments or wrap upvalues.
+-- Only follow active C frames, never arbitrary suspended host coroutines.
+local function borrowed_caller(level, frame, watch_commands)
+  local thread
+  while frame and frame.what == "C" do
+    local _, next_thread
+    if frame.func == coroutine.resume then
+      if thread then
+        _, next_thread = debug.getlocal(thread, 0, 1)
+      else
+        _, next_thread = debug.getlocal(level + 1, 1)
+      end
+    else
+      _, next_thread = debug.getupvalue(frame.func, 1)
+    end
+    if type(next_thread) ~= "thread" or coroutine.status(next_thread) ~= "normal" then
+      return
+    end
+    thread = next_thread
+    frame = debug.getinfo(thread, 0, "Sf")
+    if frame and is_borrowed_call(frame, 0, thread, watch_commands) then
+      return thread
+    end
+  end
+end
+
+-- With multiple tabs, 0.12 cannot distinguish a same-tab win_call from a
+-- borrowed context. Even a correctly configured float can be clamped to
+-- the foreground height. Defer an unsampled open until outside that call.
+-- The resize helper's return hook passes skip to count remaining
+-- boundaries on its own stack, without inspecting other threads.
+function M._win_call_thread(skip, watch_commands)
+  if not skip and vim.fn.tabpagenr("$") == 1 then
+    return false
+  end
+  -- The resize helper reloads the actual foreground after the outermost
+  -- borrow returns. A nested call can finish in an inner coroutine.
+  local borrowed, caller, native = false, nil, false
+  local depth = 0
+  local level = 2 + (skip or 0)
+  while true do
+    local frame = debug.getinfo(level, "Sf")
+    if not frame then
+      if skip then
+        return depth
+      end
+      if coroutine.running() then
+        -- A new coroutine resumed inside the callback sees only its own stack.
+        vim.fn.luaeval("_A()", function()
+          local outer, thread, command = M._win_call_thread(nil, watch_commands)
+          if outer then
+            borrowed, caller, native = true, thread, command
+          end
+        end)
+      end
+      return borrowed, caller, native
+    end
+    -- Vimscript can enter through :lua, luaeval() or a v:lua function
+    -- defined in any source file. No outer Lua return hook sees the exit
+    -- from win_execute in these cases.
+    if
+      not skip
+      and not borrowed
+      and (frame.source == ":lua" or frame.source == "luaeval()" or frame.what == "Lua")
+      and not debug.getinfo(level + 1, "S")
+    then
+      borrowed, native = watch_commands or M._mismatched_height(), true
+    elseif is_borrowed_call(frame, level, nil, skip or watch_commands) then
+      borrowed, caller = true, coroutine.running()
+      depth = depth + 1
+    elseif not skip and frame.what == "C" then
+      local thread = borrowed_caller(level, frame, watch_commands)
+      if thread then
+        borrowed, caller = true, thread
+      end
+    end
+    level = level + 1
+  end
+end
+
+function M._tabline_rows()
+  local tabs = vim.o.showtabline
+  return (tabs == 2 or (tabs == 1 and vim.fn.tabpagenr("$") > 1)) and 1 or 0
+end
+
+function M._status_rows(tab)
+  local status = vim.o.laststatus
+  if status == 1 and vim.api.nvim_tabpage_is_valid(tab) then
+    local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
+    return layout[1] == "leaf" and 0 or 1
+  end
+  return status >= 2 and 1 or 0
+end
+
 -- Older releases expose the foreground cmdheight even inside a background
 -- nvim_win_call. Retain only its last trustworthy sample, never the screen size.
-function M._editor_rect(tab, previous)
+function M._editor_rect(tab, previous, watcher)
   local api = vim.api
   local current = api.nvim_get_current_tabpage()
   tab = tab or current
   local cmdheight
   if api.nvim_get_option_info2("cmdheight", {}).scope == "tab" then
     cmdheight = api.nvim_get_option_value("cmdheight", { tab = tab })
-  elseif current == tab then
+  elseif watcher and vim.fn.tabpagenr("$") > 1 then
+    cmdheight = watcher.cmdheight
+  elseif current == tab and not M._win_call_thread() then
     cmdheight = vim.o.cmdheight
   elseif previous and previous.tab == tab then
     cmdheight = previous.cmdheight
   end
-  local tabs = vim.o.showtabline
-  local row = (tabs == 2 or (tabs == 1 and #api.nvim_list_tabpages() > 1)) and 1 or 0
-  local status = vim.o.laststatus >= 2
-  if vim.o.laststatus == 1 then
-    status = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1] ~= "leaf"
-  end
-  local reserved = cmdheight and cmdheight + row + (status and 1 or 0)
+  local row = M._tabline_rows()
+  local reserved = cmdheight and cmdheight + row + M._status_rows(tab)
   return {
     tab = tab,
     cmdheight = cmdheight,

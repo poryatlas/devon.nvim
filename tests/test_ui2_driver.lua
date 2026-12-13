@@ -8,6 +8,16 @@ if arg[1] == "plain" then
   end, { timeout = 250 })
   assert(not ok and tostring(err):find("timed out waiting for intentional timeout", 1, true), err)
   attached.run(function(ui)
+    -- A pane can have diagnostic data before the first SafeState event.
+    ui.eventually(
+      "initially unset readiness",
+      [[
+      probe_count = (probe_count or 0) + 1
+      local ready = probe_count > 1 and true or nil
+      return { ready, { probe_count } }
+    ]]
+    )
+    assert(ui.exec("return probe_count") == 2, "an unset RPC flag is not a completed check")
     ui.input("idevon_plain_surface<Esc>")
     ui.wait_marker()
     local before = ui.flushes()

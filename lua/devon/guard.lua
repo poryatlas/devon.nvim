@@ -132,15 +132,105 @@ function guard.schedule(fn)
   end
 end
 
+-- A nested wait can drain scheduled callbacks inside an expression mapping.
+-- An empty put checks the textlock without changing the current buffer.
+function guard._textlocked()
+  local ok, err = pcall(vim.api.nvim_put, {}, "c", false, false)
+  if not ok and not tostring(err):find("E565:", 1, true) then
+    error(err, 0)
+  end
+  return not ok
+end
+
+-- A Lua caller above the event callback means a nested wait is still
+-- running. A Vimscript mapping has no such frame, but state("S") stays
+-- set while it handles input, even if getchar() drained the typeahead.
+local function unwound(ready)
+  return not debug.getinfo(3, "f") and (not ready or ready())
+end
+
+-- getchar() can consume a wake-up key. Resume once we return to the
+-- native loop, without waking an idle loop or polling.
+function guard._after_unwind(callback, ready)
+  local prepare = assert(vim.uv.new_prepare())
+  local function cancel()
+    callback = nil
+    if not prepare:is_closing() then
+      prepare:close()
+    end
+  end
+  prepare:start(function()
+    if unwound(ready) then
+      prepare:close()
+      vim.schedule(function()
+        if callback then
+          callback()
+        end
+      end)
+    end
+  end)
+  return cancel
+end
+
+-- Wait for an unmapped no-op behind the current typeahead. A mapping may
+-- return no text, so neither a change event nor SafeState is guaranteed.
+function guard._after_input(callback, wait_mapping)
+  local marker, command = vim.keycode("<Ignore>"), vim.keycode("<Cmd>")
+  local observer, cancel
+  local function remove()
+    if observer then
+      vim.on_key(nil, observer)
+      observer = nil
+      cancel()
+    end
+  end
+  local function deliver()
+    if observer then
+      remove()
+      callback()
+    end
+  end
+  local function ready()
+    return not wait_mapping or vim.fn.state("S") == ""
+  end
+  cancel = guard._after_unwind(deliver, ready)
+  observer = vim.on_key(function(key)
+    if wait_mapping ~= nil and key == command then
+      -- An expression can be followed by a command in the same burst.
+      wait_mapping = true
+    elseif key == marker then
+      vim.schedule(function()
+        -- getchar() may report the marker to on_key while the host mapping
+        -- is still running. Leave its unwind callback armed in a nested wait.
+        if unwound(ready) then
+          deliver()
+        end
+      end)
+    end
+  end)
+  vim.api.nvim_feedkeys(marker, "n", false)
+  return remove
+end
+
 function guard._outside_textlock(deliver)
-  local pending, value, scheduled, autocmd
+  local pending, value, scheduled, autocmd, observer
   local check
 
   local function cancel()
     pending, value = nil, nil
+    if observer then
+      local remove = observer
+      observer = nil
+      guard.schedule(remove)
+    end
     if autocmd then
-      pcall(vim.api.nvim_del_autocmd, autocmd)
+      local id = autocmd
       autocmd = nil
+      -- A fast cancellation invalidates the delivery immediately. Remove
+      -- just this observer on the main loop, even if a new one is armed.
+      guard.schedule(function()
+        pcall(vim.api.nvim_del_autocmd, id)
+      end)
     end
   end
 
@@ -158,14 +248,23 @@ function guard._outside_textlock(deliver)
     if not pending then
       return
     end
-    -- An empty put changes nothing but still checks Neovim's textlock. A
-    -- host's nested vim.wait() can run scheduled callbacks with the lock held.
-    local ok, err = pcall(vim.api.nvim_put, {}, "c", false, false)
-    if not ok then
-      if not tostring(err):find("E565:", 1, true) then
-        error(err, 0)
+    if guard._textlocked() then
+      if not autocmd then
+        autocmd = vim.api.nvim_create_autocmd("SafeState", { callback = schedule_check })
+        -- Retry once on the main loop even if the host suppresses SafeState.
+        schedule_check()
+      elseif not observer then
+        -- A nested wait used that retry under the same lock. Resume when
+        -- input advances, without polling or waking a later delivery.
+        local remove
+        remove = guard._after_input(function()
+          if observer == remove then
+            observer = nil
+            check()
+          end
+        end)
+        observer = remove
       end
-      autocmd = autocmd or vim.api.nvim_create_autocmd("SafeState", { callback = schedule_check })
       return
     end
     local input = value
@@ -252,14 +351,19 @@ function guard._modal_events(names, done)
 
   local function deliver(event, active, ...)
     local failure
+    if active and not active() then
+      return
+    end
     for _, entry in ipairs(vim.list_slice(listeners[event])) do
-      if active and not active() then
-        break
-      end
       if entry.callback then
         local ok, err = pcall(entry.callback, ...)
         if not ok and not failure then
           failure = { err = err }
+        end
+        -- Observe a lost owner before another key can restore it, even
+        -- when the last listener was the one to hide it or raise an error.
+        if active and not active() then
+          break
         end
       end
     end
@@ -441,14 +545,15 @@ end
 ---@field id integer
 ---@field client? string
 ---@field owned_scratch boolean
----@field destroy fun()
+---@field modal? { cancel_requested?: boolean }
+---@field destroy fun():boolean? A false result keeps a deferred disposal registered.
 
 ---@type { instances: table<integer, DevonLifecycleEntry> }
 local registry = { instances = {} }
 local destroying = {}
 local last_instance_id = 0
 
----@param entry { client?: string, owned_scratch: boolean, destroy: fun() }
+---@param entry { client?: string, owned_scratch: boolean, destroy: fun():boolean? }
 ---@return integer
 function guard.register_instance(entry)
   vim.validate("entry", entry, "table")
@@ -467,6 +572,28 @@ function guard.register_instance(entry)
   return last_instance_id
 end
 
+-- A modal remains revocable until it starts dispatching its result.
+function guard._register_modal(client, request)
+  local id = guard.register_instance({
+    client = client,
+    owned_scratch = true,
+    destroy = function()
+      request:cancel()
+      return request.phase == "closed"
+    end,
+  })
+  registry.instances[id].modal = request
+  return id
+end
+
+-- A previously lent-only window can take on a managed scratch (and return it).
+function guard._set_owned_scratch(id, owned)
+  local entry = registry.instances[id]
+  if entry then
+    entry.owned_scratch = owned
+  end
+end
+
 ---@param id? integer
 function guard.unregister_instance(id)
   if id ~= nil then
@@ -481,6 +608,11 @@ function guard.close_all(opts)
   local matching = {}
   for _, entry in pairs(instances) do
     if (client == nil and entry.owned_scratch) or (client ~= nil and entry.client == client) then
+      -- The first destroy callback can drain input or run the event loop.
+      -- Revoke all matching candidates without calling any of their handlers.
+      if entry.modal then
+        rawset(entry.modal, "cancel_requested", true)
+      end
       matching[#matching + 1] = entry
     end
   end
@@ -492,14 +624,14 @@ function guard.close_all(opts)
   for _, entry in ipairs(matching) do
     if instances[entry.id] == entry and not destroying[entry.id] then
       destroying[entry.id] = true
-      local ok, err = pcall(entry.destroy)
+      local ok, result = pcall(entry.destroy)
       destroying[entry.id] = nil
       if ok then
-        if instances[entry.id] == entry then
+        if result ~= false and instances[entry.id] == entry then
           instances[entry.id] = nil
         end
       elseif not failed then
-        failed, first_error = true, err
+        failed, first_error = true, result
       end
     end
   end

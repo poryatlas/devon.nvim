@@ -2,6 +2,7 @@ local buf = require("devon.buf")
 local chrome = require("devon.chrome")
 local guard = require("devon.guard")
 local style = require("devon.style")
+local theme = require("devon.theme")
 
 local api = vim.api
 local M = {}
@@ -20,6 +21,7 @@ local M = {}
 ---@field _borrowed_bufnr? integer
 ---@field _borrow_token? table
 ---@field _editable_bufnr? integer
+---@field _prompt_reservation? table
 ---@field parked_split? { anchor_win: integer, direction: string, size: integer, tabpage: integer, size_override?: DevonSize }
 ---@field role string
 ---@field client? string
@@ -139,6 +141,14 @@ local function anchor_window(opts)
   return anchor
 end
 
+local function popup_anchor(opts, origin)
+  local anchor = anchor_window(opts)
+  if not anchor or anchor == 0 then
+    return origin.anchor_win or origin.winid
+  end
+  return anchor
+end
+
 local function validate_tabpage(tabpage, winid)
   if tabpage == nil then
     return
@@ -153,19 +163,23 @@ local function validate_tabpage(tabpage, winid)
   assert(not winid or api.nvim_win_get_tabpage(winid) == tabpage, "cannot retarget a live float")
 end
 
-local function popup_geometry(self, opts, origin)
+local function popup_geometry(self, opts, origin, observed_tab)
   local tabpage = self._winid and api.nvim_win_get_tabpage(self._winid)
     or opts.tabpage
     or origin.tabpage
-  local anchor = anchor_window(opts)
-  if not anchor or anchor == 0 then
-    anchor = origin.anchor_win or origin.winid
+  local anchor = popup_anchor(opts, origin)
+  if observed_tab and observed_tab ~= tabpage then
+    return { fits = false }, anchor
   end
   if opts.relative == "win" or opts.relative == "cursor" then
     if not valid_win(anchor) then
       return { fits = false }, anchor
     end
-    assert(api.nvim_win_get_tabpage(anchor) == tabpage, "float anchor is outside its tabpage")
+    if api.nvim_win_get_tabpage(anchor) ~= tabpage then
+      -- Automatic resize can race a host moving the anchor to another tab.
+      assert(observed_tab, "float anchor is outside its tabpage")
+      return { fits = false }, anchor
+    end
   end
   local owner_zindex
   if valid_win(anchor) then
@@ -180,7 +194,7 @@ local function popup_geometry(self, opts, origin)
     owner_zindex = opts.owner_zindex or owner_zindex,
   })
   if not self.layout_managed then
-    local rect = style._editor_rect(tabpage, self.editor_rect)
+    local rect = style._editor_rect(tabpage, self.editor_rect, self.resize_update)
     self.editor_rect = rect
     if opts.relative ~= "win" then
       geo_opts.avail_height = opts.avail_height or rect.height or 0
@@ -318,10 +332,20 @@ local function attachment_mode(bufnr, attachment, role, fallback)
 end
 
 local function requested_binding(self, bufnr, opts)
+  local reservation = opts._prompt_reservation
+  if not reservation and bufnr == self._bufnr then
+    reservation = self._prompt_reservation
+  end
+  buf._check_binding(bufnr, reservation)
   local role = opts.role or self.base_role
   local mode =
     attachment_mode(bufnr, opts.attachment, role, bufnr == self._bufnr and self.attachment)
-  return { bufnr = bufnr, attachment = mode, role = mode == "borrowed_readonly" and "code" or role }
+  return {
+    bufnr = bufnr,
+    attachment = mode,
+    role = mode == "borrowed_readonly" and "code" or role,
+    reservation = reservation,
+  }
 end
 
 local function claim_borrow(self, binding)
@@ -371,7 +395,13 @@ end
 
 local function publish_binding(self, binding)
   self._binding = binding
+  self._prompt_reservation = binding.reservation
   self._bufnr, self.attachment, self.role = binding.bufnr, binding.attachment, binding.role
+  if not self.layout_managed then
+    buf._sync_displays(self, binding.bufnr)
+    self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
+    guard._set_owned_scratch(self.registry_id, self.owned_scratch)
+  end
 end
 
 local function activate_binding(self, binding)
@@ -391,7 +421,7 @@ local function adopt_redirect(self, bufnr)
   activate_binding(self, binding)
 end
 
-local function apply_chrome(self)
+local function apply_chrome(self, preserve)
   if self.role ~= "code" or next(self.chrome_slots) ~= nil then
     local help_key = self.style.help_key
     if help_key == nil and self.setup_opts then
@@ -403,7 +433,7 @@ local function apply_chrome(self)
     chrome.apply(
       self,
       self.chrome_slots,
-      { help_key = help_key, footer_pos = self.style.footer_pos }
+      { help_key = help_key, footer_pos = self.style.footer_pos, _preserve = preserve }
     )
   end
   chrome.set_focus(self, api.nvim_get_current_win() == self._winid)
@@ -433,7 +463,36 @@ local function resume_options(self, winid)
   end
 end
 
+-- Refit inline content on either a window resize or a change to cell widths.
+-- The owner disposes the event group and cancels queued work on close.
+function M._watch_width(group, winid, refresh)
+  local width = buf._text_width(winid)
+  local pending = guard.coalesce(function()
+    if valid_win(winid) then
+      width = buf._text_width(winid)
+      refresh(width)
+    end
+  end)
+  api.nvim_create_autocmd({ "VimResized", "WinResized", "SafeState" }, {
+    group = group,
+    callback = function()
+      if valid_win(winid) and buf._text_width(winid) ~= width then
+        pending.trigger()
+      end
+    end,
+  })
+  theme._watch_widths(pending, pending.trigger)
+  return function()
+    theme._watch_widths(pending, nil)
+    pending.cancel()
+  end
+end
+
 local function stop_watching(self)
+  if self.stop_reflow then
+    self.stop_reflow()
+    self.stop_reflow = nil
+  end
   if self.resize_update then
     self.resize_update.cancel()
     self.resize_update = nil
@@ -496,6 +555,30 @@ function Win:_sync_buffer(check_attachment)
     if not record or record.mode ~= "borrowed_readonly" then
       return false
     end
+  elseif not buf._can_bind(actual) then
+    -- The editor already performed this switch before BufEnter. Declining
+    -- a private draft here must not throw from a native event or adopt it.
+    local prior = self._bufnr
+    if api.nvim_buf_is_valid(prior) and buf._can_bind(prior, self._prompt_reservation) then
+      local leaving = self.leaving_options
+      self.swapping = prior
+      local ok, err = pcall(buf._swap_display_buffer, winid, actual, prior)
+      self.swapping = nil
+      if not ok then
+        error(err, 0)
+      end
+      if self:winid() == winid and api.nvim_win_get_buf(winid) == prior then
+        resume_options(self, winid)
+        if leaving and leaving.tick == api.nvim_buf_get_changedtick(prior) then
+          api.nvim_win_call(winid, function()
+            if api.nvim_get_current_buf() == prior then
+              vim.fn.winrestview(leaving.view)
+            end
+          end)
+        end
+      end
+    end
+    return false
   end
   self.leaving_options = nil
   local binding = self._binding
@@ -519,20 +602,86 @@ end
 
 -- Both layouts and standalone floats coalesce the same editor events. A
 -- topology-only notification must not apply an unrelated, silent screen resize.
-function M._watch_geometry(group, tab, leave, relevant, update)
+function M._watch_geometry(group, tab, relevant, update, sync_enter, anchor)
   local force, measure = false, false
-  local pending = guard.coalesce(function()
-    local full, recheck = force, measure
-    force, measure = false, false
-    if api.nvim_tabpage_is_valid(tab) then
-      update(full, recheck)
+  local row, status = style._tabline_rows(), vim.o.laststatus
+  local scoped = api.nvim_get_option_info2("cmdheight", {}).scope == "tab"
+  local function tab_height()
+    if scoped and api.nvim_tabpage_is_valid(tab) then
+      return api.nvim_get_option_value("cmdheight", { tab = tab })
     end
+  end
+  local height, bottom = tab_height(), style._status_rows(tab)
+  local anchor_win, anchor_width, anchor_height
+  local function anchor_changed()
+    if not anchor then
+      return false
+    end
+    local id = anchor()
+    if not valid_win(id) or api.nvim_win_get_tabpage(id) ~= tab then
+      id = nil
+    end
+    local width = id and api.nvim_win_get_width(id)
+    local rows = id and api.nvim_win_get_height(id)
+    local changed = id ~= anchor_win or width ~= anchor_width or rows ~= anchor_height
+    anchor_win, anchor_width, anchor_height = id, width, rows
+    return changed
+  end
+  anchor_changed()
+  local pending = guard.coalesce(function()
+    row, status = style._tabline_rows(), vim.o.laststatus
+    height, bottom = tab_height(), style._status_rows(tab)
+    local full, recheck = force, anchor_changed() or measure
+    force, measure = false, false
+    -- Lost tabs still need the owner's external-close reconciliation.
+    update(full, recheck)
   end)
-  api.nvim_create_autocmd("TabLeave", {
+  -- A non-nested redirect can skip both tab events. On 0.12 remember the
+  -- value at real foreground events, never inside a later nvim_win_call.
+  local sample
+  if not scoped then
+    local active
+    function sample(ev)
+      local current = tab == api.nvim_get_current_tabpage()
+      if
+        current
+        and (not active or pending.cmdheight ~= vim.o.cmdheight)
+        and not style._win_call_thread()
+      then
+        pending.cmdheight = vim.o.cmdheight
+        measure = measure or ev ~= nil
+        if ev and ev.event == "SafeState" then
+          pending.trigger()
+        end
+      end
+      active = current and (not ev or ev.event ~= "TabLeave")
+    end
+    sample()
+    api.nvim_create_autocmd({ "TabLeave", "TabEnter" }, { group = group, callback = sample })
+    api.nvim_create_autocmd(
+      "OptionSet",
+      { group = group, pattern = "cmdheight", callback = sample }
+    )
+  end
+  -- A non-nested callback can change reserved rows or an anchor's size
+  -- without delivering window events. Ignore steady state.
+  api.nvim_create_autocmd("SafeState", {
     group = group,
-    callback = function()
-      if tab == api.nvim_get_current_tabpage() then
-        leave()
+    callback = function(ev)
+      if sample then
+        sample(ev)
+      end
+      local resized_anchor = anchor_changed()
+      measure = measure or resized_anchor
+      -- laststatus=1 can gain or lose a row with no option change.
+      if
+        resized_anchor
+        or row ~= style._tabline_rows()
+        or status ~= vim.o.laststatus
+        or height ~= tab_height()
+        or bottom ~= style._status_rows(tab)
+      then
+        pending.trigger()
       end
     end,
   })
@@ -561,6 +710,11 @@ function M._watch_geometry(group, tab, leave, relevant, update)
         end
       end
       pending.trigger()
+      if sync_enter and ev.event == "TabEnter" and tab == api.nvim_get_current_tabpage() then
+        -- The stored configuration can be correct while the native window
+        -- is still clamped to the command area of the tab we just left.
+        pending.flush()
+      end
     end,
   })
   return pending
@@ -568,24 +722,29 @@ end
 
 local function watch_float(self, id)
   local tab = api.nvim_win_get_tabpage(id)
-  self.resize_update = M._watch_geometry(self.augroup, tab, function()
-    self.editor_rect = style._editor_rect(tab, self.editor_rect)
-  end, function(changed)
-    return changed == id
-      or (
-        self.style.relative == "win"
-        and changed == (anchor_window(self.style) or self.origin.anchor_win or self.origin.winid)
-      )
+  local function relative_anchor()
+    if self.style.relative == "win" and self.origin then
+      return popup_anchor(self.style, self.origin)
+    end
+  end
+  self.resize_update = M._watch_geometry(self.augroup, tab, function(changed)
+    return changed == id or changed == relative_anchor()
   end, function(force, measure)
-    if self:winid() ~= id or not self:is_open() or self.closing or self.retiring then
+    if
+      self:winid() ~= id
+      or not self:is_open()
+      or self.closing
+      or self.retiring
+      or not api.nvim_tabpage_is_valid(tab)
+    then
       return
     end
     local old = self.editor_rect
-    local rect = style._editor_rect(tab, old)
+    local rect = style._editor_rect(tab, old, self.resize_update)
     if not (force or measure or rect.row ~= old.row or rect.reserved ~= old.reserved) then
       return
     end
-    local geo, anchor = popup_geometry(self, self.style, self.origin)
+    local geo, anchor = popup_geometry(self, self.style, self.origin, tab)
     if not geo.fits then
       return
     end
@@ -602,16 +761,81 @@ local function watch_float(self, id)
       or cfg.col ~= desired.col
       or borderless ~= (desired.border == "none")
     then
+      -- Changing the height can scroll even an unfocused float by a row.
+      local buffer = api.nvim_win_get_buf(id)
+      local view = cfg.height ~= desired.height and api.nvim_win_call(id, vim.fn.winsaveview)
+      chrome._prepare_resize(self, cfg, desired)
       configure_float(id, desired, anchor)
-      apply_chrome(self)
+      if view and self:winid() == id and api.nvim_win_get_buf(id) == buffer then
+        api.nvim_win_call(id, function()
+          vim.fn.winrestview(view)
+        end)
+      end
+      chrome._refresh(self)
     end
-  end)
+  end, true, relative_anchor)
+end
+
+-- A host callback can suppress WinClosed. Check again after later User
+-- handlers and at the next safe point without polling or forcing a redraw.
+function M._watch_close(group, check)
+  local pending = false
+  api.nvim_create_autocmd({ "User", "SafeState" }, {
+    group = group,
+    callback = function(ev)
+      if ev.event == "SafeState" then
+        check()
+      elseif not pending then
+        pending = true
+        vim.schedule(function()
+          pending = false
+          check()
+        end)
+      end
+    end,
+  })
+end
+
+local function reconcile_close(self, id)
+  if
+    id
+    and self._winid == id
+    and not valid_win(id)
+    and not (
+      self.layout_managed
+      or self.modal_close
+      or self.opening
+      or self.closing
+      or self.retiring
+    )
+  then
+    -- Focus has already moved. A late observation cannot claim it back.
+    finish_external_close(self, id, { focused = false })
+  end
 end
 
 local function watch_window(self, winid)
   self.augroup = api.nvim_create_augroup("DevonWin" .. winid, { clear = false })
+  if self.reflow_width then
+    self.stop_reflow = M._watch_width(self.augroup, winid, self.reflow_width)
+    self.reflow_width(buf._text_width(winid))
+  end
+  if not self.layout_managed then
+    M._watch_close(self.augroup, function()
+      reconcile_close(self, winid)
+    end)
+  end
   if self.mode == "float" and not self.layout_managed then
     watch_float(self, winid)
+  elseif self.mode == "split" and not self.layout_managed then
+    api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+      group = self.augroup,
+      callback = function(ev)
+        if ev.event == "VimResized" or vim.tbl_contains(vim.v.event.windows or {}, winid) then
+          chrome._resize_split(self, winid)
+        end
+      end,
+    })
   end
   buf._track_window(winid, function(bufnr)
     return self._bufnr == bufnr or self.swapping == bufnr or self.retiring == true
@@ -658,12 +882,12 @@ local function watch_window(self, winid)
         and not (self.swapping or self.closing or self.leaving_options)
       then
         -- Neovim caches the outgoing buffer's options before BufWinLeave.
+        local view, tick = vim.fn.winsaveview(), api.nvim_buf_get_changedtick(ev.buf)
         local resume_chrome = chrome._suspend_options(winid, self.chrome_owner)
         local options = release_options(self, winid)
-        if resume_chrome or next(options) then
-          self.leaving_options = { options = options, resume_chrome = resume_chrome }
-          self.focus_update.trigger()
-        end
+        self.leaving_options =
+          { options = options, resume_chrome = resume_chrome, view = view, tick = tick }
+        self.focus_update.trigger()
       end
     end,
   })
@@ -756,12 +980,18 @@ local function swap_buffer(self, winid, binding)
   end
 
   self.leaving_options = nil
-  chrome.restore(winid, self.chrome_owner)
+  if binding.preserve_chrome then
+    -- A prompt borrows the same frame. Keep the last writes for both native
+    -- surfaces so reattaching can distinguish subsequent host edits.
+    chrome._suspend_options(winid, self.chrome_owner)
+  else
+    chrome.restore(winid, self.chrome_owner)
+  end
   release_options(self, winid, true)
   if self._winid ~= winid or not valid_win(winid) or api.nvim_win_get_buf(winid) ~= previous then
     return false
   end
-  if self.mode == "float" then
+  if self.mode == "float" and not binding.preserve_chrome then
     clear_surfaces(winid)
   end
 
@@ -779,7 +1009,7 @@ local function swap_buffer(self, winid, binding)
     activate_binding(self, binding)
     apply_options(self, resolve_options(self))
     if self:is_open() and self.role ~= "code" then
-      apply_chrome(self)
+      apply_chrome(self, binding.preserve_chrome)
     end
     return true
   end
@@ -795,7 +1025,7 @@ local function swap_buffer(self, winid, binding)
     end
     apply_options(self, win_opts)
     if self:is_open() then
-      apply_chrome(self)
+      apply_chrome(self, binding.preserve_chrome)
     end
   else
     adopt_redirect(self, actual)
@@ -804,15 +1034,22 @@ local function swap_buffer(self, winid, binding)
 end
 
 local function bind_window(self, winid, binding)
+  local acquired = not self.layout_managed and buf._reserve_display(self, binding.bufnr)
   self.swapping = binding.bufnr
   local ok, result = pcall(swap_buffer, self, winid, binding)
   self.swapping = nil
   discard_borrow(binding)
   if not ok then
+    if acquired and self.display_holds then
+      pcall(buf._sync_displays, self, self._bufnr)
+    end
     error(result, 0)
   end
   if not result then
     self:_sync_buffer(true)
+    if acquired and self.display_holds then
+      buf._sync_displays(self, self._bufnr)
+    end
   end
   return result
 end
@@ -1190,6 +1427,38 @@ local function close_window(self)
   end
 end
 
+-- BufNew and FileType can close a window or layout before the allocator
+-- returns its buffer. Defer that disposal until all claims are reachable.
+function M._construct(self, initialize)
+  local creating = true
+  self.registry_id = guard.register_instance({
+    client = self.client,
+    owned_scratch = false,
+    destroy = function()
+      if creating then
+        self.destroy_requested = true
+        return false
+      end
+      self:destroy()
+      return self.state == "destroyed"
+    end,
+  })
+  local ok, err = pcall(initialize, function(opts)
+    guard._set_owned_scratch(self.registry_id, true)
+    return buf.create_scratch(opts)
+  end)
+  creating = false
+  if not ok then
+    pcall(self.destroy, self)
+    error(err, 0)
+  end
+  if self.destroy_requested then
+    self:destroy()
+    error("construction cancelled by close_all")
+  end
+  guard._set_owned_scratch(self.registry_id, self.owned_scratch)
+end
+
 ---@param mode "float" | "split"
 ---@param opts? DevonWindowOpts
 ---@return DevonWin
@@ -1198,30 +1467,10 @@ function M.new(mode, opts)
   opts = opts or {}
   local base_role = opts.role or "panel"
   local attachment = opts.attachment
-  local bufnr, owned_bufnr
-  if opts.bufnr == nil then
-    attachment = attachment or "owned_display"
-    bufnr = buf.create_scratch({
-      role = base_role,
-      client = opts.client,
-      attachment = attachment,
-      filetype = opts.filetype,
-    })
-    owned_bufnr = bufnr
-  else
-    bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
-    attachment = attachment_mode(bufnr, attachment, base_role)
-  end
-
   local self = setmetatable({
     mode = mode,
     state = "closed",
-    _bufnr = bufnr,
-    -- Buffer swaps preserve the constructor's scratch allocation for disposal.
-    owned_bufnr = owned_bufnr,
-    owned_scratch = owned_bufnr ~= nil,
-    attachment = attachment,
-    role = attachment == "borrowed_readonly" and "code" or base_role,
+    layout_managed = opts._layout_managed,
     base_role = base_role,
     client = opts.client,
     style = vim.tbl_extend("force", {}, opts),
@@ -1231,13 +1480,31 @@ function M.new(mode, opts)
     chrome_slots = { left = opts.title, center = opts.center, right = opts.footer },
     applied_options = {},
   }, Win)
-  self.registry_id = guard.register_instance({
-    client = opts.client,
-    owned_scratch = self.owned_scratch,
-    destroy = function()
-      self:destroy()
-    end,
-  })
+  M._construct(self, function(scratch)
+    if opts.bufnr == nil then
+      attachment = attachment or "owned_display"
+      self._bufnr = scratch({
+        _owner = self,
+        role = base_role,
+        client = opts.client,
+        attachment = attachment,
+        filetype = opts.filetype,
+      })
+      -- Buffer swaps preserve the constructor's scratch allocation for disposal.
+      self.owned_bufnr = self._bufnr
+    else
+      self._bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
+      self._prompt_reservation = opts._prompt_reservation
+      buf._check_binding(self._bufnr, self._prompt_reservation)
+      attachment = attachment_mode(self._bufnr, attachment, base_role)
+      if not self.layout_managed then
+        buf._sync_displays(self, self._bufnr)
+      end
+    end
+    self.attachment = attachment
+    self.role = attachment == "borrowed_readonly" and "code" or base_role
+    self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
+  end)
   return self
 end
 
@@ -1299,8 +1566,9 @@ end
 
 ---@param cfg? { tabpage?: integer, enter?: boolean } Options for opening a closed float.
 function Win:open(cfg)
+  reconcile_close(self, self._winid)
   assert(self.state ~= "destroyed", "cannot open destroyed DevonWin")
-  if self.opening or self.closing or self.destroying then
+  if self.opening or self.closing or self.destroying or self.destroy_requested then
     return nil
   end
   if self:is_open() then
@@ -1521,19 +1789,40 @@ function Win:close()
   self.closing = true
   local ok, err = pcall(close_window, self)
   self.closing = nil
+  if ok and self.style.on_close then
+    ok, err = pcall(self.style.on_close)
+  end
+  -- WinClosed may have requested destruction while the native window
+  -- was still closing. Finish disposal even when on_close failed.
+  if self.destroy_requested and self.state == "closed" then
+    local disposed, failure = pcall(self.destroy, self)
+    if ok and not disposed then
+      error(failure, 0)
+    end
+  end
   if not ok then
     error(err, 0)
   end
-  if self.style.on_close then
-    self.style.on_close()
-  end
 end
 
-local function resize_split(self, opts, changes)
+local function movable_frame(frame, kind)
+  -- A further split along our axis has independent internal boundaries.
+  -- An orthogonal stack of leaves shares one movable edge.
+  if frame[1] ~= "leaf" then
+    for _, child in ipairs(frame[2]) do
+      if child[1] ~= "leaf" then
+        return false
+      end
+    end
+  end
+  return not fixed_frame(frame, kind)
+end
+
+local function resize_split(self, opts, changes, host)
   local winid = self._winid
   local tabpage = api.nvim_win_get_tabpage(winid)
   local anchor, direction, frame =
-    split_neighbor(winid, tabpage, opts.position or "below", self.origin.anchor_win)
+    split_neighbor(winid, tabpage, opts.position or "below", host or self.origin.anchor_win)
   if not anchor then
     return split_geometry(self, opts, winid)
   end
@@ -1555,16 +1844,7 @@ local function resize_split(self, opts, changes)
     return geo
   end
   local kind = side and "row" or "col"
-  if frame[1] ~= "leaf" then
-    -- A further split along our axis has independent internal boundaries.
-    -- The legacy setter could change one of those instead of this pair.
-    for _, child in ipairs(frame[2]) do
-      if child[1] ~= "leaf" then
-        return geo
-      end
-    end
-  end
-  if fixed_frame(frame, kind) or vim.wo[winid][side and "winfixwidth" or "winfixheight"] then
+  if not movable_frame(frame, kind) or vim.wo[winid][side and "winfixwidth" or "winfixheight"] then
     return geo
   end
   local minimum = math.max(1, side and vim.o.winminwidth or vim.o.winminheight)
@@ -1593,7 +1873,91 @@ local function resize_split(self, opts, changes)
   return geo
 end
 
-function Win:update(cfg)
+-- Both splits share a divider. Move the outer boundary against the host
+-- for the whole pair, and the internal one only for the far pane's share.
+function M._resize_pair(host, axis, near, far, near_size, far_size)
+  local a, b = near:winid(), far:winid()
+  if not a or not b then
+    return
+  end
+  local tab = api.nvim_win_get_tabpage(a)
+  local kind, siblings, index = split_parent(vim.fn.winlayout(api.nvim_tabpage_get_number(tab)), a)
+  local side = axis == "width"
+  if kind ~= (side and "row" or "col") then
+    return
+  end
+  local step = contains_window(siblings[index + 1], b) and 1 or -1
+  local next_frame = siblings[index + step]
+  if not next_frame or next_frame[1] ~= "leaf" or next_frame[2] ~= b then
+    return
+  end
+  local frame = siblings[index - step]
+  if contains_window(siblings[index + 2 * step], host) then
+    frame, step = siblings[index + 2 * step], -step
+    near, far, a, b, near_size, far_size = far, near, b, a, far_size, near_size
+  elseif not contains_window(frame, host) then
+    return -- A user split separates us from the host.
+  end
+
+  local size = side and api.nvim_win_get_width or api.nvim_win_get_height
+  local fixed = side and "winfixwidth" or "winfixheight"
+  if vim.wo[b][fixed] then
+    far_size = size(b)
+  end
+  if vim.wo[a][fixed] then
+    -- Both dividers must move together. Only transfer space between two
+    -- adjacent frames without borrowing from another split or a fixed host.
+    local minimum = math.max(1, side and vim.o.winminwidth or vim.o.winminheight)
+    if not movable_frame(frame, kind) then
+      return
+    end
+    local delta = math.min(far_size - size(b), size(host) - minimum)
+    if delta ~= 0 then
+      local function resize(id, value)
+        if api.nvim_win_resize then
+          api.nvim_win_resize(
+            id,
+            side and value or -1,
+            side and -1 or value,
+            { anchor = side and "left" or "top" }
+          )
+        else
+          local set_size = side and api.nvim_win_set_width or api.nvim_win_set_height
+          set_size(id, value)
+        end
+      end
+      local saved = size(a)
+      local first = step > 0 and host or b
+      resize(first, size(first) + (step > 0 and -delta or delta))
+      if size(a) ~= saved then
+        resize(a, saved)
+      end
+      chrome._refresh(near)
+      chrome._refresh(far)
+    end
+    return
+  end
+  local function adjust(handle, anchor, target)
+    local opts = { [axis] = target }
+    resize_split(handle, opts, opts, anchor)
+  end
+  -- Release surplus space before shrinking the group. Read back the actual
+  -- size after each change because a fixed edge or minimum can clamp it.
+  if size(b) > far_size then
+    adjust(far, a, far_size)
+  end
+  local target = near_size + far_size - size(b)
+  if size(a) ~= target then
+    adjust(near, host, target)
+  end
+  if size(b) < far_size then
+    adjust(far, a, far_size)
+  end
+  chrome._refresh(near)
+  chrome._refresh(far)
+end
+
+local function update(self, cfg, automatic)
   if self.state == "destroyed" or self.closing then
     return
   end
@@ -1609,6 +1973,9 @@ function Win:update(cfg)
       geo, anchor = popup_geometry(self, opts, self.origin)
       if not geo.fits then
         return
+      end
+      if automatic then
+        chrome._prepare_resize(self, api.nvim_win_get_config(self._winid), geo.config)
       end
       configure_float(self._winid, geo.config, anchor)
     else
@@ -1632,8 +1999,20 @@ function Win:update(cfg)
     apply_options(self, geo and geo.win_opts or resolve_options(self))
   end
   if self:is_open() then
-    apply_chrome(self)
+    if automatic then
+      chrome._refresh(self)
+    else
+      apply_chrome(self)
+    end
   end
+end
+
+function Win:_resize(cfg)
+  update(self, cfg, true)
+end
+
+function Win:update(cfg)
+  update(self, cfg, false)
 end
 
 function Win:set_buf(bufnr, opts)
@@ -1651,6 +2030,7 @@ function Win:set_buf(bufnr, opts)
   local binding = requested_binding(self, bufnr, opts)
   local winid = self:winid()
   if winid then
+    binding.preserve_chrome = opts._preserve_chrome and self.mode == "float"
     return bind_window(self, winid, binding)
   end
   publish_binding(self, binding)
@@ -1697,15 +2077,21 @@ function Win:scroll(delta)
 end
 
 function Win:destroy()
-  if self.state == "destroyed" or self.destroying or self.closing then
+  if self.state == "destroyed" or self.destroying then
     return
   end
+  if self.closing then
+    self.destroy_requested = true
+    return
+  end
+  self.destroy_requested = nil
   self.destroying = true
   local closed, close_error = pcall(self.close, self)
   local disposed, dispose_error = true, nil
   if self.state == "closed" then
-    if self.owned_bufnr then
-      disposed, dispose_error = pcall(buf.destroy, self.owned_bufnr)
+    disposed, dispose_error = pcall(buf._sync_displays, self, nil)
+    if disposed and self.owned_bufnr then
+      disposed, dispose_error = pcall(buf._release_owned, self.owned_bufnr, self)
     end
     if disposed then
       guard.unregister_instance(self.registry_id)

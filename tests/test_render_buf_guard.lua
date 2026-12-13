@@ -290,6 +290,74 @@ function cases.owned_editable_writer_lifecycle()
   scratch_lifecycle("owned_editable")
 end
 
+function cases.same_number_new_grants()
+  local ns = api.nvim_create_namespace("")
+  for _, mode in ipairs({ "lent_display", "borrowed_readonly" }) do
+    local b = api.nvim_get_current_buf()
+    vim.b._devon_buffer = "host"
+    local old = buf.attach(b, mode, { ns = ns })
+    expect("host", vim.b._devon_buffer, "caller buffer variable preserved")
+    local decor = buf.attach_decor(b, ns)
+    vim.b.original = true
+    api.nvim_buf_delete(b, { force = true })
+    assert(api.nvim_get_current_buf() == b and not vim.b.original)
+    api.nvim_set_current_line("HOST")
+    expect(nil, buf.record(b), "a recycled number conveys no grant")
+    local current = buf.attach(b, "lent_display", { ns = ns })
+    local next_decor = buf.attach_decor(b, ns)
+    buf.detach(b, old)
+    buf.detach(b, decor)
+    vim.wait(10)
+    local rec = assert(buf.record(b))
+    assert(rec.writer_token == current and rec.decor_ns[ns][next_decor])
+    expect({ "HOST" }, lines(b), "stale cleanup preserves the replacement")
+    buf.detach(b, current)
+    buf.detach(b, next_decor)
+    expect(nil, vim.b._devon_buffer, "last detach releases the private marker")
+    vim.cmd("bwipeout!")
+  end
+end
+
+function cases.dropped_display_readers()
+  local b = api.nvim_get_current_buf()
+  local function markers()
+    return #vim.tbl_filter(function(key)
+      return vim.startswith(key, "_devon_buffer")
+    end, vim.tbl_keys(fn.getbufvar(b, "")))
+  end
+  for i = 1, 4 do
+    devon.log.new({ bufnr = b })
+    collectgarbage("collect")
+    assert(markers() <= 1, "unused readers must not accumulate buffer markers")
+  end
+  local current = devon.log.new({ bufnr = b })
+  devon.log.new({ bufnr = b })
+  collectgarbage("collect")
+  current:destroy()
+  expect(0, markers(), "release the last live reader")
+end
+
+function cases.same_number_live_grants()
+  local b = api.nvim_get_current_buf()
+  local ns = api.nvim_create_namespace("")
+  local token = buf.attach(b, "lent_display", { ns = ns })
+  vim.cmd("file renamed-display")
+  api.nvim_create_autocmd("BufWipeout", {
+    buffer = b,
+    once = true,
+    command = "throw 'wipe veto'",
+  })
+  expect_error("vetoed wipe", function()
+    api.nvim_win_call(0, function()
+      api.nvim_buf_delete(b, { force = true })
+    end)
+  end, "wipe veto")
+  vim.wait(10)
+  assert(buf.record(b).writer_token == token)
+  render.apply(b, ns, one_line("same display"))
+  expect({ "same display" }, lines(b), "renaming or vetoing a wipe preserves the writer")
+end
+
 function cases.lent_writer_and_decoration_grants()
   local bufnr = caller_buffer({ "unchanged" })
   local writer_ns, decor_ns = api.nvim_create_namespace(""), api.nvim_create_namespace("")

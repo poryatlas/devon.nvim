@@ -544,6 +544,1270 @@ function cases.all_clamped_pages()
   end
 end
 
+function cases.temporary_page_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, foreground in ipairs({ 4, 6 }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({
+          "control",
+          "clamp",
+          "roomy",
+          "throw",
+          "write",
+          "nested",
+          "nested_write",
+          "write_throw",
+          "same_page",
+        }) do
+          ui.exec(
+            [[
+          local route, notify, foreground = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 4
+          local a = api.nvim_get_current_win()
+          vim.cmd.tabnew()
+          local b = api.nvim_get_current_win()
+          vim.o.cmdheight = foreground
+          local target = route == "same_page" and b or a
+          local throws = route == "throw" or route == "write_throw"
+          local wrote = false
+          local function write()
+            assert(vim.o.cmdheight == 1)
+            vim.o.cmdheight = 1
+            wrote = true
+          end
+          local count = 0
+          local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+          local before = watchers()
+          local id = api.nvim_create_autocmd("VimResized", {callback=function() count=count+1 end})
+          api.nvim_win_call(target, function()
+            if route == "control" then return end
+            local roomy = route == "roomy"
+            local ok, err = pcall(resize, roomy and 50 or 40, roomy and 14 or 3, function()
+              assert(api.nvim_get_current_win() == target)
+              if route == "nested" then resize(44, 3, function() end, {notify=false}) end
+              if route == "nested_write" then resize(44, 3, write, {notify=false}) end
+              if route == "write" or route == "write_throw" or route == "same_page" then write() end
+              if throws then error("first error", 0) end
+            end, { notify = notify })
+            assert(ok == not throws and (ok or err == "first error"), err)
+            assert(api.nvim_get_current_win() == target)
+          end)
+          api.nvim_del_autocmd(id)
+          assert(count == (notify and route ~= "control" and 2 or 0) and watchers() == before, route)
+          assert(vim.o.columns == 80 and vim.o.lines == 24 and api.nvim_get_current_win() == b)
+          local expected = target == b and 1 or foreground
+          local float = require("devon").win.new("float", {height=23,width=15,enter=false,border="none"})
+          local height = api.nvim_win_get_config(assert(float:open())).height
+          float:destroy()
+          assert(vim.o.cmdheight == expected and height == 23 - expected,
+            route .. " foreground " .. vim.o.cmdheight .. " float " .. height)
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight == (target == a and wrote and 1 or 4), route .. " target " .. vim.o.cmdheight)
+          api.nvim_set_current_win(b)
+          assert(vim.o.cmdheight == expected, route .. " returned " .. vim.o.cmdheight)
+          vim.cmd.tabclose()
+        ]],
+            route,
+            notify,
+            foreground
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.ambiguous_page_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, closed in ipairs({ false, true }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({
+          "write",
+          "same",
+          "nested",
+          "throw",
+          "untouched",
+          "empty",
+          "repeat",
+          "next_call",
+          "revisit_host",
+          "resume_inside",
+          "resume_outside",
+          "wrapped",
+          "nested_resume",
+          "wrapped_throw",
+          "wrapped_inner",
+          "remove_previous",
+          "mixed",
+        }) do
+          ui.exec(
+            [[
+            local closed,notify,route=...
+            local api,resize=vim.api,require("devon.testing").with_size
+            vim.o.laststatus,vim.o.showtabline=2,0
+            local windows={}
+            for i=1,3 do
+              if i>1 then vim.cmd.tabnew() end
+              windows[i]=api.nvim_get_current_win()
+              vim.o.cmdheight=(route=="mixed" and i==1) and 6 or 4
+            end
+            local wrapped=route:match("^wrapped")~=nil
+            local thrown=route=="throw" or route=="wrapped_throw"
+            if closed then
+              vim.cmd.tabclose()
+            elseif route~="mixed" and not wrapped and route~="nested_resume" then
+              api.nvim_set_current_win(windows[1])
+            end
+            local host=api.nvim_get_current_win()
+            local target=route=="same" and host or windows[(closed or route=="mixed") and 1 or 2]
+            local previous=vim.fn.tabpagenr("#")
+            if route=="repeat" then debug.sethook(function() end,"l") end
+            local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+            local before,hook=watchers(),debug.gethook()
+            local events=0
+            local id=api.nvim_create_autocmd("VimResized",{callback=function() events=events+1 end})
+            local wrote=false
+            local function write()
+              assert(vim.o.cmdheight==1)
+              vim.o.cmdheight=1
+              wrote=true
+            end
+            local function exercise()
+              if route=="empty" then return end
+              resize(40,3,function()
+                assert(api.nvim_get_current_win()==target)
+                if route=="nested" then resize(44,3,write,{notify=false})
+                elseif route~="untouched" then write() end
+                if route=="revisit_host" then
+                  api.nvim_set_current_win(host)
+                  previous=vim.fn.tabpagenr()
+                  api.nvim_set_current_win(target)
+                end
+                if route=="remove_previous" and not closed then vim.cmd("tabclose 3"); previous=0 end
+                if thrown then error("original error",0) end
+              end,{notify=notify})
+              if route=="repeat" then resize(40,3,write,{notify=notify}) end
+            end
+            local function borrow()
+              api.nvim_win_call(target, function()
+                if route=="resume_inside" or route=="wrapped_inner" then
+                  assert(coroutine.resume(coroutine.create(exercise)))
+                else
+                  exercise()
+                end
+              end)
+              return vim.o.cmdheight
+            end
+            local ok,err
+            if route=="resume_outside" then ok,err=coroutine.resume(coroutine.create(borrow))
+            elseif wrapped then ok,err=pcall(coroutine.wrap(borrow))
+            elseif route=="nested_resume" then
+              ok,err=coroutine.resume(coroutine.create(function()
+                local resumed,height=coroutine.resume(coroutine.create(borrow))
+                assert(resumed,height)
+                return height
+              end))
+            elseif route=="next_call" then ok,err=pcall(api.nvim_win_call,target,exercise)
+            else ok,err=pcall(borrow) end
+            local height=route=="next_call" and api.nvim_win_call(host,function() return vim.o.cmdheight end) or vim.o.cmdheight
+            local wanted=host==target and wrote and 1 or 4
+            assert(ok~=thrown and (ok or tostring(err):find("original error",1,true)),err)
+            if ok and route~="next_call" then assert(err==wanted,route.." height "..err) end
+            assert(watchers()==before and debug.gethook()==hook,route.." hook")
+            if route=="repeat" then debug.sethook() end
+            assert(previous==vim.fn.tabpagenr("#"),route)
+            api.nvim_del_autocmd(id)
+            assert(events==(notify and route~="empty" and (route=="repeat" and 4 or 2) or 0))
+            assert(api.nvim_get_current_win()==host and vim.o.lines==24 and vim.o.columns==80)
+            assert(api.nvim_win_get_height(host)==23-wanted,route.." host height")
+            local float=require("devon").win.new("float",{height=23,width=15,border="none",enter=false})
+            local actual=api.nvim_win_get_height(assert(float:open()))
+            float:destroy()
+            assert(height==wanted and actual==23-wanted,route.." foreground "..height.." float "..actual)
+            for _,w in ipairs(windows) do
+              if api.nvim_win_is_valid(w) then
+                api.nvim_set_current_win(w)
+                assert(vim.o.cmdheight==(w==target and wrote and 1 or 4),route)
+              end
+            end
+            vim.cmd.tabonly()
+          ]],
+            closed,
+            notify,
+            route
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.restore_listener_selects_host_height()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ true, false }) do
+      for _, route in ipairs({ "previous", "nonprevious", "mixed", "throw", "close" }) do
+        ui.exec(
+          [[
+          local notify,route=...
+          local api,resize=vim.api,require("devon.testing").with_size
+          vim.o.laststatus,vim.o.showtabline=2,0
+          local windows,expected={}, {4,4,route=="mixed" and 6 or 4}
+          for i=1,3 do
+            if i>1 then vim.cmd.tabnew() end
+            windows[i]=api.nvim_get_current_win()
+            vim.o.cmdheight=expected[i]
+          end
+          local host,target=3,route=="nonprevious" and 1 or 2
+          if route=="close" then
+            vim.cmd.tabclose()
+            host,target=2,1
+          end
+          local previous=vim.fn.tabpagenr("#")
+          local count=0
+          local id=api.nvim_create_autocmd("VimResized",{callback=function()
+            count=count+1
+            if vim.o.lines==24 then
+              api.nvim_set_current_win(windows[host])
+              vim.o.cmdheight=5
+              expected[host]=5
+              api.nvim_set_current_win(windows[target])
+              previous=host
+            end
+          end})
+          local ok,err=pcall(api.nvim_win_call,windows[target],function()
+            resize(40,3,function()
+              vim.o.cmdheight=1
+              expected[target]=1
+              if route=="throw" then error("listener test",0) end
+            end,{notify=notify})
+          end)
+          local actual=vim.o.cmdheight
+          assert(ok==(route~="throw") and (ok or tostring(err):find("listener test",1,true)),err)
+          api.nvim_del_autocmd(id)
+          assert(actual==expected[host],route.." foreground "..actual)
+          assert(count==(notify and 2 or 0))
+          assert(api.nvim_get_current_win()==windows[host] and vim.fn.tabpagenr("#")==previous)
+          assert(api.nvim_win_get_height(windows[host])==23-expected[host])
+          for i=1,host do
+            api.nvim_set_current_win(windows[i])
+            assert(vim.o.cmdheight==expected[i],route.." page "..i)
+          end
+          vim.cmd.tabonly()
+        ]],
+          notify,
+          route
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.nested_borrowed_height()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({
+        "api",
+        "api_write",
+        "call",
+        "vimscript",
+        "vimscript_throw",
+        "nested_command",
+        "outer_command",
+        "outer_eval",
+        "command",
+        "cmd",
+        "ordinary",
+        "wrapped",
+        "resume",
+        "execute",
+        "plain",
+        "empty",
+        "late",
+        "throw",
+      }) do
+        ui.exec(
+          [[
+          local notify, route = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 6
+          local a = api.nvim_get_current_win()
+          vim.cmd.tabnew()
+          local b = api.nvim_get_current_win()
+          vim.o.cmdheight = 4
+          vim.cmd.tabnew()
+          local c = api.nvim_get_current_win()
+          vim.o.cmdheight = 4
+          local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+          local previous, before = vim.fn.tabpagenr("#"), watchers()
+          local count = 0
+          local listener = api.nvim_create_autocmd("VimResized", {callback=function() count=count+1 end})
+          local hook = function() end
+          debug.sethook(hook,"l",37)
+          local wrote = route=="resume" or route=="api_write"
+          local throws = route=="throw" or route=="vimscript_throw"
+          local function run()
+            if route=="empty" then return end
+            resize(40,3,function()
+              if wrote then vim.o.cmdheight=1 end
+              if throws then error("resize body",0) end
+            end,{notify=notify})
+          end
+          local function borrow() api.nvim_win_call(b,run) end
+          local code = "lua run_resize()"
+          local ex = ('win_execute(%d, "%s")'):format(a,code)
+          local execute = {
+            api=function() api.nvim_call_function("win_execute",{a,code}) end,
+            api_write=function() api.nvim_call_function("win_execute",{b,code}) end,
+            call=function() vim.fn.call("win_execute",{a,code}) end,
+            vimscript=function() vim.cmd("call "..ex) end,
+            command=function() api.nvim_command("call "..ex) end,
+            cmd=function() vim.cmd.call(ex) end,
+            ordinary=function() api.nvim_call_function("luaeval",{"run_resize()"}) end,
+            outer_command=function() vim.cmd(code) end,
+            outer_eval=function() api.nvim_call_function("luaeval",{"run_resize()"}) end,
+            execute=function() vim.fn.win_execute(a,code) end,
+          }
+          execute.vimscript_throw=execute.vimscript
+          execute.nested_command=execute.command
+          run_resize=route=="nested_command" and borrow or run
+          if route:match("^outer_") then
+            run_resize=function()
+              api.nvim_win_call(a,run)
+              assert(vim.o.cmdheight==4,route.." inner return")
+            end
+          end
+          local ok,err = pcall(function()
+            if execute[route] then return execute[route]() end
+            api.nvim_win_call(a,function()
+              if route=="plain" then borrow()
+              elseif route=="resume" then assert(coroutine.resume(coroutine.create(borrow)))
+              else coroutine.wrap(borrow)() end
+              if route=="late" then
+                api.nvim_set_current_win(c)
+                vim.o.cmdheight=5
+                previous=vim.fn.tabpagenr("#")
+              end
+            end)
+          end)
+          local live = vim.o.cmdheight
+          run_resize=nil
+          local f,mask,interval = debug.gethook()
+          debug.sethook()
+          assert(f==hook and mask=="l" and interval==37 and watchers()==before,route.." observers")
+          assert(ok~=throws and (ok or tostring(err):find("resize body",1,true)),err)
+          api.nvim_del_autocmd(listener)
+          assert(count==(route~="empty" and notify and 2 or 0),route.." notifications")
+          local wanted = route=="late" and 5 or 4
+          assert(api.nvim_get_current_win()==c and vim.fn.tabpagenr("#")==previous,route.." focus")
+          local float=require("devon").win.new("float",{height=23,width=15,border="none",enter=false})
+          local height = api.nvim_win_get_height(assert(float:open()))
+          float:destroy()
+          assert(live==wanted and api.nvim_win_get_height(c)==23-wanted and height==23-wanted,
+            route.." foreground "..live.." float "..height)
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight==6,route.." outer "..vim.o.cmdheight)
+          api.nvim_set_current_win(b)
+          assert(vim.o.cmdheight==(wrote and 1 or 4),route.." inner "..vim.o.cmdheight)
+          vim.cmd.tabonly()
+        ]],
+          notify,
+          route
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.native_command_borrow()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  local function run(route, body)
+    attached.run(function(ui)
+      local command = ui.exec(
+        [[
+        local api, route, body = vim.api, ...
+        local original = route=="equal" and 4 or 6
+        vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, original
+        local a = api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        vim.o.cmdheight = 4
+        vim.cmd.tabnew()
+        local c = api.nvim_get_current_win()
+        vim.o.cmdheight = 4
+        local wanted = route=="listener" and 5 or 4
+        local hook = function() end
+        debug.sethook(hook,"l",37)
+        function run_borrowed()
+          local popup = require("devon").win.new("float", {
+            enter=false, width=24, height=23, border="none",
+          })
+          local id = popup:open()
+          measured = id and api.nvim_win_get_height(id)
+          popup:destroy()
+          if route=="listener" then
+            api.nvim_create_autocmd("VimResized",{callback=function()
+              if vim.o.lines==24 then
+                api.nvim_set_current_win(c)
+                vim.o.cmdheight=5
+                api.nvim_set_current_win(a)
+                return true
+              end
+            end})
+          end
+          require("devon.testing").with_size(40,3,function()
+            if route=="equal" then vim.o.cmdheight=1 end
+          end,{notify=route=="listener"})
+          finished=true
+        end
+        function check_return()
+          local f,mask,n=debug.gethook()
+          debug.sethook()
+          assert(f==hook and mask=="l" and n==37,"host hook")
+          assert(api.nvim_get_current_win()==c and vim.fn.tabpagenr("#")==(route=="listener" and 3 or 2))
+          assert(api.nvim_win_get_height(c)==23-wanted and vim.o.cmdheight==wanted, "foreground height")
+          if route=="ordinary" then assert(measured==19,"ordinary :lua command")
+          else assert(not measured or measured==23-original, "borrowed height "..tostring(measured)) end
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight==(route=="equal" and 1 or original))
+        end
+        return route=="ordinary" and body
+          or ('call win_execute(%d, "%s")'):format(a,body)
+      ]],
+        route,
+        body
+      )
+      if route == "input" then
+        ui.input(":" .. command .. "<CR>")
+        ui.eventually("typed win_execute", "return {finished==true}")
+      elseif route == "eval" then
+        ui.exec("vim.api.nvim_eval(...)", command:sub(6))
+      elseif route == "script" or (route == "equal" and body:match("^call")) then
+        ui.rpc("nvim_exec2", command .. "\nlet g:after = &cmdheight", {})
+        local immediate = ui.rpc("nvim_get_var", "after")
+        if route ~= "equal" or immediate ~= 1 then
+          expect(4, immediate, "next Vimscript command")
+        end
+      else
+        ui.rpc("nvim_command", command)
+      end
+      expect(
+        route == "listener" and 5 or 4,
+        ui.rpc("nvim_get_option_value", "cmdheight", {}),
+        route .. " on return"
+      )
+      ui.exec("assert(finished); check_return()")
+    end, { width = 80, height = 24 })
+  end
+  for _, route in ipairs({ "input", "rpc", "eval", "ordinary", "equal", "script", "listener" }) do
+    run(route, "lua run_borrowed()")
+  end
+  for _, body in ipairs({ "call v:lua.run_borrowed()", "call luaeval('run_borrowed()')" }) do
+    for _, route in ipairs({ "script", "equal", "ordinary" }) do
+      run(route, body)
+    end
+  end
+end
+
+function cases.host_write_after_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, route in ipairs({
+      "late",
+      "throw",
+      "back",
+      "repeat",
+      "resume",
+      "wrapped",
+      "control",
+      "same",
+    }) do
+      ui.exec(
+        [[
+        local route=...
+        local api,resize=vim.api,require("devon.testing").with_size
+        vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+        local host=api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        local target=api.nvim_get_current_win()
+        vim.o.cmdheight=4
+        vim.cmd.tabnew()
+        vim.o.cmdheight=4
+        api.nvim_set_current_win(host)
+        local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+        local before=watchers()
+        local hook=function() end
+        debug.sethook(hook,"l",37)
+        local function execute()
+          api.nvim_win_call(route=="same" and host or target,function()
+            if route~="control" then
+              resize(40,3,function() vim.o.cmdheight=1 end,{notify=false})
+            else vim.o.cmdheight=1 end
+            api.nvim_set_current_win(route=="same" and target or host)
+            vim.o.cmdheight=5
+            assert(vim.o.cmdheight==5)
+            if route=="back" then api.nvim_set_current_win(target) end
+            if route=="throw" then error("late exception",0) end
+          end)
+          return vim.o.cmdheight
+        end
+        for i=1,route=="repeat" and 2 or 1 do
+          local ok,result
+          if route=="resume" then ok,result=coroutine.resume(coroutine.create(execute))
+          elseif route=="wrapped" then ok,result=pcall(coroutine.wrap(execute))
+          else ok,result=pcall(execute) end
+          local live=vim.o.cmdheight
+          local fn,mask,count=debug.gethook()
+          assert(fn==hook and mask=="l" and count==37 and watchers()==before)
+          assert(ok==(route~="throw") and (ok or tostring(result):find("late exception",1,true)),result)
+          local expected=route=="same" and 1 or 5
+          assert(live==expected and (not ok or result==expected),route.." foreground "..live)
+          assert(api.nvim_get_current_win()==host and api.nvim_win_get_height(host)==23-expected)
+          assert(vim.fn.tabpagenr("#")==((route=="back" or route=="same") and 1 or 2))
+          api.nvim_set_current_win(target)
+          assert(vim.o.cmdheight==(route=="same" and 5 or 1))
+          api.nvim_set_current_win(host)
+          assert(vim.o.cmdheight==expected)
+        end
+        debug.sethook()
+        vim.cmd.tabonly()
+      ]],
+        route
+      )
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.borrowed_size_restores_host_window()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({
+        "visit",
+        "write",
+        "host_write",
+        "throw",
+        "same",
+        "split",
+        "move",
+        "depart",
+        "depart_split",
+        "listener",
+        "listener_split",
+        "listener_throw",
+        "nested_write",
+      }) do
+        ui.exec(
+          [[
+          local notify,route=...
+          local api,resize=vim.api,require("devon.testing").with_size
+          vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+          vim.cmd.tabnew()
+          local target=api.nvim_get_current_win()
+          vim.o.cmdheight=4
+          vim.cmd.tabnew()
+          vim.o.cmdheight=4
+          api.nvim_buf_set_lines(0,0,-1,false,vim.fn["repeat"]({"line"},100))
+          local host=api.nvim_get_current_win()
+          local windows={host}
+          if route:match("split$") then
+            vim.cmd.vsplit()
+            table.insert(windows,api.nvim_get_current_win())
+            api.nvim_set_current_win(host)
+          end
+          local views={}
+          for i,w in ipairs(windows) do
+            api.nvim_win_call(w,function()
+              vim.fn.winrestview({lnum=i*20,topline=i*20-2})
+              views[w]={width=api.nvim_win_get_width(w),view=vim.fn.winsaveview()}
+            end)
+          end
+          local count=0
+          local listener=route:match("^listener") and notify
+          local thrown=route=="throw" or route=="listener_throw"
+          local depart=route:match("^depart")
+          local previous=vim.fn.tabpagenr("#")
+          local id=api.nvim_create_autocmd("VimResized",{callback=function()
+            count=count+1
+            if listener and vim.o.lines==3 then
+              api.nvim_set_current_win(host)
+              api.nvim_set_current_win(target)
+            end
+          end})
+          local ok,err=pcall(api.nvim_win_call,depart and host or target,function()
+            resize(route=="same" and 80 or 40,route=="same" and 24 or 3,function()
+              if listener then
+                if thrown then error("resize body",0) end
+                return
+              end
+              if depart then
+                api.nvim_set_current_win(target)
+                return
+              end
+              if route=="nested_write" then
+                api.nvim_win_call(host,function() vim.o.cmdheight=1 end)
+                return
+              end
+              if route=="write" then vim.o.cmdheight=1 end
+              api.nvim_set_current_win(host)
+              if route=="host_write" then vim.o.cmdheight=1 end
+              if route=="move" then api.nvim_win_set_cursor(host,{60,0}) end
+              api.nvim_set_current_win(target)
+              if thrown then error("resize body",0) end
+            end,{notify=notify})
+          end)
+          assert(ok~=thrown and (ok or tostring(err):find("resize body",1,true)),err)
+          api.nvim_del_autocmd(id)
+          assert(count==(notify and 2 or 0))
+          function check_host(stage)
+            local expected=(route=="host_write" or route=="nested_write") and 1 or 4
+            assert(vim.fn.tabpagenr("#")==(route=="nested_write" and previous or 3),route.." previous tab")
+            assert(api.nvim_get_current_win()==host and vim.o.columns==80 and vim.o.lines==24 and vim.o.cmdheight==expected,route.." cmdheight "..vim.o.cmdheight)
+            for _,w in ipairs(windows) do
+              local h,width=api.nvim_win_get_height(w),api.nvim_win_get_width(w)
+              assert(h==23-expected and width==views[w].width,route.." "..stage.." "..width.."x"..h)
+              local view=api.nvim_win_call(w,vim.fn.winsaveview)
+              if route=="move" then assert(view.lnum==60)
+              else assert(view.lnum==views[w].view.lnum and view.topline==views[w].view.topline,route.." "..stage.." view") end
+            end
+          end
+          check_host("immediate")
+          vim.cmd("redraw!")
+          check_host("redraw")
+        ]],
+          notify,
+          route
+        )
+        ui.exec([[
+          check_host("next request")
+          check_host=nil
+          vim.cmd("tabonly!")
+          vim.cmd("only!")
+          vim.cmd("enew!")
+        ]])
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+local function split_roundtrip(background, routes, opts)
+  opts = opts or {}
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  local orientations = opts.horizontal and { false } or opts.width and { true } or { false, true }
+  attached.run(function(ui)
+    for _, vertical in ipairs(orientations) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs(routes) do
+          ui.exec(
+            [[
+            local vertical, notify, route, background, opts = ...
+            local cols, width = opts.cols or 40, opts.width or 21
+            local api, resize = vim.api, require("devon.testing").with_size
+            vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 4
+            vim.o.splitkeep = opts.keep or "cursor"
+            local w = api.nvim_get_current_win()
+            api.nvim_buf_set_lines(0,0,-1,false,vim.fn["repeat"]({"line"},100))
+            if vertical then vim.cmd.vsplit(); vim.cmd("vertical resize "..width)
+            else vim.cmd.split(); vim.cmd("resize 6") end
+            local other = api.nvim_get_current_win()
+            api.nvim_set_current_win(w)
+            local function set_view(win,line,top)
+              api.nvim_win_call(win,function() vim.fn.winrestview({lnum=line,topline=top}) end)
+            end
+            if opts.scrolloff=="local" then vim.wo[w].scrolloff,vim.wo[other].scrolloff=1,-1
+            elseif opts.scrolloff=="global" then vim.go.scrolloff=1 end
+            if opts.reflow=="fold" then vim.cmd("15,18fold")
+            elseif opts.reflow=="wrap" then api.nvim_buf_set_lines(0,18,19,false,{string.rep("w",75)}) end
+            set_view(w,20,18)
+            set_view(other,40,38)
+            vim.cmd("redraw!")
+            local function view(win)
+              local v = api.nvim_win_call(win,vim.fn.winsaveview)
+              return {api.nvim_win_get_width(win),api.nvim_win_get_height(win),v.lnum,v.topline}
+            end
+            local expected = {view(w),view(other)}
+            if opts.reflow=="fold" then assert(vim.fn.foldclosed(18)==15 and expected[1][4]==15) end
+            if vertical then assert(expected[1][1]==79-width and expected[2][1]==width) end
+            local host
+            if background then
+              vim.cmd.tabnew()
+              vim.o.cmdheight=4
+              host=api.nvim_get_current_win()
+            end
+            local adjust = route:match("resize$")~=nil
+            local throws = route:match("throw$")~=nil
+            local redirected = route:match("^event")~=nil
+            local failure = {}
+            local function move_divider()
+              api.nvim_win_call(other,function()
+                vim.cmd(vertical and "vertical resize 14" or "resize 5")
+              end)
+            end
+            local events = {}
+            local id = api.nvim_create_autocmd("VimResized",{callback=function()
+              events[#events+1]={vim.o.columns,vim.o.lines}
+              if route:match("^listener") and vim.o.columns==cols then
+                api.nvim_set_current_win(w)
+                if adjust then move_divider() end
+                api.nvim_set_current_win(host)
+              end
+            end})
+            local redirects=0
+            if redirected then
+              api.nvim_create_autocmd(notify and "VimResized" or "User",{
+                pattern=not notify and "DevonSizeFocus" or nil,
+                once=true,
+                callback=function()
+                  redirects=redirects+1
+                  api.nvim_set_current_win(other)
+                  api.nvim_set_current_win(w)
+                  if adjust then move_divider() end
+                end,
+              })
+            end
+            local height = route:match("^height")~=nil
+            local scroll = route:match("^height.*scroll$") and 15 or route=="height_repeat" and 19
+            local before = route=="height_before"
+            local between = route:match("^height_between")~=nil
+            local follow_up = route=="height_between_third"
+            local after = route=="height_between_after"
+            local peer_top = vertical and 33 or 37
+            local observed = before and 14 or between and (vertical and 15 or 14)
+            local auto_height = route=="height_repeat_auto" and (vertical and 18 or 11)
+            local direction = ({
+              height_grow={cmdheight=2,top=19,ending=19},
+              height_grow_auto={cmdheight=2,ending=18},
+              height_shrink={cmdheight=6,top=15,ending=16},
+              height_shrink_auto={cmdheight=6,ending=19},
+            })[route]
+            local divider_steps = ({
+              height_divider_auto={5,4},
+              height_divider_before={"resize",5,4},
+              height_divider_between={5,"resize",4},
+              height_divider_after={5,4,"resize"},
+            })[route]
+            local final_height = direction and direction.cmdheight or auto_height
+              or (height and not follow_up and not divider_steps and 2 or 4)
+            local roomy = (adjust and not (redirected and vertical)) or route=="scroll" or height
+            local rows = divider_steps and 12 or roomy and 20 or vertical and 3 or 8
+            local ok,err = pcall(resize,cols,rows,function()
+              if background then
+                if route=="stay" or (notify and route:match("^listener")) then return end
+                api.nvim_set_current_win(w)
+              end
+              if redirected and not notify then
+                api.nvim_exec_autocmds("User",{pattern="DevonSizeFocus"})
+              elseif route=="focus" or route=="focus_resize" then
+                api.nvim_set_current_win(other)
+                api.nvim_set_current_win(w)
+              end
+              if throws and not height then error("split failure",0)
+              elseif route=="nested" then resize(52,12,function() end,{notify=false})
+              elseif divider_steps then
+                assert(view(w)[2]==1 and view(other)[2]==5,route.." temporary split")
+                for _,step in ipairs(divider_steps) do
+                  if step=="resize" then
+                    api.nvim_win_call(other,function() vim.cmd("resize 3") end)
+                    assert(view(other)[2]==3,route.." explicit divider")
+                  else
+                    vim.o.cmdheight=step
+                  end
+                  vim.cmd("redraw!")
+                  if route=="height_divider_auto" then
+                    assert(view(w)[2]==(step==5 and 1 or 2) and view(other)[2]==4,route.." native divider")
+                  end
+                end
+              elseif height then
+                if opts.reflow=="wrap" then
+                  assert(api.nvim_win_text_height(w,{start_row=18,end_row=18}).all>1)
+                end
+                if direction or between or auto_height or route=="height_repeat" then
+                  vim.o.cmdheight=3
+                  if route~="height_repeat" then vim.cmd("redraw!") end
+                end
+                local target = direction and direction.top or (before or between) and 15
+                if target then
+                  set_view(w,20,target)
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==target,route.." explicit scroll")
+                end
+                if route:match("^height_silent") then vim.cmd("noautocmd set cmdheight=2")
+                elseif direction then vim.o.cmdheight=direction.cmdheight
+                else vim.o.cmdheight=auto_height or 2 end
+                if auto_height then
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[2]==1 and actual[3]==20 and actual[4]==20,route.." native clamp")
+                end
+                if direction or observed then
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  local ending=direction and direction.ending or observed
+                  assert(actual[3]==20 and actual[4]==ending,route.." after height: "..vim.inspect(actual))
+                end
+                if follow_up then
+                  vim.o.cmdheight=4
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==(vertical and 15 or 16),route.." native scroll")
+                end
+                if after then
+                  assert(view(other)[4]~=peer_top,route.." needs a distinguishable peer scroll")
+                  set_view(w,20,16)
+                  set_view(other,40,peer_top)
+                  assert(view(w)[4]==16 and view(other)[4]==peer_top,route.." final scroll")
+                end
+                if scroll then
+                  set_view(w,20,scroll)
+                  vim.cmd("redraw!")
+                  local actual=view(w)
+                  assert(actual[3]==20 and actual[4]==scroll,route.." inside callback")
+                end
+                if throws then error(failure,0) end
+              elseif route=="move" then api.nvim_win_set_cursor(other,{60,0})
+              elseif route=="scroll" then set_view(other,40,37)
+              elseif adjust and not redirected then
+                move_divider()
+                if route=="scroll_resize" then set_view(other,40,37) end
+              elseif route=="close" then api.nvim_win_close(other,true) end
+              if background and route~="visit" then api.nvim_set_current_win(host) end
+            end,{notify=notify})
+            api.nvim_del_autocmd(id)
+            if height and throws then
+              assert(not ok and err==failure,err)
+            else
+              assert(ok~=throws and (ok or tostring(err):find("split failure",1,true)),err)
+            end
+            assert(redirects==(redirected and 1 or 0))
+            assert(vim.o.splitkeep==(opts.keep or "cursor"))
+            assert(vim.deep_equal(events,notify and {{cols,rows},{80,24}} or {}),vim.inspect(events))
+            if background then
+              local on_first=route=="visit" or throws
+              assert(api.nvim_get_current_win()==(on_first and w or host),route.." focus")
+              assert(vim.fn.tabpagenr("#")==(on_first and 2 or 1),route.." previous")
+              assert(api.nvim_tabpage_get_win(api.nvim_win_get_tabpage(w))==w,route.." remembered focus")
+              api.nvim_set_current_win(w)
+            end
+            assert(vim.o.cmdheight==final_height and api.nvim_get_current_win()==w)
+            vim.cmd("redraw!")
+            if route=="close" then
+              assert(not api.nvim_win_is_valid(other) and #api.nvim_list_wins()==(background and 2 or 1))
+            else
+              local actual={view(w),view(other)}
+              if opts.scrolloff then
+                local inherited=opts.scrolloff=="global"
+                assert(vim.wo[w][0].scrolloff==(inherited and -1 or 1))
+                assert(vim.wo[w].scrolloff==1 and vim.wo[other].scrolloff==(inherited and 1 or 0))
+              end
+              if route=="move" then
+                expected[2][3],expected[2][4]=60,actual[2][4]
+              elseif height then
+                if scroll or observed then expected[1][4]=after and 16 or scroll or observed end
+                if after then expected[2][4]=peer_top end
+                if direction then
+                  if direction.top then expected[1][4]=direction.ending end
+                  expected[1][2],expected[2][2]=23-final_height,23-final_height
+                elseif final_height==2 then
+                  if vertical then expected[1][2],expected[2][2]=21,21
+                  else expected[1][2]=14 end
+                elseif auto_height then
+                  expected[1][2]=5
+                  if vertical then expected[2][2]=5 end
+                elseif divider_steps and route~="height_divider_auto" then
+                  expected[1][2],expected[2][2]=15,3
+                end
+              elseif route=="scroll" then expected[2][4]=37
+              elseif adjust then
+                if vertical then expected[1][1],expected[2][1]=65,14
+                else expected[1][2],expected[2][2]=13,5 end
+                if route=="scroll_resize" then expected[2][4]=37 end
+              end
+              assert(vim.deep_equal(expected,actual),route.." "..vim.inspect(actual))
+              api.nvim_win_close(other,true)
+            end
+            if background then
+              api.nvim_set_current_win(host)
+              assert(vim.o.cmdheight==4 and api.nvim_win_get_height(host)==19,route.." host")
+              vim.cmd.tabclose()
+            end
+          ]],
+            vertical,
+            notify,
+            route,
+            background,
+            opts
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.foreground_split_roundtrip()
+  split_roundtrip(false, {
+    "plain",
+    "scroll_resize",
+    "focus",
+    "focus_resize",
+    "throw",
+    "nested",
+    "move",
+    "scroll",
+    "resize",
+    "height",
+    "height_scroll",
+    "height_repeat",
+    "height_silent",
+    "height_silent_scroll",
+    "close",
+  })
+end
+
+function cases.background_split_roundtrip()
+  split_roundtrip(true, {
+    "stay",
+    "visit",
+    "return",
+    "listener",
+    "listener_resize",
+    "throw",
+    "nested",
+    "move",
+    "scroll",
+    "resize",
+    "height",
+    "height_scroll",
+    "height_repeat",
+    "height_silent",
+    "height_silent_scroll",
+    "close",
+  })
+end
+
+function cases.height_split_roundtrip()
+  local routes = {
+    "height_repeat_auto",
+    "height_between",
+    "height_before",
+    "height_between_third",
+    "height_between_after",
+    "height_between_throw",
+  }
+  split_roundtrip(false, routes)
+  split_roundtrip(true, routes)
+end
+
+function cases.height_scroll_direction()
+  local routes = { "height_grow_auto", "height_shrink_auto", "height_grow", "height_shrink" }
+  for _, scope in ipairs({ false, "local", "global" }) do
+    split_roundtrip(false, routes, { width = 21, scrolloff = scope })
+    split_roundtrip(true, routes, { width = 21, scrolloff = scope })
+  end
+  split_roundtrip(false, { "height_repeat_auto" }, { width = 21, scrolloff = "global" })
+  for _, reflow in ipairs({ "fold", "wrap" }) do
+    split_roundtrip(
+      false,
+      { "height_shrink_auto" },
+      { width = 21, scrolloff = "local", reflow = reflow }
+    )
+  end
+end
+
+function cases.height_divider_roundtrip()
+  local routes = {
+    "height_divider_auto",
+    "height_divider_before",
+    "height_divider_between",
+    "height_divider_after",
+  }
+  split_roundtrip(false, routes, { horizontal = true })
+  split_roundtrip(true, routes, { horizontal = true })
+end
+
+function cases.hidden_focus_split_roundtrip()
+  split_roundtrip(false, { "event", "event_throw", "event_resize" })
+end
+
+function cases.clamped_focus_split_roundtrip()
+  split_roundtrip(
+    false,
+    { "plain", "focus", "event", "event_throw", "close" },
+    { width = 21, cols = 20 }
+  )
+  split_roundtrip(
+    false,
+    { "plain", "focus", "event", "event_throw", "focus_resize", "event_resize" },
+    { width = 12 }
+  )
+end
+
+function cases.three_split_divider()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    ui.exec([[
+      local api=vim.api
+      vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight=2,0,4
+      local w=api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      local middle=api.nvim_get_current_win()
+      vim.cmd.vsplit()
+      local left=api.nvim_get_current_win()
+      vim.cmd("vertical resize 12")
+      api.nvim_set_current_win(w)
+      require("devon.testing").with_size(74,20,function()
+        assert(api.nvim_win_get_width(w)==vim.o.winwidth)
+        api.nvim_win_call(left,function() vim.cmd("vertical resize 14") end)
+      end,{notify=false})
+      vim.cmd("redraw!")
+      assert(api.nvim_get_current_win()==w and api.nvim_win_get_width(w)==26)
+      assert(api.nvim_win_get_width(middle)==38 and api.nvim_win_get_width(left)==14)
+    ]])
+  end, { width = 80, height = 24 })
+end
+
+function cases.splitkeep_views()
+  for _, keep in ipairs({ "topline", "screen" }) do
+    split_roundtrip(
+      false,
+      { "plain", "focus", "throw", "move", "scroll", "resize", "nested" },
+      { keep = keep }
+    )
+    split_roundtrip(
+      true,
+      { "stay", "return", "throw", "move", "scroll", "resize" },
+      { keep = keep }
+    )
+  end
+end
+
+function cases.splitkeep_single_window()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, keep in ipairs({ "topline", "screen" }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({ "plain", "move", "scroll", "edit", "throw", "background" }) do
+          ui.exec(
+            [[
+            local keep, notify, route = ...
+            local api = vim.api
+            vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight,vim.o.splitkeep=2,0,4,keep
+            local w=api.nvim_get_current_win()
+            api.nvim_buf_set_lines(0,0,-1,false,vim.fn["repeat"]({"line"},100))
+            vim.fn.winrestview({lnum=40,topline=38})
+            vim.cmd("redraw!")
+            if route=="background" then vim.cmd.tabnew() end
+            local host=api.nvim_get_current_win()
+            local ok,err=pcall(require("devon.testing").with_size,40,route=="scroll" and 20 or 3,function()
+              if route=="edit" then api.nvim_buf_set_lines(0,0,-1,false,{"edited"})
+              elseif route=="move" then api.nvim_win_set_cursor(w,{60,0})
+              elseif route=="scroll" then vim.fn.winrestview({lnum=40,topline=37})
+              elseif route=="throw" then error("single failure",0) end
+            end,{notify=notify})
+            assert(ok==(route~="throw") and (ok or err=="single failure"),err)
+            assert(vim.o.splitkeep==keep and api.nvim_get_current_win()==host)
+            if host~=w then vim.cmd.tabclose() end
+            vim.cmd("redraw!")
+            local view=vim.fn.winsaveview()
+            local line,top=40,38
+            if route=="edit" then
+              assert(api.nvim_get_current_line()=="edited")
+              line,top=1,1
+            elseif route=="move" then line,top=60,view.topline
+            elseif route=="scroll" then top=37 end
+            assert(api.nvim_get_current_win()==w and view.lnum==line and view.topline==top,
+              keep.." "..route.." "..vim.inspect(view))
+          ]],
+            keep,
+            notify,
+            route
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.borrowed_size_changes_page()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, route in ipairs({ "leave", "throw", "restore" }) do
+      ui.exec(
+        [[
+        local route=...
+        local api,resize=vim.api,require("devon.testing").with_size
+        vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+        local host=api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        local target=api.nvim_get_current_win()
+        vim.o.cmdheight=4
+        vim.cmd.tabnew()
+        local other=api.nvim_get_current_win()
+        vim.o.cmdheight=4
+        api.nvim_set_current_win(host)
+        local hook=debug.gethook()
+        local id=api.nvim_create_autocmd("VimResized",{callback=function()
+          if route=="restore" and vim.o.lines==24 then
+            api.nvim_set_current_win(host)
+            vim.o.cmdheight=5
+            api.nvim_set_current_win(target)
+          end
+        end})
+        local ok,err=pcall(api.nvim_win_call,target,function()
+          resize(40,3,function()
+            vim.o.cmdheight=1
+            if route~="restore" then
+              api.nvim_set_current_win(other)
+              vim.o.cmdheight=0
+            end
+            if route=="throw" then error("leave failed",0) end
+          end)
+        end)
+        local height=vim.o.cmdheight
+        api.nvim_del_autocmd(id)
+        assert(ok==(route~="throw") and (ok or tostring(err):find("leave failed",1,true)),err)
+        local expected=route=="restore" and 5 or 4
+        assert(height==expected and api.nvim_win_get_height(host)==23-expected,route.." height "..height)
+        assert(api.nvim_get_current_win()==host and debug.gethook()==hook)
+        assert(vim.fn.tabpagenr("#")==(route=="restore" and 1 or 2))
+        api.nvim_set_current_win(target)
+        assert(vim.o.cmdheight==1)
+        api.nvim_set_current_win(other)
+        assert(vim.o.cmdheight==(route=="restore" and 4 or 0))
+        api.nvim_set_current_win(host)
+        assert(vim.o.cmdheight==expected)
+        vim.cmd.tabonly()
+      ]],
+        route
+      )
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.previous_page_after_size()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, route in ipairs({ "control", "close", "empty", "throw", "valid", "borrow" }) do
+      for _, lines in ipairs({ 14, 3, 6 }) do
+        for _, notify in ipairs({ false, true }) do
+          ui.exec(
+            [[
+            local route,lines,notify=...
+            local api,resize=vim.api,require("devon.testing").with_size
+            vim.o.laststatus,vim.o.showtabline,vim.o.cmdheight=2,0,4
+            local a=api.nvim_get_current_win()
+            vim.cmd.tabnew()
+            vim.o.cmdheight=4
+            local b=api.nvim_get_current_win()
+            local valid=route=="valid"
+            if not valid then
+              vim.cmd.tabnew()
+              vim.o.cmdheight=4
+              if route~="close" and route~="throw" then vim.cmd.tabclose() end
+            end
+            if lines==6 then
+              vim.o.showtabline=1
+              vim.wo[b].winbar="Title"
+            end
+            local count=0
+            local observer=api.nvim_create_autocmd("VimResized",{callback=function() count=count+1 end})
+            local function body()
+              if route=="close" or route=="throw" then vim.cmd.tabclose() end
+              if route=="borrow" then vim.o.cmdheight=1 end
+              if route=="throw" then error("body error",0) end
+            end
+            local function run() resize(40,lines,body,{notify=notify}) end
+            if route=="borrow" then api.nvim_win_call(a,run)
+            elseif route~="control" then
+              local ok,err=pcall(run)
+              assert(ok==(route~="throw") and (ok or err=="body error"),err)
+            end
+            api.nvim_del_autocmd(observer)
+            assert(count==(notify and route~="control" and 2 or 0))
+            assert(#api.nvim_list_tabpages()==2 and #api.nvim_list_wins()==2)
+            assert(api.nvim_get_current_win()==b and vim.o.cmdheight==4)
+            local previous=vim.fn.tabpagenr("#")
+            local moved=pcall(vim.cmd,"tabnext #")
+            assert(previous==(valid and 1 or 0) and moved==valid and
+              api.nvim_get_current_win()==(valid and a or b),route.." #="..previous)
+            api.nvim_set_current_win(a)
+            assert(vim.o.cmdheight==(route=="borrow" and 1 or 4))
+            vim.cmd.tabonly()
+          ]],
+            route,
+            lines,
+            notify
+          )
+        end
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.attached_clamped_pages()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({
+        "stay",
+        "switch",
+        "throw",
+        "close",
+        "write",
+        "nested",
+        "mixed",
+        "control",
+      }) do
+        ui.exec(
+          [[
+          local route, notify = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline = 2, 0
+          local first = api.nvim_get_current_tabpage()
+          local mixed = route == "mixed"
+          vim.o.cmdheight = mixed and 5 or 4
+          vim.cmd.tabnew()
+          local second = api.nvim_get_current_tabpage()
+          vim.o.cmdheight = mixed and 2 or 4
+          local count, focus, previous = 0
+          local id = api.nvim_create_autocmd("VimResized", { callback = function() count = count + 1 end })
+          local ok, err = pcall(resize, 40, mixed and 5 or (route == "control" and 20 or 3), function()
+            if route == "close" then
+              vim.cmd.tabclose()
+            elseif route ~= "stay" then
+              api.nvim_set_current_tabpage(first)
+              local function write() vim.o.cmdheight = vim.o.cmdheight end
+              if route == "write" then write() end
+              if route == "nested" then resize(44, 3, write, { notify = false }) end
+            end
+            focus, previous = api.nvim_get_current_win(), vim.fn.tabpagenr("#")
+            if route == "throw" then error("body error", 0) end
+          end, { notify = notify })
+          api.nvim_del_autocmd(id)
+          assert(ok or (route == "throw" and err == "body error"), err)
+          assert(ok == (route ~= "throw") and count == (notify and 2 or 0), route)
+          assert(vim.o.columns == 80 and vim.o.lines == 24)
+          assert(focus == api.nvim_get_current_win() and previous == vim.fn.tabpagenr("#"), route)
+          api.nvim_set_current_tabpage(first)
+          local expected = (route == "nested" or route == "write") and 1 or (mixed and 5 or 4)
+          assert(vim.o.cmdheight == expected, route .. " first height " .. vim.o.cmdheight)
+          if route ~= "close" then
+            api.nvim_set_current_tabpage(second)
+            assert(vim.o.cmdheight == (mixed and 2 or 4), route .. " second height " .. vim.o.cmdheight)
+            vim.cmd.tabclose()
+          end
+        ]],
+          route,
+          notify
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.size_tab_closed()
   local with_size = require("devon.testing").with_size
   local cols, rows = vim.o.columns, vim.o.lines

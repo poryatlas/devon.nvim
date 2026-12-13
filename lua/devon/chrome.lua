@@ -50,7 +50,7 @@ local buffer_watches = {}
 ---@field title_pos? DevonPos
 ---@field footer_pos? DevonPos
 ---@field owner_token? any
----@field _right_only? boolean
+---@field _right_only? { footer: table, winbar: string }
 
 local function fragments(slot)
   return type(slot) == "string" and { slot } or slot or {}
@@ -245,6 +245,7 @@ local function stop_content_watch(state)
     return
   end
   buffer_watches[bufnr][state.winid] = nil
+  theme._watch_widths(state, nil)
   state.coalescer.cancel()
   watch_cursor(state, false)
   state.bufnr, state.coalescer, state.refresh = nil, nil, nil
@@ -350,6 +351,15 @@ local function track_window(winid)
       release(window, nil, true)
     end,
   })
+  -- A non-nested host callback can close the window without WinClosed.
+  api.nvim_create_autocmd("SafeState", {
+    group = window.augroup,
+    callback = function()
+      if not api.nvim_win_is_valid(winid) then
+        release(window, nil, true)
+      end
+    end,
+  })
   windows[winid] = window
   return window
 end
@@ -426,6 +436,24 @@ local function attach_buffer(bufnr)
   end
 end
 
+local function reflow(state)
+  state.reflow = true
+  state.coalescer.trigger()
+end
+
+-- Standalone splits follow the user's divider, without moving it back.
+function M._resize_split(handle, winid)
+  local state = windows[winid] and windows[winid].chrome
+  if state and state.owner == handle.chrome_owner and displays_buffer(state) then
+    if
+      api.nvim_win_get_width(winid) ~= state.width
+      or api.nvim_win_get_height(winid) ~= state.height
+    then
+      reflow(state)
+    end
+  end
+end
+
 local function watch_content(state, bufnr, refresh)
   if state.bufnr == bufnr then
     -- The explicit apply renders immediately and supersedes queued updates.
@@ -439,13 +467,17 @@ local function watch_content(state, bufnr, refresh)
     state.bufnr = bufnr
     state.coalescer = guard.coalesce(function()
       if displays_buffer(state) then
-        state.refresh()
+        local full = state.reflow
+        state.reflow = false
+        state.refresh(full)
       else
         stop_content_watch(state)
       end
     end)
     watches[state.winid] = state
+    theme._watch_widths(state, reflow)
   end
+  state.reflow = false
   state.refresh = refresh
 end
 
@@ -500,8 +532,10 @@ end
 local function apply_right_footer(state, cfg, slots, opts, width)
   local live = footer_surface(cfg)
   local saved = state.right_footer
-  local still_owned = saved and vim.deep_equal(saved.written, live)
-  local prior = still_owned and saved.prior or live
+  local prior = opts._right_only.footer
+  if not vim.deep_equal(saved and saved.written or prior, live) then
+    return
+  end
   local right = join_regions(opts.icons.hint_sep, fragments(prior.chunks), fragments(slots.right))
   local chunks = footer_chunks(state.winid, state.line_count, { right = right }, opts, width)
   local update = {}
@@ -512,8 +546,6 @@ local function apply_right_footer(state, cfg, slots, opts, width)
       prior = prior,
       written = footer_surface(api.nvim_win_get_config(state.winid)),
     }
-  elseif not still_owned then
-    state.right_footer = nil
   end
 end
 
@@ -526,8 +558,56 @@ local modal_roles = {
   composer = true,
 }
 
-local function apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+local function owns_surface(state, cfg, name)
+  local pos = name .. "_pos"
+  return cfg[pos] == state[pos] and vim.deep_equal(cfg[name], state[name])
+end
+
+-- Neovim drops both native surfaces when removing a border. Retain only
+-- host overrides across fit rescue. A cleared surface stays distinct from
+-- the last Devon write, so later reflows continue to respect that choice.
+function M._prepare_resize(handle, live, desired)
+  if (live.border == "none") == (desired.border == "none") then
+    return
+  end
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if not state or state.owner ~= handle.chrome_owner or not displays_buffer(state) then
+    return
+  end
+  if desired.border == "none" then
+    state.parked = {}
+    for _, name in ipairs({ "title", "footer" }) do
+      local pos = name .. "_pos"
+      if owns_surface(state, live, name) then
+        state[name], state[pos] = nil, nil
+      else
+        state.parked[name], state.parked[pos] = live[name], live[pos]
+      end
+    end
+  elseif state.parked then
+    for _, name in ipairs({ "title", "footer" }) do
+      if not live[name] and state.parked[name] then
+        local pos = name .. "_pos"
+        desired[name], desired[pos] = state.parked[name], state.parked[pos]
+      end
+    end
+    state.parked = nil
+  end
+end
+
+local function apply_bordered(state, cfg, edges, slots, opts, width, title_width, refresh)
   local update = {}
+  -- A host can replace one surface while the others still belong to Devon.
+  local function write(name, chunks, pos)
+    local key = name .. "_pos"
+    if refresh and not owns_surface(state, cfg, name) then
+      return
+    end
+    set_surface(update, cfg, name, chunks, pos)
+    state[name] = #chunks > 0 and chunks or nil
+    state[key] = #chunks > 0 and pos or nil
+  end
   if title_width then
     local title = {}
     if edges.top > 0 then
@@ -535,19 +615,22 @@ local function apply_bordered(state, cfg, edges, slots, opts, width, title_width
       local fitted = text.fit(fragments(slot or slots.center), title_width, opts)
       title = native_chunks(fitted, opts.highlights)
     end
-    set_surface(update, cfg, "title", title, opts.title_pos)
+    write("title", title, opts.title_pos)
   end
   local footer = state.has_footer
       and footer_chunks(state.winid, state.line_count, slots, opts, width)
     or {}
-  set_surface(update, cfg, "footer", footer, opts.footer_pos)
+  write("footer", footer, opts.footer_pos)
   configure(state.winid, update)
   if state.modal then
     for key, value in pairs(update) do
       state.modal[key] = value
     end
   end
-  restore_option(state, "winbar")
+  local restored = restore_option(state, "winbar")
+  if not refresh or restored then
+    state.last_bar = get_local(state.winid, "winbar")
+  end
 end
 
 local function winbar_part(region, highlights, counter_format)
@@ -600,7 +683,7 @@ local function render_winbar(slots, total, width, opts)
   return right ~= "" and left .. "%=" .. right or left
 end
 
-local function paint(state, handle, bufnr, slots, opts, include_title)
+local function paint(state, handle, bufnr, slots, opts, refresh)
   local winid = state.winid
   local cfg = api.nvim_win_get_config(winid)
   local live_width, live_height = api.nvim_win_get_width(winid), api.nvim_win_get_height(winid)
@@ -611,7 +694,7 @@ local function paint(state, handle, bufnr, slots, opts, include_title)
   local edges = style.border_edges(cfg.border)
   local bordered = is_float and (edges.top > 0 or edges.bottom > 0)
 
-  state.line_count, state.height = total, height
+  state.line_count, state.width, state.height = total, width, height
   state.has_footer = bordered and edges.bottom > 0
   watch_cursor(state, state.has_footer and total > height)
   opts.height = height
@@ -623,21 +706,30 @@ local function paint(state, handle, bufnr, slots, opts, include_title)
         apply_right_footer(state, cfg, slots, opts, width)
       end
       restore_option(state, "winbar")
+      state.last_bar = nil
     else
-      local title_width = include_title
+      local title_width = refresh ~= "content"
         and math.min(opts.border_title_width or handle.border_title_width or width, live_width)
-      apply_bordered(state, cfg, edges, slots, opts, width, title_width)
+      apply_bordered(state, cfg, edges, slots, opts, width, title_width, refresh)
     end
   else
     if opts._right_only then
       restore_footer(state)
-    elseif is_float and (cfg.title or cfg.footer) then
+    elseif not refresh and is_float then
       local update = {}
-      set_surface(update, cfg, "title", {}, opts.title_pos)
-      set_surface(update, cfg, "footer", {}, opts.footer_pos)
+      for _, name in ipairs({ "title", "footer" }) do
+        local pos = name .. "_pos"
+        set_surface(update, cfg, name, {}, opts[pos])
+        state[name], state[pos] = nil, nil
+      end
       configure(winid, update)
     end
-    write_option(state, "winbar", render_winbar(slots, total, width, opts))
+    local live = get_local(winid, "winbar")
+    local expected = state.last_bar or (opts._right_only and opts._right_only.winbar)
+    if not refresh or live == expected then
+      state.last_bar = render_winbar(slots, total, width, opts)
+      write_option(state, "winbar", state.last_bar, live)
+    end
   end
 end
 
@@ -656,7 +748,8 @@ function M.apply(handle, slots, opts)
   local role = handle.role or win_style.role
   local overrides = opts or {}
   local icon_spec = overrides.icons or handle.icons or win_style.icons
-  local icons = theme.resolve_icons(icon_spec)
+  local icons = overrides._right_only and theme._measure_icons(icon_spec)
+    or theme.resolve_icons(icon_spec)
   opts = vim.tbl_extend("force", {
     highlights = handle.highlights or win_style.highlights,
     help_key = role ~= "code" and "g?",
@@ -673,22 +766,60 @@ function M.apply(handle, slots, opts)
   end
   local state = window.chrome or { winid = winid, augroup = window.augroup, owner = owner }
   window.chrome = state
+  if not opts._preserve then
+    state.parked = nil
+  end
   state.highlight_override = overrides.highlights
   if role == "prompt" or role == "confirm" then
     state.modal = state.modal or { bufnr = bufnr }
   end
   state.raw_bufnr = opts._right_only and bufnr or nil
   theme._set_active_icons(state, icon_spec, visible_chrome)
-  watch_content(state, bufnr, function()
-    paint(state, handle, bufnr, slots, opts, false)
+  theme._widths(state)
+  watch_content(state, bufnr, function(full)
+    if full then
+      opts.icons = theme._measure_icons(icon_spec)
+    end
+    paint(state, handle, bufnr, slots, opts, full and "width" or "content")
   end)
-  paint(state, handle, bufnr, slots, opts, true)
+  paint(state, handle, bufnr, slots, opts, (opts._right_only or opts._preserve) and "width" or nil)
+end
+
+-- Geometry changes must not reclaim surfaces that a host has replaced.
+function M._refresh(handle)
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if state and state.owner == handle.chrome_owner and displays_buffer(state) then
+    state.coalescer.cancel()
+    state.reflow = false
+    state.refresh(true)
+  end
+end
+
+function M._update_slot(handle, slot, value)
+  if vim.deep_equal(handle.chrome_slots[slot], value) then
+    return
+  end
+  local window = windows[window_id(handle)]
+  local state = window and window.chrome
+  if not state or not state.refresh or handle.role == "code" then
+    handle:set_chrome(slot, value)
+    return
+  end
+  handle.chrome_slots[slot] = value
+  M._refresh(handle)
 end
 
 -- Bind right chrome on a raw window without replacing managed window chrome.
 function M._bind_right(winid, bufnr, owner, opts)
+  local prior = {
+    footer = footer_surface(api.nvim_win_get_config(winid)),
+    winbar = get_local(winid, "winbar"),
+  }
+  local last_right, last_width, last_height
   return function(right)
     if not right then
+      last_right = nil
       M.restore(winid, owner)
       return
     end
@@ -699,13 +830,24 @@ function M._bind_right(winid, bufnr, owner, opts)
     if window and window.chrome and window.chrome.owner ~= owner then
       return
     end
+    local width, height = api.nvim_win_get_width(winid), api.nvim_win_get_height(winid)
+    if
+      window
+      and window.chrome
+      and last_width == width
+      and last_height == height
+      and vim.deep_equal(last_right, right)
+    then
+      return
+    end
     local setup = opts.setup_opts or {}
     M.apply({ winid = winid, chrome_owner = owner }, { right = right }, {
-      _right_only = true,
+      _right_only = prior,
       help_key = setup.help_key,
       icons = opts.icons,
       highlights = opts.highlights,
     })
+    last_right, last_width, last_height = right, width, height
   end
 end
 

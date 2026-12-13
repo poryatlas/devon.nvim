@@ -894,6 +894,295 @@ function cases.tree_500_node_noop_and_highlight_only()
   widget:destroy()
 end
 
+function cases.hidden_columns_preserve_views()
+  local rows = {}
+  for i = 1, 30 do
+    rows[i] = { id = tostring(i), cells = { a = "abc", b = "de" } }
+  end
+  for _, variant in ipairs({ "plain", "nowrap", "border", "host" }) do
+    local initial = caller_buffer()
+    local opts = variant == "border" and { border = "single" } or nil
+    local one, two = window(initial, 8, 0, opts), window(initial, 8, 10, opts)
+    local widget = table_widget.new({
+      padding = 0,
+      show_header = false,
+      columns = {
+        { id = "a", title = "a", min_width = 3 },
+        { id = "b", title = "b", min_width = 2 },
+      },
+    })
+    widget:mount(one)
+    widget:mount(two)
+    widget:render(rows)
+    drain(widget)
+    local b = api.nvim_win_get_buf(one)
+    expect(b, api.nvim_win_get_buf(two), "shared display")
+    if variant == "host" then
+      vim.wo[one].winbar = "Host"
+    end
+    vim.wo[one].wrap = variant ~= "nowrap"
+    view(one, 10, 8)
+    view(two, 20, 18)
+    api.nvim_buf_set_mark(b, "a", 12, 0, {})
+    for _, gutter in ipairs({ 7, 8, 9, 7, 0 }) do
+      vim.wo[one].number = gutter > 0
+      if gutter > 0 then
+        vim.wo[one].numberwidth = gutter
+      end
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      local label = variant .. " gutter " .. gutter
+      expect(gutter == 7 and 1 or 0, widget.projection.hidden_cols, label)
+      if variant == "host" then
+        expect("Host", vim.wo[one].winbar, label)
+      else
+        expect(gutter == 7 and variant ~= "border", vim.wo[one].winbar ~= "", label)
+      end
+      expect({ "10", "20" }, { widget:current_id(one), widget:current_id(two) }, label)
+      expect({ 8, 18 }, { view(one).topline, view(two).topline }, label)
+      expect({ 12, 0 }, api.nvim_buf_get_mark(b, "a"), label)
+      local unchanged = tick(b)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(b), label)
+    end
+    widget:destroy()
+    api.nvim_win_close(one, true)
+    api.nvim_win_close(two, true)
+  end
+end
+
+function cases.zero_text_columns()
+  for _, kind in ipairs({ "table", "tree" }) do
+    local b = caller_buffer()
+    local one, two = window(b, 8, 0), window(b, 8, 10)
+    local opts = { padding = 0, icons = "ascii" }
+    local widget = kind == "table" and small_table(opts) or tree_widget.new(opts)
+    local rows = {}
+    for i = 1, 30 do
+      local id = tostring(i)
+      rows[i] = kind == "table" and row(id, "abcdefgh") or { id = id, label = "abcdef" }
+    end
+    widget:attach(context(b, one))
+    widget:attach(context(b, two))
+    widget:render(rows)
+    drain(widget)
+    local full = lines(b)[10]
+    expect(8, fn.strdisplaywidth(full), kind .. " full width")
+    view(one, 10, 7)
+    view(two, 22, 17)
+    api.nvim_buf_set_mark(b, "a", 12, 0, {})
+    local function check(gutter)
+      vim.wo[one].number = gutter > 0
+      if gutter > 0 then
+        vim.wo[one].numberwidth = gutter
+      end
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(gutter, fn.getwininfo(one)[1].textoff, "host gutter")
+      expect(gutter < 8, fn.screenpos(one, 10, 1).col > 0, "first reader visibility")
+      expect(gutter == 7 and ">" or full, lines(b)[10], kind .. " gutter " .. gutter)
+      expect({ 12, 0 }, api.nvim_buf_get_mark(b, "a"), "mark stays on the same record")
+      expect(
+        { 10, 22, 3, 5 },
+        { view(one).lnum, view(two).lnum, offset(one), offset(two) },
+        "independent readers"
+      )
+      local unchanged = tick(b)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(b), "no redundant write")
+    end
+    for _, gutter in ipairs({ 7, 8, 9, 7, 0 }) do
+      check(gutter)
+    end
+    widget:destroy()
+    api.nvim_win_close(one, true)
+    api.nvim_win_close(two, true)
+  end
+end
+
+function cases.width_rules_reflow_mounted_rows()
+  local events = { event = { "SafeState", "OptionSet" } }
+  local before = api.nvim_get_autocmds(events)
+  for _, kind in ipairs({ "table", "tree" }) do
+    local bufnr = caller_buffer()
+    local first, second = window(bufnr, 8, 0), window(bufnr, 8, 10)
+    local is_table = kind == "table"
+    local opts = { padding = 0, icons = "ascii" }
+    local widget = is_table and small_table(opts) or tree_widget.new(opts)
+    local label = ("·"):rep(is_table and 8 or 6)
+    local rows = {}
+    for i = 1, 30 do
+      local value = i == 10 and label or "ok"
+      rows[i] = is_table and row(tostring(i), value) or { id = tostring(i), label = value }
+    end
+    widget:attach(context(bufnr, first))
+    widget:attach(context(bufnr, second))
+    widget:render(rows)
+    drain(widget)
+    view(first, 10, 7)
+    view(second, 22, 17)
+    api.nvim_buf_set_mark(bufnr, "a", 12, 1, {})
+    local original = lines(bufnr)[10]
+    expect(8, fn.strdisplaywidth(original), kind .. " fills eight cells")
+    local function check(wide, available)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      local line = lines(bufnr)[10]
+      if wide then
+        assert(
+          fn.strdisplaywidth(line) <= (available or 8) and vim.trim(line):sub(-1) == ">",
+          kind .. ": " .. line
+        )
+      else
+        expect(original, line, kind .. " recovers the entire label")
+      end
+      expect({ 12, 1 }, api.nvim_buf_get_mark(bufnr, "a"), "unmodified row")
+      expect(
+        { 10, 3, 22, 5 },
+        { view(first).lnum, offset(first), view(second).lnum, offset(second) },
+        "independent views"
+      )
+      local unchanged = tick(bufnr)
+      api.nvim_exec_autocmds("SafeState", {})
+      drain(widget)
+      expect(unchanged, tick(bufnr), "unchanged width rules do not write text")
+    end
+    vim.wo[first].number = true
+    check(true, 4)
+    expect(4, fn.getwininfo(first)[1].textoff, "keep number column")
+    vim.wo[first].number = false
+    check(false)
+    vim.o.ambiwidth = "double"
+    devon.theme.resolve_icons("nerd")
+    local diagnostics = devon.theme.diagnostics()
+    check(true)
+    expect(diagnostics, devon.theme.diagnostics(), "row reflow preserves other icon diagnostics")
+    vim.o.ambiwidth = "single"
+    check(false)
+    fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
+    check(true)
+    fn.setcellwidths({})
+    check(false)
+    widget:destroy()
+    api.nvim_win_close(first, true)
+    api.nvim_win_close(second, true)
+    expect(before, api.nvim_get_autocmds(events), "release width observers")
+  end
+end
+
+function cases.mounted_width_preserves_host_chrome()
+  local function label(chunks)
+    return table.concat(vim.tbl_map(function(chunk)
+      return chunk[1]
+    end, chunks or {}))
+  end
+  for _, surface in ipairs({ "title", "footer", "raw", "winbar", "unmodified" }) do
+    for gap = 7, 9 do
+      local layout, pane, id
+      if surface == "title" or surface == "footer" then
+        layout = devon.layout.new({
+          mode = "float",
+          orientation = "single",
+          width = 24,
+          height = 10,
+          border = "single",
+          panes = { { name = "t", title = "Devon", footer = "Base", icons = "ascii" } },
+        })
+        assert(layout:open())
+        pane = layout:pane("t")
+        id = pane:winid()
+      else
+        id = window(
+          caller_buffer(),
+          22,
+          2,
+          surface ~= "winbar" and { border = "single", footer = "Base" } or {}
+        )
+      end
+      local width = api.nvim_win_get_width(id)
+      local widget = table_widget.new({
+        show_header = false,
+        padding = 0,
+        bufnr = not layout and api.nvim_win_get_buf(id) or nil,
+        icons = { preset = "ascii", separator = "·" },
+        columns = {
+          { id = "a", title = "A", width = width - gap },
+          { id = "b", title = "B", width = 5 },
+        },
+      })
+      widget:render({ { id = "a", cells = { a = ("·"):rep(width - gap), b = "B" } } })
+      widget:mount(pane or id)
+      drain(widget)
+      if surface == "winbar" then
+        vim.wo[id].winbar = "Host"
+      elseif surface ~= "unmodified" then
+        api.nvim_win_set_config(id, { [surface == "title" and "title" or "footer"] = "Host" })
+      end
+      local diagnostics
+      local function check(wide)
+        api.nvim_exec_autocmds("SafeState", {})
+        drain(widget)
+        local hidden = gap == 7 or (gap == 8 and wide)
+        expect(hidden and 1 or 0, widget.projection.hidden_cols, surface)
+        assert(fn.strdisplaywidth(lines(api.nvim_win_get_buf(id))[1]) <= width)
+        local cfg = api.nvim_win_get_config(id)
+        if surface == "title" then
+          expect("Host", label(cfg.title), "host title")
+        end
+        if surface == "winbar" then
+          expect("Host", vim.wo[id].winbar, "host winbar")
+        elseif surface == "raw" or surface == "footer" then
+          expect("Host", label(cfg.footer), "host footer")
+        else
+          expect(hidden and "Base  +1 cols" or "Base", label(cfg.footer), "live column count")
+        end
+        expect(diagnostics, devon.theme.diagnostics(), "independent diagnostics")
+      end
+      vim.o.ambiwidth = "double"
+      devon.theme.resolve_icons("nerd")
+      diagnostics = devon.theme.diagnostics()
+      assert(#diagnostics > 0)
+      check(true)
+      if layout and gap == 8 then
+        local columns = vim.o.columns
+        for _, cols in ipairs({ columns + 20, columns }) do
+          local before = api.nvim_win_get_config(id).col
+          vim.cmd("noautocmd set columns=" .. cols)
+          api.nvim_exec_autocmds("VimResized", {})
+          assert(
+            vim.wait(1000, function()
+              return api.nvim_win_get_config(id).col ~= before
+            end, 1),
+            "layout moved after resize"
+          )
+          check(true)
+        end
+      end
+      vim.o.ambiwidth = "single"
+      check(false)
+      fn.setcellwidths({ { 0xb7, 0xb7, 2 } })
+      check(true)
+      fn.setcellwidths({})
+      check(false)
+      widget:destroy()
+      local cfg = api.nvim_win_get_config(id)
+      if surface == "winbar" then
+        expect("Host", vim.wo[id].winbar, "keep the host bar on detach")
+      else
+        local host = surface == "footer" or surface == "raw"
+        expect(host and "Host" or "Base", label(cfg.footer), "withdraw only the column hint")
+      end
+      if layout then
+        layout:destroy()
+      else
+        api.nvim_win_close(id, true)
+      end
+    end
+  end
+end
+
 function cases.two_windows_preserve_independent_views_and_right_chrome()
   local bufnr = caller_buffer()
   local wide, narrow = window(bufnr, 120, 0), window(bufnr, 60, 10)
@@ -1079,6 +1368,67 @@ function cases.raw_mount_retains_destructive_hidden_buffers()
   assert(not ok, "reentrant replacement must refuse mount")
   expect(successor, api.nvim_win_get_buf(w), "callback's successor kept on mount failure")
   widget:destroy()
+end
+
+function cases.raw_restore_after_unlock()
+  for _, make in ipairs({ small_table, tree_widget.new }) do
+    local host = caller_buffer({ "host" })
+    local w = window(host, 25, 0, { height = 5 })
+    local rows = make({ client = "locked" })
+    rows:mount(w)
+    local b = api.nvim_win_get_buf(w)
+    vim.wo[w].winfixbuf = true
+    assert(not pcall(rows.destroy, rows))
+    assert(api.nvim_win_is_valid(w) and vim.wo[w].winfixbuf)
+    vim.wo[w].winfixbuf = false
+    devon.close_all({ client = "locked" })
+    assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
+function cases.raw_rows_shared_during_naming()
+  for _, event in ipairs({ "BufNew", "BufFilePost" }) do
+    for _, make in ipairs({ small_table, tree_widget.new }) do
+      for _, route in ipairs({ "retain", "release", "cancel" }) do
+        local host = caller_buffer()
+        local w = window(host, 25, 0, { height = 5 })
+        local rows = make({ client = "A" })
+        local b, other, id
+        api.nvim_create_autocmd(event, {
+          once = true,
+          callback = function(ev)
+            b = ev.buf
+            other = devon.win.new(
+              "float",
+              { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+            )
+            id = assert(other:open())
+            if route ~= "retain" then
+              devon.close_all({ client = route == "release" and "B" or "A" })
+            end
+          end,
+        })
+        local ok, err = pcall(rows.mount, rows, w)
+        assert(ok == (route ~= "cancel"), tostring(err))
+        if ok then
+          assert(api.nvim_win_get_buf(w) == b and buf.record(b).writer_token)
+        end
+        devon.close_all({ client = "A" })
+        assert(api.nvim_win_get_buf(w) == host)
+        if route ~= "release" then
+          assert(api.nvim_win_is_valid(id) and api.nvim_win_get_buf(id) == b)
+          assert(not buf.record(b).writer_token)
+          other:close()
+          assert(other:open())
+          devon.close_all({ client = "B" })
+        end
+        assert(not api.nvim_buf_is_valid(b))
+        api.nvim_win_close(w, true)
+        api.nvim_buf_delete(host, { force = true })
+      end
+    end
+  end
 end
 
 function cases.raw_widgets_release_closed_windows_without_winclosed()
@@ -1430,6 +1780,243 @@ function cases.tree_rechecks_tab_after_formatting()
   widget:destroy()
 end
 
+function cases.cleanup_during_first_row_allocation()
+  local lent = caller_buffer()
+  local other = small_table({ client = "B", bufnr = lent, attachment = "lent_display" })
+  local other_win = window(lent, 25, 6)
+  other:mount(other_win)
+  local token = assert(buf.record(lent).writer_token)
+  for _, make in ipairs({ small_table, tree_widget.new }) do
+    for _, route in ipairs({ "all", "client", "retry", "normal" }) do
+      local host = caller_buffer()
+      local w = window(host, 25, 0, { height = 5 })
+      local old_tick = tick(host)
+      local rows = make({ client = "A" })
+      local allocated, clean, err, nested
+      api.nvim_create_autocmd("BufNew", {
+        once = true,
+        callback = function(ev)
+          allocated = ev.buf
+          if route == "client" then
+            clean, err = pcall(devon.close_all, { client = "A" })
+          elseif route == "normal" then
+            nested = pcall(rows.mount, rows, w)
+            clean, err = pcall(devon.close_all, { client = "unrelated" })
+          else
+            clean, err = pcall(devon.close_all)
+          end
+        end,
+      })
+      local delete = api.nvim_buf_delete
+      if route == "retry" then
+        api.nvim_buf_delete = function(target, ...)
+          if target == allocated then
+            error("veto")
+          end
+          return delete(target, ...)
+        end
+      end
+      local mounted = pcall(rows.mount, rows, w)
+      api.nvim_buf_delete = delete
+      assert(clean, err)
+      local updated = pcall(rows.set_state, rows, "loading", "late")
+      checkpoint()
+      expect(route == "normal", mounted, "mount during " .. route)
+      expect(route == "normal", updated, "update during " .. route)
+      if route == "normal" then
+        expect(false, nested, "reentrant allocation cannot replace the in-flight mount")
+        drain(rows)
+        assert(api.nvim_win_get_buf(w) == allocated and lines(allocated)[1]:find("late", 1, true))
+      elseif route == "retry" then
+        assert(api.nvim_buf_is_valid(allocated) and not buf.record(allocated).writer_token)
+      else
+        assert(not api.nvim_buf_is_valid(allocated))
+      end
+      devon.close_all()
+      assert(api.nvim_win_get_buf(w) == host and old_tick == tick(host))
+      assert(not api.nvim_buf_is_valid(allocated) and not rows.registry_id)
+      assert(rawequal(token, buf.record(lent).writer_token))
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(host, { force = true })
+    end
+  end
+  other:destroy()
+  api.nvim_win_close(other_win, true)
+  api.nvim_buf_delete(lent, { force = true })
+end
+
+function cases.cleanup_during_first_attach()
+  for _, kind in ipairs({ "table", "tree" }) do
+    for _, direct in ipairs({ false, true }) do
+      local b = caller_buffer({ "HOST" })
+      local host = api.nvim_get_current_buf()
+      local w = window(direct and b or host, 25, 0, { height = 5 })
+      local t = tick(b)
+      local rows = devon[kind].new({
+        client = "retiring",
+        bufnr = b,
+        attachment = "lent_display",
+        columns = { { id = "x", title = "X" } },
+      })
+      rows:set_state("loading", "late")
+      local closed, unsubscribed = false, 0
+      local function cleanup()
+        devon.close_all({ client = "retiring" })
+        closed = true
+      end
+      local ok, err
+      if direct then
+        rows:attach({
+          bufnr = b,
+          winid = w,
+          generation = 1,
+          pane = "output",
+          attachment = "lent_display",
+          on_dispose = function()
+            cleanup()
+            return function()
+              unsubscribed = unsubscribed + 1
+            end
+          end,
+        })
+      else
+        api.nvim_create_autocmd("BufWinEnter", { once = true, buffer = b, callback = cleanup })
+        ok, err = pcall(rows.mount, rows, w)
+      end
+      assert(closed)
+      checkpoint()
+      expect({ "HOST" }, lines(b), kind .. " no late output")
+      expect(t, tick(b), "no transient edits")
+      expect(direct and b or host, api.nvim_win_get_buf(w), "host binding")
+      assert(not (buf.record(b) or {}).writer_token)
+      expect(direct and 1 or 0, unsubscribed, "dispose returned after cleanup")
+      if not direct then
+        assert(not ok and tostring(err):find("raw mount lost", 1, true), tostring(err))
+      end
+      local other = devon.log.new({ bufnr = b, client = "survivor" })
+      other:set_state("error", "next")
+      devon.close_all({ client = "retiring" })
+      checkpoint()
+      expect({ "next" }, lines(b), "later owner survives")
+      other:destroy()
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(b, { force = true })
+    end
+  end
+end
+
+function cases.direct_scratch_attachment()
+  for _, kind in ipairs({ "table", "tree" }) do
+    for _, route in ipairs({ "detach", "destroy", "abort" }) do
+      local source = devon.log.new({ client = "producer" })
+      local b = source:bufnr()
+      source:detach()
+      local w = window(b, 25, 0)
+      local sink = devon[kind].new({ client = "consumer", columns = { { id = "x", title = "X" } } })
+      local ctx = {
+        pane = "output",
+        generation = 1,
+        bufnr = b,
+        winid = w,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if route == "abort" then
+            dispose()
+          end
+          return function() end
+        end,
+      }
+      sink:attach(ctx)
+      if route ~= "abort" then
+        sink:set_state("loading", "successor")
+        drain(sink)
+        assert(lines(b)[1]:find("successor", 1, true))
+      end
+      devon.close_all({ client = "producer" })
+      if route ~= "abort" then
+        assert(api.nvim_win_is_valid(w) and api.nvim_buf_is_valid(b))
+        sink:set_state("error", "next")
+        drain(sink)
+        assert(lines(b)[1]:find("next", 1, true))
+        if route == "detach" then
+          sink:detach(ctx)
+          assert(not api.nvim_buf_is_valid(b))
+        end
+      else
+        assert(not api.nvim_buf_is_valid(b))
+      end
+      devon.close_all({ client = "consumer" })
+      assert(not api.nvim_buf_is_valid(b))
+      sink:destroy()
+    end
+  end
+end
+
+function cases.aborted_scratch_adoption()
+  for _, route in ipairs({ "dispose", "throw", "writer" }) do
+    local creator = devon.log.new({ client = "old" })
+    local b = creator:bufnr()
+    creator:detach()
+    if route == "writer" then
+      local token = buf.attach(b, "owned_display", { ns = api.nvim_create_namespace("") })
+      expect_error(function()
+        devon.close_all({ client = "old" })
+      end, "writer")
+      assert(rawequal(buf.record(b).writer_token, token))
+      buf.detach(b, token)
+    else
+      local tree = devon.tree.new({ client = "new", bufnr = b })
+      local ok = pcall(tree.attach, tree, {
+        bufnr = b,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if route == "throw" then
+            error("veto")
+          end
+          dispose()
+        end,
+      })
+      assert(ok == (route == "dispose"))
+    end
+    devon.close_all({ client = "old" })
+    devon.close_all({ client = "new" })
+    assert(not api.nvim_buf_is_valid(b), route)
+  end
+end
+
+function cases.shared_scratch_lifetime()
+  for _, kind in ipairs({ "table", "tree" }) do
+    local function make(client, b)
+      return devon[kind].new({
+        client = client,
+        bufnr = b,
+        show_header = false,
+        columns = kind == "table" and { { id = "label", title = "Label" } } or nil,
+      })
+    end
+    local host = api.nvim_get_current_buf()
+    local w = window(host, 40, 0)
+    local old = make("old")
+    old:mount(w)
+    local b = api.nvim_win_get_buf(w)
+    old:detach()
+    local new = make("new", b)
+    new:mount(w)
+    local writer = assert(buf.record(b).writer_token)
+    devon.close_all({ client = "old" })
+    old:destroy()
+    assert(api.nvim_buf_is_valid(b) and api.nvim_win_is_valid(w), kind)
+    assert(rawequal(writer, buf.record(b).writer_token))
+    new:render({ { id = "next", label = "Next", cells = { label = "Next" } } })
+    drain(new)
+    expect("next", new:current_id(w), "successor still paints")
+    devon.close_all({ client = "new" })
+    expect(host, api.nvim_win_get_buf(w), "restore original window")
+    assert(not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
 function cases.raw_mount_restores_view_and_owned_chrome()
   local original = caller_buffer({ "first", "second", "third", "fourth" })
   local winid = window(
@@ -1700,6 +2287,49 @@ function cases.recovery_requires_exact_writer_at_scheduling_and_delivery()
   end
 end
 
+function cases.reused_table_display()
+  dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua").reused_display(
+    "table",
+    true
+  )
+end
+
+function cases.reused_tree_display()
+  dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua").reused_display(
+    "tree",
+    true
+  )
+end
+
+local function record_result(failures, name, result)
+  if result.code ~= 0 or result.signal ~= 0 then
+    failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
+      name,
+      result.code,
+      result.signal,
+      result.stdout or "",
+      result.stderr or ""
+    )
+  end
+end
+
+function cases.child_exit_status()
+  local failures = {}
+  record_result(
+    failures,
+    "interrupted",
+    { code = 0, signal = 15, stdout = "out\n", stderr = "err" }
+  )
+  record_result(failures, "failed", { code = 7, signal = 0 })
+  record_result(failures, "timed out", { code = 124, signal = 15 })
+  record_result(failures, "passed", { code = 0, signal = 0 })
+  expect({
+    "interrupted (exit 0, signal 15)\nout\nerr",
+    "failed (exit 7, signal 0)\n",
+    "timed out (exit 124, signal 15)\n",
+  }, failures, "every unsuccessful child reaches the suite report")
+end
+
 if arg[1] then
   vim.o.columns, vim.o.lines = 140, 40
   vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
@@ -1728,10 +2358,8 @@ for _, name in ipairs(names) do
       script,
       name,
       vim.o.runtimepath,
-    }, { text = true })
-    :wait(10000)
-  if result.code ~= 0 then
-    failures[#failures + 1] = name .. "\n" .. result.stdout .. result.stderr
-  end
+    }, { text = true, timeout = 10000 })
+    :wait()
+  record_result(failures, name, result)
 end
 assert(#failures == 0, table.concat(failures, "\n"))

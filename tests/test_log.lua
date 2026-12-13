@@ -355,14 +355,31 @@ local function close_all_cancels_first_flush()
     local closed_lent = Log.new({ client = client, bufnr = lent, flush_ms = 0 })
     local closed_owned = Log.new({ client = client, flush_ms = 0 })
     local live = Log.new({ client = "survivor", bufnr = survivor, flush_ms = 0 })
+    local partial = {}
+    for _, prefix in ipairs({ "beg", "\228", "\27[", "\r" }) do
+      partial[#partial + 1] = {
+        prefix = prefix,
+        lent = Log.new({ client = client, bufnr = lent, flush_ms = 0 }),
+        owned = Log.new({ client = client, flush_ms = 0 }),
+      }
+    end
     local allocations, tick = 0, api.nvim_buf_get_changedtick(lent)
     local function append()
       closed_owned:append("unwanted scratch\n")
       closed_lent:append("unwanted write\n")
       live:append("visible output\n")
+      for _, item in ipairs(partial) do
+        item.lent:append(item.prefix)
+        item.owned:append(item.prefix)
+        assert(not item.owned.flush_pending and not item.owned.timer and not item.owned.state.bufnr)
+      end
     end
     local function close()
       devon.close_all({ client = client })
+      for _, item in ipairs(partial) do
+        item.lent:append("end\n")
+        item.owned:append("end\n")
+      end
     end
     patch(api, "nvim_create_buf", function(original)
       return function(...)
@@ -384,6 +401,13 @@ local function close_all_cancels_first_flush()
       expect_lines(live, { "visible output" })
       checkpoint()
     end)
+    for _, item in ipairs(partial) do
+      assert(
+        item.lent.state.destroyed and item.owned.state.destroyed,
+        "partial stream survived close"
+      )
+      assert(not item.owned.state.bufnr)
+    end
     expect({ "caller text" }, lines(lent), "closing before the first flush preserves caller text")
     expect(tick, api.nvim_buf_get_changedtick(lent), "the closed client performs zero writes")
     expect(0, allocations, "the first queued flush cannot allocate after client teardown")
@@ -394,6 +418,219 @@ local function close_all_cancels_first_flush()
     live:destroy()
     api.nvim_buf_delete(lent, { force = true })
     api.nvim_buf_delete(survivor, { force = true })
+  end
+end
+
+local function rejected_target_is_never_reused()
+  for _, allocated in ipairs({ false, true }) do
+    for _, immediate in ipairs({ false, true }) do
+      local old = Log.new({ client = "before", flush_ms = 0 })
+      local b = old:bufnr()
+      old:append("original\n")
+      expect_lines(old, { "original" })
+      old:detach()
+      local tick = api.nvim_buf_get_changedtick(b)
+      local log = Log.new({ client = "after", flush_ms = 0 })
+      local prior
+      if allocated then
+        prior = log:bufnr()
+        log:append("before\n")
+        expect_lines(log, { "before" })
+      end
+      local ok, err = pcall(log.attach, log, {
+        bufnr = b,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if immediate then
+            return dispose()
+          end
+          error("denied")
+        end,
+      })
+      assert(ok == immediate and (ok or tostring(err):find("denied", 1, true)))
+      assert(log.state.bufnr == prior, "rejected target was retained")
+      if allocated then
+        assert(buf.record(prior).writer_token == log.writer and log.writer)
+      end
+      log:append("after\n")
+      expect_lines(log, allocated and { "before", "after" } or { "after" })
+      assert(log:bufnr() ~= b and api.nvim_buf_get_changedtick(b) == tick)
+      devon.close_all({ client = "before" })
+      assert(not api.nvim_buf_is_valid(b))
+      log:destroy()
+    end
+  end
+end
+
+local function direct_scratch_attachment()
+  for _, detach in ipairs({ false, true }) do
+    local source = Log.new({ client = "producer" })
+    local b = source:bufnr()
+    source:detach()
+    local sink = Log.new({ client = "consumer" })
+    local first, second = window(b, 0), window(b, 6)
+    local function attach(w)
+      local ctx =
+        { pane = "output", generation = 1, bufnr = b, winid = w, attachment = "owned_display" }
+      sink:attach(ctx)
+      return ctx
+    end
+    local a, other = attach(first), attach(second)
+    sink:set_state("loading", "successor")
+    expect_lines(sink, { "... successor" })
+    devon.close_all({ client = "producer" })
+    sink:detach(a)
+    assert(api.nvim_win_is_valid(second) and api.nvim_buf_is_valid(b))
+    sink:set_state("error", "next")
+    expect_lines(sink, { "next" })
+    if detach then
+      sink:detach(other)
+      assert(not api.nvim_buf_is_valid(b))
+    end
+    devon.close_all({ client = "consumer" })
+    assert(not api.nvim_buf_is_valid(b))
+    sink:destroy()
+  end
+end
+
+local function aborted_display_adoption()
+  for _, route in ipairs({ "throw", "dispose", "partial", "later", "reader", "retry", "standalone" }) do
+    local source = Log.new({ client = "original" })
+    local b = source:bufnr()
+    source:detach()
+    local log = Log.new({ client = "new", bufnr = b, flush_ms = 0 })
+    local reader = { bufnr = b, attachment = "owned_display" }
+    if route == "partial" then
+      log:append("beg")
+    end
+    if route == "reader" then
+      log:attach(reader)
+    end
+    if route == "standalone" then
+      log:append("before\n")
+      expect_lines(log, { "before" })
+    end
+    local previous = buf.record(b).writer_token
+    local function abort()
+      local ok, err = pcall(log.attach, log, {
+        bufnr = b,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if route == "retry" then
+            devon.close_all({ client = "original" })
+          end
+          if route == "later" then
+            log:append("beg")
+          end
+          if route == "dispose" then
+            return dispose()
+          end
+          error("attachment veto")
+        end,
+      })
+      if route == "dispose" then
+        assert(ok, err)
+      else
+        assert(not ok and tostring(err):find("attachment veto", 1, true), tostring(err))
+      end
+    end
+    if route == "retry" then
+      patch(api, "nvim_buf_delete", function(original)
+        return function(target, ...)
+          if target == b then
+            error("delete veto")
+          end
+          return original(target, ...)
+        end
+      end, abort)
+      assert(api.nvim_buf_is_valid(b) and log.registry_id)
+    else
+      abort()
+    end
+    assert(rawequal(previous, buf.record(b).writer_token), route)
+    if route == "partial" or route == "later" then
+      assert(log.registry_id and not log.scratch)
+      log:append("end\n")
+      expect_lines(log, { "begend" })
+    end
+    devon.close_all({ client = "original" })
+    if route == "throw" or route == "dispose" then
+      assert(not api.nvim_buf_is_valid(b), route)
+      assert(not log.registry_id)
+    else
+      assert(api.nvim_buf_is_valid(b), route)
+    end
+    devon.close_all({ client = "new" })
+    assert(not api.nvim_buf_is_valid(b), route)
+    log:destroy()
+  end
+end
+
+local function close_before_first_paint()
+  for _, method in ipairs({ "clear", "set_state", "append" }) do
+    for _, ingress in ipairs({ "fast", "locked", "main" }) do
+      local b = caller_buffer({ "HOST" })
+      local lent =
+        Log.new({ client = "first", bufnr = b, attachment = "lent_display", flush_ms = 0 })
+      local owned = Log.new({ client = "first", flush_ms = 0 })
+      local live = Log.new({ client = "other", flush_ms = 0 })
+      local tick = api.nvim_buf_get_changedtick(b)
+      local function accept()
+        for _, log in ipairs({ lent, owned }) do
+          if method == "clear" then
+            log:clear()
+          elseif method == "append" then
+            log:append("beg")
+          else
+            log:set_state("loading", "abc")
+          end
+        end
+        live:append("beg")
+      end
+      local function close()
+        devon.close_all({ client = "first" })
+      end
+      if ingress == "fast" then
+        fast_event(function()
+          vim.schedule(close)
+          accept()
+        end)
+      elseif ingress == "locked" then
+        local host = caller_buffer({ "trigger" })
+        assert(api.nvim_buf_attach(host, false, {
+          on_lines = function()
+            accept()
+            return true
+          end,
+        }))
+        api.nvim_buf_set_lines(host, 0, -1, true, { "changed" })
+        close()
+        api.nvim_exec_autocmds("SafeState", {})
+        api.nvim_buf_delete(host, { force = true })
+      else
+        accept()
+        tick = api.nvim_buf_get_changedtick(b)
+        close()
+      end
+      checkpoint()
+      expect(tick, api.nvim_buf_get_changedtick(b), method .. " deferred paint " .. ingress)
+      owned:append("end\n")
+      lent:append("end\n")
+      live:append("end\n")
+      expect_lines(live, { "begend" })
+      if ingress ~= "main" then
+        expect({ "HOST" }, lines(b), method .. " " .. ingress)
+      end
+      expect(tick, api.nvim_buf_get_changedtick(b), "no late paint")
+      for _, log in ipairs({ lent, owned }) do
+        assert(
+          log.state.destroyed and not log.registry_id and not log.timer and not log.flush_pending
+        )
+      end
+      assert(not owned.scratch and not owned.state.bufnr)
+      live:destroy()
+      api.nvim_buf_delete(b, { force = true })
+    end
   end
 end
 
@@ -474,6 +711,198 @@ local function async_flush_waits_for_textlock()
       end
       api.nvim_buf_delete(host, { force = true })
       api.nvim_buf_delete(target, { force = true })
+    end
+  end
+end
+
+local function close_during_first_allocation()
+  local display = caller_buffer({ "borrowed" })
+  local other =
+    Log.new({ client = "B", bufnr = display, attachment = "lent_display", flush_ms = 0 })
+  other:append("other\n")
+  expect_lines(other, { "other" })
+  for _, scope in ipairs({ { client = "A" }, {} }) do
+    for _, mount in ipairs({ false, true }) do
+      for _, loading in ipairs({ false, true }) do
+        local host = caller_buffer({ "HOST" })
+        local winid = api.nvim_open_win(
+          host,
+          false,
+          { relative = "editor", row = 0, col = 0, width = 25, height = 5, border = "none" }
+        )
+        local log = Log.new({ client = "A", flush_ms = 0 })
+        if loading then
+          log:set_state("loading", "wait")
+        end
+        local allocated, clean, err
+        api.nvim_create_autocmd("BufNew", {
+          once = true,
+          callback = function(ev)
+            allocated = ev.buf
+            clean, err = pcall(devon.close_all, scope)
+          end,
+        })
+        local ok = pcall(function()
+          if mount then
+            log:mount(winid)
+          else
+            log:bufnr()
+          end
+        end)
+        assert(clean, err)
+        log:append("late\n")
+        checkpoint()
+        assert(not ok and log.state.destroyed, "client cleanup must abort the first allocation")
+        assert(not log.writer and not log.registry_id and not log.scratch and not log.state.bufnr)
+        assert(not api.nvim_buf_is_valid(allocated) and not buf.record(allocated))
+        expect(host, api.nvim_win_get_buf(winid), "host binding after interrupted allocation")
+        expect({ "HOST" }, lines(host), "interrupted mount leaves host content intact")
+        devon.close_all({ client = "A" })
+        expect_lines(other, { "other" })
+        api.nvim_win_close(winid, true)
+        api.nvim_buf_delete(host, { force = true })
+      end
+    end
+  end
+  other:destroy()
+  api.nvim_buf_delete(display, { force = true })
+  local retry = Log.new({ client = "A", flush_ms = 0 })
+  patch(buf, "create_scratch", function()
+    return function()
+      error("refused allocation")
+    end
+  end, function()
+    assert(not pcall(retry.bufnr, retry))
+    assert(not retry.registry_id and not retry.creating_scratch)
+    retry:set_state("loading", "waiting")
+    assert(not pcall(retry.bufnr, retry))
+    devon.close_all()
+    assert(not retry.state.destroyed, "failed creation did not leave an owned display")
+  end)
+  assert(api.nvim_buf_is_valid(retry:bufnr()))
+  retry:set_state("ready")
+  retry:append("retry\n")
+  expect_lines(retry, { "retry" })
+  devon.close_all({ client = "A" })
+end
+
+local function reentrant_log_creation()
+  for _, route in ipairs({ "close", "fast", "main", "flush" }) do
+    local log = Log.new({ flush_ms = 0, client = "creating" })
+    log:set_state("loading", "working")
+    local ok, err, created
+    api.nvim_create_autocmd("BufNew", {
+      once = true,
+      callback = function(ev)
+        created = ev.buf
+        if route == "close" then
+          ok, err = pcall(devon.close_all, { client = "creating" })
+          return
+        end
+        ok, err = pcall(log.set_state, log, "error", "retry")
+      end,
+    })
+    local function publish()
+      log:append("done\n")
+      if route ~= "flush" then
+        log:set_state("ready")
+      end
+    end
+    if route == "fast" then
+      fast_event(publish)
+    else
+      publish()
+    end
+    checkpoint()
+    assert(ok, err)
+    if route == "close" then
+      assert(log.state.destroyed and not log.scratch and not log.state.bufnr)
+      assert(not api.nvim_buf_is_valid(created))
+    else
+      expect({ "retry" }, lines(assert(log.state.bufnr)), "newest state while allocating")
+      log:set_state("ready")
+      expect_lines(log, { "done" })
+    end
+    log:destroy()
+  end
+end
+
+local function ready_from_fast_event()
+  for _, lent in ipairs({ true, false }) do
+    for _, route in ipairs({ "fast", "main", "timer", "close", "locked" }) do
+      local b = lent and caller_buffer({ "HOST" }) or nil
+      local function observers()
+        return #api.nvim_get_autocmds({ event = "SafeState" })
+      end
+      local before = observers()
+      local log =
+        Log.new({ client = "ready", bufnr = b, flush_ms = route == "timer" and 5000 or 0 })
+      log:set_state("loading", "working")
+      local tick = b and api.nvim_buf_get_changedtick(b)
+      if route == "timer" then
+        log:append("first\n")
+        checkpoint()
+        assert(log.timer)
+      end
+      local function publish()
+        if route == "close" then
+          vim.schedule(function()
+            devon.close_all({ client = "ready" })
+          end)
+        end
+        if route ~= "locked" then
+          log:append("done\n")
+        end
+        log:set_state("ready")
+      end
+      if route == "main" then
+        publish()
+      elseif route == "locked" then
+        local host = caller_buffer({ "before" })
+        local ok, err
+        assert(api.nvim_buf_attach(host, false, {
+          on_lines = function()
+            ok, err = xpcall(function()
+              log:append("done\n")
+              checkpoint()
+              fast_event(publish)
+              checkpoint()
+              expect(b, log.state.bufnr, "no locked allocation")
+              if b then
+                expect(tick, api.nvim_buf_get_changedtick(b), "no locked paint")
+              end
+            end, debug.traceback)
+            return true
+          end,
+        }))
+        api.nvim_buf_set_lines(host, 0, -1, true, { "after" })
+        assert(ok, err)
+        api.nvim_exec_autocmds("SafeState", {})
+        checkpoint()
+        expect({ "done" }, lines(assert(log.state.bufnr)), "ready after textlock")
+        api.nvim_buf_delete(host, { force = true })
+      else
+        fast_event(publish)
+      end
+      checkpoint()
+      if route == "close" then
+        expect(nil, log.scratch, "no late scratch")
+        if b then
+          expect(tick, api.nvim_buf_get_changedtick(b), "no late write")
+        end
+      elseif route ~= "locked" then
+        expect(
+          route == "timer" and { "first", "done" } or { "done" },
+          lines(assert(log.state.bufnr)),
+          route
+        )
+        expect(nil, log.timer, "no pending timer")
+      end
+      log:destroy()
+      expect(before, observers(), "no orphaned safe-state observer " .. route)
+      if b then
+        api.nvim_buf_delete(b, { force = true })
+      end
     end
   end
 end
@@ -564,6 +993,544 @@ local function independent_readers()
   api.nvim_win_close(reader, true)
   api.nvim_win_close(tail, true)
   log:destroy()
+end
+
+local function mixed_readers()
+  local saved = vim.o.ambiwidth
+  vim.o.ambiwidth = "double"
+  local function run(route, mode, extra, raw_first, late, failure)
+    local display
+    if mode == "lent_display" then
+      display = caller_buffer({ "host" })
+    elseif mode == "owned_display" then
+      display = buf.create_scratch()
+    end
+    local opts = { bufnr = display, attachment = mode, icons = "unicode", flush_ms = 0 }
+    local log = Log.new(opts)
+    if not late then
+      log:set_state("loading", "abcdefgh")
+    end
+    local narrow
+    if late == "mount-first" then
+      narrow = window(0, 5)
+      api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+      log:mount(narrow)
+    end
+    local b = log:bufnr()
+    checkpoint()
+    local token
+    if not late then
+      token = assert(buf.record(b).writer_token, "standalone log already owns the writer")
+    end
+    local wide = window(b, 0)
+    narrow = narrow or window((failure == "redirect" or failure == "pin") and 0 or b, 5)
+    api.nvim_win_set_config(wide, { width = 18, height = 3 })
+    api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+    local diverted
+    if failure then
+      local ok, err
+      if failure == "redirect" then
+        diverted = caller_buffer({ "redirected" })
+        api.nvim_create_autocmd("BufWinEnter", {
+          buffer = b,
+          once = true,
+          callback = function()
+            api.nvim_win_set_buf(narrow, diverted)
+          end,
+        })
+        ok, err = pcall(log.mount, log, narrow)
+        assert(api.nvim_win_get_buf(narrow) == diverted and api.nvim_win_get_buf(wide) == b)
+      elseif failure == "registration" then
+        ok, err = pcall(log.attach, log, {
+          bufnr = b,
+          winid = narrow,
+          on_dispose = function()
+            error("reader registration veto", 0)
+          end,
+        })
+      else
+        vim.wo[narrow].winfixbuf = true
+        ok, err = pcall(log.mount, log, narrow)
+        assert(api.nvim_win_get_buf(narrow) ~= b)
+        vim.wo[narrow].winfixbuf = false
+      end
+      local reason = ({
+        redirect = "raw log mount lost its window",
+        registration = "reader registration veto",
+        pin = "winfixbuf",
+      })[failure]
+      assert(not ok and tostring(err):find(reason, 1, true), tostring(err))
+      local record = buf.record(b)
+      assert(
+        not (record and record.writer_token),
+        "failed first mount released its provisional writer"
+      )
+    end
+    local panel, dispose
+    if extra == "layout" then
+      panel = devon.layout.new({
+        client = "pane",
+        panes = { { name = "p", bufnr = b, attachment = mode or "owned_display", widget = log } },
+      })
+      assert(panel:open())
+      dispose = function()
+        panel:close()
+      end
+    elseif extra == "context" then
+      local w, life = window(b, 10), devon.guard.token()
+      api.nvim_win_set_config(w, { width = 12, height = 3 })
+      log:attach({
+        pane = "p",
+        bufnr = b,
+        winid = w,
+        generation = 1,
+        attachment = mode or "owned_display",
+        on_dispose = function(callback)
+          return life:on_cancel(callback)
+        end,
+      })
+      dispose = function()
+        life:cancel()
+        api.nvim_win_close(w, true)
+      end
+    end
+    if route == "retry" then
+      patch(buf, "_watch_raw_window", function()
+        return function()
+          error("refuse watch")
+        end
+      end, function()
+        local ok, err = pcall(log.mount, log, narrow)
+        assert(not ok and tostring(err):find("refuse watch", 1, true))
+      end)
+      assert(
+        rawequal(token, buf.record(b).writer_token),
+        "rollback preserves the standalone writer"
+      )
+    elseif route == "mounted" then
+      log:mount(wide)
+    end
+    if route ~= "direct" and late ~= "mount-first" then
+      log:mount(narrow)
+    end
+    if late then
+      token = assert(buf.record(b).writer_token, "mount acquired the writer")
+      log:set_state("loading", "abcdefgh")
+    end
+    local function check(text)
+      api.nvim_exec_autocmds("SafeState", {})
+      checkpoint()
+      expect(
+        { text },
+        lines(b),
+        table.concat(
+          { mode or "automatic", route, failure or extra or "raw", raw_first and "last" or "first" },
+          " "
+        )
+      )
+    end
+    check("... abc>")
+    assert(rawequal(token, buf.record(b).writer_token), "mount shares the standalone writer")
+    local successor, replacement
+    if route == "last" then
+      api.nvim_win_close(wide, true)
+    elseif route == "expired" then
+      buf.detach(b, token)
+    elseif route == "revoked" then
+      buf.detach(b, token)
+      successor = Log.new(opts)
+      successor:set_state("loading", "new")
+      replacement = assert(buf.record(b).writer_token)
+      assert(not rawequal(replacement, token))
+    elseif route == "hidden" then
+      api.nvim_win_set_config(wide, { hide = true })
+    end
+    if dispose and not raw_first then
+      dispose()
+    end
+    if route == "replace" then
+      api.nvim_win_set_buf(narrow, caller_buffer({ "host" }))
+    elseif route == "detach" then
+      log:detach()
+    else
+      api.nvim_win_close(narrow, true)
+    end
+    if route == "handoff" then
+      successor = Log.new({ icons = "unicode", flush_ms = 0 })
+      panel:pane("p"):mount(successor)
+      successor:set_state("loading", "new")
+      replacement = assert(buf.record(b).writer_token)
+      assert(not rawequal(replacement, token))
+    elseif dispose and raw_first then
+      dispose()
+    end
+    if route == "hidden" then
+      checkpoint()
+      api.nvim_win_set_config(wide, { hide = false })
+    end
+    if route == "revoked" or route == "handoff" then
+      check("... new")
+    elseif route == "detach" or route == "last" or route == "expired" then
+      checkpoint()
+      local record = buf.record(b)
+      assert(not (record and record.writer_token), "the last mount releases its grant")
+    else
+      check("... abcdefgh")
+      assert(rawequal(token, buf.record(b).writer_token), "keep the original writer")
+      log:set_state("loading", "ABCDEFGH")
+      check("... ABCDEFGH")
+      log:detach()
+    end
+    local tick = api.nvim_buf_get_changedtick(b)
+    log:set_state("loading", "late")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(b), "no writes after losing the grant")
+    log:destroy()
+    if successor then
+      assert(rawequal(replacement, buf.record(b).writer_token))
+      successor:destroy()
+    end
+    if panel then
+      panel:destroy()
+    end
+    if route == "replace" then
+      expect({ "host" }, lines(api.nvim_win_get_buf(narrow)), "preserve replacement buffer")
+    end
+    for _, id in ipairs({ wide, narrow }) do
+      if api.nvim_win_is_valid(id) then
+        api.nvim_win_close(id, true)
+      end
+    end
+    if display then
+      assert(api.nvim_buf_is_valid(display), "the caller retains the display")
+      api.nvim_buf_delete(display, { force = true })
+    end
+    if diverted then
+      api.nvim_buf_delete(diverted, { force = true })
+    end
+  end
+  for _, route in ipairs({ "close", "replace", "direct", "mounted", "detach", "hidden", "last" }) do
+    run(route)
+    run(route, "lent_display")
+    run(route, "owned_display")
+  end
+  for _, route in ipairs({ "revoked", "expired", "retry" }) do
+    run(route, "lent_display")
+    run(route, "owned_display")
+  end
+  for _, extra in ipairs({ "layout", "context" }) do
+    for _, raw_first in ipairs({ false, true }) do
+      run("close", nil, extra, raw_first)
+      run("close", "lent_display", extra, raw_first)
+      run("close", "owned_display", extra, raw_first)
+    end
+    for _, route in ipairs({ "expired", "revoked", "detach", "last" }) do
+      run(route, "lent_display", extra, true)
+    end
+  end
+  run("handoff", "lent_display", "layout", true)
+  for _, mode in ipairs({ false, "lent_display", "owned_display" }) do
+    for _, route in ipairs({ "close", "replace", "last", "detach" }) do
+      run(route, mode or nil, nil, false, true)
+      run(route, mode or nil, nil, false, "mount-first")
+    end
+    run("close", mode or nil, "layout", true, true)
+    if mode then
+      run("expired", mode, nil, false, true)
+      run("revoked", mode, nil, false, true)
+      run("expired", mode, nil, false, "mount-first")
+      run("revoked", mode, nil, false, "mount-first")
+    end
+  end
+  run("handoff", "lent_display", "layout", true, true)
+  local function failed_with_revoked_writer(mode, route, stage)
+    local target = mode == "lent_display" and caller_buffer({ "original" }) or buf.create_scratch()
+    local log = Log.new({ bufnr = target, attachment = mode, flush_ms = 0 })
+    local wide, narrow = window(log:bufnr(), 0), window(route == "attach" and target or 0, 5)
+    local replacement, grant = caller_buffer({ "redirected" }), nil
+    local label = table.concat({ mode, route, stage }, " ")
+    local revoked_before = stage == "before" or stage == "prior-successor"
+    if revoked_before then
+      log:set_state("loading", "start")
+      buf.detach(target, assert(buf.record(target).writer_token))
+      if stage == "prior-successor" then
+        local other = Log.new({ bufnr = target, attachment = mode, flush_ms = 0 })
+        other:set_state("loading", "next")
+        assert(
+          lines(target)[1]:find("next", 1, true),
+          "successor painted before the failed attempt"
+        )
+        other:destroy()
+      end
+    end
+    local function revoke_provisional()
+      if not revoked_before then
+        buf.detach(target, assert(buf.record(target).writer_token))
+        if stage == "during-successor" then
+          grant = buf.attach(target, mode, { ns = api.nvim_create_namespace("") })
+        end
+      end
+    end
+    local ok, err
+    if route == "mount" then
+      api.nvim_create_autocmd("BufWinEnter", {
+        buffer = target,
+        once = true,
+        callback = function()
+          revoke_provisional()
+          api.nvim_win_set_buf(narrow, replacement)
+        end,
+      })
+      ok, err = pcall(log.mount, log, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == replacement)
+    else
+      ok, err = pcall(log.attach, log, {
+        bufnr = target,
+        winid = narrow,
+        on_dispose = function()
+          revoke_provisional()
+          error("registration veto", 0)
+        end,
+      })
+      assert(not ok and tostring(err):find("registration veto", 1, true), tostring(err))
+      assert(api.nvim_win_get_buf(narrow) == target)
+    end
+    assert(api.nvim_win_get_buf(wide) == target)
+    local tick = api.nvim_buf_get_changedtick(target)
+    local record = buf.record(target)
+    assert(rawequal(grant, record and record.writer_token), label .. " revived a revoked writer")
+    log:set_state("loading", "late")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(target), label .. " cannot renew a revoked grant")
+    if grant then
+      assert(rawequal(grant, buf.record(target).writer_token), "preserve the successor on rollback")
+      buf.detach(target, grant)
+    end
+    log:set_state("loading", "later")
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(target), label .. " cannot reclaim a departed grant")
+    if stage == "prior-successor" then
+      assert(lines(target)[1]:find("next", 1, true), label .. " changed the successor's text")
+    end
+    record = buf.record(target)
+    assert(not (record and record.writer_token))
+    log:destroy()
+    api.nvim_win_close(wide, true)
+    api.nvim_win_close(narrow, true)
+    api.nvim_buf_delete(target, { force = true })
+    api.nvim_buf_delete(replacement, { force = true })
+  end
+  local function detach_during_claim(mode, route, written, keep)
+    local target = mode == "lent_display" and caller_buffer({ "original" }) or buf.create_scratch()
+    local opts = { bufnr = target, attachment = mode, flush_ms = 0 }
+    local log, successor = Log.new(opts), Log.new(opts)
+    local wide, narrow = window(log:bufnr(), 0), window(route == "attach" and target or 0, 5)
+    api.nvim_win_set_config(wide, { width = 18, height = 3 })
+    api.nvim_win_set_config(narrow, { width = 8, height = 3 })
+    if written then
+      log:set_state("loading", "start")
+    end
+    local tick, grant
+    local function handoff()
+      log:detach()
+      successor:set_state("loading", "next")
+      if keep then
+        grant = assert(buf.record(target).writer_token)
+      else
+        successor:destroy()
+      end
+      assert(lines(target)[1]:find("next", 1, true), "successor painted")
+      tick = api.nvim_buf_get_changedtick(target)
+    end
+    if route == "mount" then
+      api.nvim_create_autocmd("BufWinEnter", { buffer = target, once = true, callback = handoff })
+      local ok, err = pcall(log.mount, log, narrow)
+      assert(not ok and tostring(err):find("raw log mount lost its window", 1, true), tostring(err))
+    elseif route == "attach" then
+      local ok, err = pcall(log.attach, log, {
+        bufnr = target,
+        winid = narrow,
+        on_dispose = function()
+          handoff()
+          error("registration veto", 0)
+        end,
+      })
+      assert(not ok and tostring(err):find("registration veto", 1, true), tostring(err))
+    else
+      handoff()
+    end
+    assert(tick, "handoff completed")
+    local function unchanged()
+      local record = buf.record(target)
+      assert(rawequal(grant, record and record.writer_token), "detach must survive rollback")
+      expect(tick, api.nvim_buf_get_changedtick(target), "detached log cannot repaint")
+      assert(lines(target)[1]:find("next", 1, true), "successor text retained")
+    end
+    unchanged()
+    log:set_state("loading", "late")
+    checkpoint()
+    unchanged()
+    if keep then
+      successor:destroy()
+      grant = nil
+      log:set_state("loading", "later")
+      checkpoint()
+      unchanged()
+    end
+    log:destroy()
+    api.nvim_win_close(wide, true)
+    api.nvim_win_close(narrow, true)
+    api.nvim_buf_delete(target, { force = true })
+  end
+  for _, mode in ipairs({ "lent_display", "owned_display" }) do
+    for _, route in ipairs({ "detach", "mount", "attach" }) do
+      for _, written in ipairs({ false, true }) do
+        detach_during_claim(mode, route, written, false)
+        detach_during_claim(mode, route, written, true)
+      end
+    end
+    for _, failure in ipairs({ "redirect", "registration", "pin" }) do
+      for _, route in ipairs({ "close", "last", "expired", "revoked" }) do
+        run(route, mode, nil, false, true, failure)
+      end
+    end
+    for _, route in ipairs({ "mount", "attach" }) do
+      for _, stage in ipairs({ "before", "prior-successor", "during", "during-successor" }) do
+        failed_with_revoked_writer(mode, route, stage)
+      end
+    end
+  end
+  vim.o.ambiwidth = saved
+end
+
+local function overlay_widths()
+  local before = api.nvim_get_autocmds({ event = { "OptionSet", "SafeState" } })
+  for _, mounted in ipairs({ false, true }) do
+    local log = Log.new({ flush_ms = 0, max_lines = 12, icons = { loading = "" } })
+    for row = 1, 12 do
+      log:append(("line %02d\n"):format(row))
+    end
+    local bufnr = log:bufnr()
+    wait_for(function()
+      return api.nvim_buf_line_count(bufnr) == 12
+    end, "initial log")
+    local reader, tail = window(bufnr, 0), window(bufnr, 6)
+    for _, id in ipairs({ reader, tail }) do
+      api.nvim_win_set_config(id, { width = 8 })
+      if mounted then
+        log:mount(id)
+      end
+    end
+    checkpoint()
+    move(reader, 7, 6, 2)
+    move(tail, 12, 9, 2)
+    local dots = ("·"):rep(8)
+    local function check(expected)
+      api.nvim_exec_autocmds("SafeState", {})
+      checkpoint()
+      expect({ expected }, lines(bufnr), "refit current overlay")
+    end
+    for _, kind in ipairs({ "loading", "empty", "error" }) do
+      log:set_state(kind, dots)
+      check(dots)
+      vim.wo[reader].number = true
+      check("···>")
+      for _, gutter in ipairs({ 7, 8, 9, 7 }) do
+        vim.wo[reader].numberwidth = gutter
+        local expected = gutter == 7 and ">" or dots
+        check(expected)
+        expect(gutter, fn.getwininfo(reader)[1].textoff, "keep host gutter")
+        expect(gutter == 7, fn.screenpos(reader, 1, 1).col > 0, "reader visibility")
+        local unchanged = api.nvim_buf_get_changedtick(bufnr)
+        check(expected)
+        expect(unchanged, api.nvim_buf_get_changedtick(bufnr), "same gutter does not write")
+      end
+      vim.wo[reader].number = false
+      vim.wo[reader].numberwidth = 4
+      check(dots)
+      vim.o.ambiwidth = "double"
+      devon.theme.resolve_icons("nerd")
+      local diagnostics = devon.theme.diagnostics()
+      check("···>")
+      expect(diagnostics, devon.theme.diagnostics(), "overlay measurement is read-only")
+      local tick = api.nvim_buf_get_changedtick(bufnr)
+      check("···>")
+      expect(tick, api.nvim_buf_get_changedtick(bufnr), "no unchanged writes")
+      vim.o.ambiwidth = "single"
+      check(dots)
+      fn.setcellwidths({ { 183, 183, 2 } })
+      check("···>")
+      fn.setcellwidths({})
+      check(dots)
+      api.nvim_win_set_config(tail, { hide = true, width = 4 })
+      log:set_state(kind, "abcdefgh")
+      check("abcdefgh")
+      api.nvim_win_set_config(tail, { hide = false })
+      check("abc>")
+      api.nvim_win_set_config(tail, { hide = true })
+      check("abcdefgh")
+      api.nvim_win_set_config(tail, { hide = false, width = 3 })
+      check("ab>")
+      api.nvim_win_set_config(tail, { width = 8 })
+      check("abcdefgh")
+      local narrow = window(bufnr, 12)
+      api.nvim_win_set_config(narrow, { width = 4 })
+      if mounted then
+        log:mount(narrow)
+      end
+      check("abc>")
+      api.nvim_win_close(narrow, true)
+      check("abcdefgh")
+    end
+    local origin = api.nvim_get_current_tabpage()
+    vim.cmd.tabnew()
+    local other = api.nvim_get_current_tabpage()
+    local narrow = window(bufnr, 0)
+    api.nvim_win_set_config(narrow, { width = 4 })
+    if mounted then
+      log:mount(narrow)
+    end
+    check("abc>")
+    api.nvim_set_current_tabpage(origin)
+    check("abcdefgh")
+    api.nvim_set_current_tabpage(other)
+    check("abc>")
+    vim.cmd.tabclose()
+    check("abcdefgh")
+    log:append("line 13\n")
+    log:set_state("ready")
+    expect("line 13", lines(bufnr)[12], "preserve real records")
+    expect({ 6, 2 }, api.nvim_win_get_cursor(reader), "reader keeps the same logical row")
+    expect(5, view(reader).topline, "preserve scroll offset")
+    expect({ 12, 0 }, api.nvim_win_get_cursor(tail), "tail keeps following")
+    log:set_state("error", dots)
+    vim.o.ambiwidth = "double"
+    api.nvim_exec_autocmds("SafeState", {})
+    log:detach()
+    local tick = api.nvim_buf_get_changedtick(bufnr)
+    vim.o.ambiwidth = "single"
+    checkpoint()
+    expect(tick, api.nvim_buf_get_changedtick(bufnr), "no late writes on detach")
+    log:destroy()
+    for _, id in ipairs({ reader, tail }) do
+      if api.nvim_win_is_valid(id) then
+        api.nvim_win_close(id, true)
+      end
+    end
+  end
+  local log = Log.new()
+  log:set_state("error", "late")
+  local bufnr = log:bufnr()
+  log:detach()
+  checkpoint()
+  expect({ "" }, lines(bufnr), "detach before the first overlay paint")
+  log:destroy()
+  expect(
+    before,
+    api.nvim_get_autocmds({ event = { "OptionSet", "SafeState" } }),
+    "release width observers"
+  )
 end
 
 local function lent_readers()
@@ -839,6 +1806,204 @@ local function borrowed_mount_refusal()
   api.nvim_buf_delete(bufnr, { force = true })
 end
 
+local function raw_restore_after_unlock()
+  local host = caller_buffer({ "host" })
+  local w = window(host, 0)
+  local log = Log.new({ client = "locked" })
+  log:mount(w)
+  local b = api.nvim_win_get_buf(w)
+  vim.wo[w].winfixbuf = true
+  assert(not pcall(log.destroy, log))
+  assert(api.nvim_win_is_valid(w) and vim.wo[w].winfixbuf)
+  vim.wo[w].winfixbuf = false
+  devon.close_all({ client = "locked" })
+  assert(api.nvim_win_get_buf(w) == host and not api.nvim_buf_is_valid(b))
+  api.nvim_win_close(w, true)
+end
+
+local function log_during_naming()
+  for _, event in ipairs({ "BufNew", "BufFilePost" }) do
+    for _, cancel in ipairs({ false, true }) do
+      local host = caller_buffer({ "host" })
+      local w = window(host, 0)
+      api.nvim_win_set_config(w, { width = 25, height = 5 })
+      local log = Log.new({ client = "A", flush_ms = 0 })
+      local b, other, id
+      api.nvim_create_autocmd(event, {
+        once = true,
+        callback = function(ev)
+          b = ev.buf
+          other = devon.win.new(
+            "float",
+            { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+          )
+          id = assert(other:open())
+          if cancel then
+            devon.close_all({ client = "A" })
+          end
+        end,
+      })
+      local ok, err = pcall(log.mount, log, w)
+      assert(ok == not cancel, tostring(err))
+      if ok then
+        assert(api.nvim_win_get_buf(w) == b)
+        log:append("shared\n")
+        expect_lines(log, { "shared" })
+      end
+      devon.close_all({ client = "A" })
+      assert(api.nvim_win_get_buf(w) == host and api.nvim_win_is_valid(id))
+      assert(api.nvim_win_get_buf(id) == b and not buf.record(b).writer_token)
+      other:close()
+      assert(other:open())
+      devon.close_all({ client = "B" })
+      assert(not api.nvim_buf_is_valid(b))
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(host, { force = true })
+    end
+  end
+end
+
+local function writer_during_allocation(nested)
+  local host = caller_buffer({ "host" })
+  local w = window(host, 0)
+  local creator = Log.new({ client = "A" })
+  local attempted, err
+  api.nvim_create_autocmd("BufNew", {
+    once = true,
+    nested = nested,
+    callback = function(ev)
+      -- The buffer does not yet have an owner. It must not be accepted
+      -- as a caller-lent display and wiped by the creator's rollback.
+      local function mount()
+        attempted, err = pcall(function()
+          local b = Log.new({ client = "B", bufnr = ev.buf, flush_ms = 0 })
+          b:mount(w)
+          b:set_state("loading", "accepted")
+        end)
+      end
+      if nested then
+        api.nvim_create_autocmd("User", { once = true, pattern = "EarlyWriter", callback = mount })
+        api.nvim_exec_autocmds("User", { pattern = "EarlyWriter" })
+        -- A nested allocation already returned to its own caller.
+        local independent = Log.new({ client = "C", flush_ms = 0 })
+        independent:append("other\n")
+        expect_lines(independent, { "other" })
+        independent:destroy()
+      else
+        mount()
+      end
+    end,
+  })
+  local ok, b = pcall(creator.bufnr, creator)
+  assert(attempted == false and tostring(err):find("allocation", 1, true), tostring(err))
+  assert(ok and api.nvim_win_get_buf(w) == host, tostring(b))
+  expect({ "host" }, lines(host))
+  devon.close_all({ client = "A" })
+  assert(not api.nvim_buf_is_valid(b))
+  api.nvim_win_close(w, true)
+  api.nvim_buf_delete(host, { force = true })
+end
+
+local function log_during_filetype()
+  for _, kind in ipairs({ "layout", "float", "split" }) do
+    local host = api.nvim_get_current_buf()
+    local w = window(host, 0)
+    local b, log
+    api.nvim_create_autocmd("FileType", {
+      pattern = "devoncase",
+      once = true,
+      callback = function(ev)
+        b = ev.buf
+        log = Log.new({ client = "B", bufnr = b, attachment = "owned_display", flush_ms = 0 })
+        log:mount(w)
+        log:append("successor\n")
+      end,
+    })
+    if kind == "layout" then
+      devon.layout.new({ client = "A", panes = { { name = "output", filetype = "devoncase" } } })
+    else
+      devon.win.new(kind, { client = "A", enter = false, filetype = "devoncase" })
+    end
+    assert(api.nvim_win_get_buf(w) == b)
+    expect_lines(log, { "successor" })
+    local token = assert(buf.record(b).writer_token)
+    devon.close_all({ client = "A" })
+    assert(api.nvim_win_get_buf(w) == b and rawequal(buf.record(b).writer_token, token))
+    log:append("still here\n")
+    expect_lines(log, { "successor", "still here" })
+    devon.close_all({ client = "B" })
+    assert(not api.nvim_buf_is_valid(b) and api.nvim_win_get_buf(w) == host)
+    api.nvim_win_close(w, true)
+  end
+end
+
+local function window_scratch_successor()
+  for _, kind in ipairs({ "layout", "float", "split" }) do
+    local creator
+    if kind == "layout" then
+      creator = devon.layout.new({
+        client = "creator",
+        panes = { { name = "output", widget = Log.new({ client = "creator" }) } },
+      })
+    else
+      creator = devon.win.new(kind, { client = "creator", enter = false })
+    end
+    assert(creator:open())
+    local b = kind == "layout" and creator:pane("output"):bufnr() or creator:bufnr()
+    creator:close()
+    local original = api.nvim_get_current_buf()
+    local w = window(original, 0)
+    api.nvim_win_set_width(w, 25)
+    local log = Log.new({ client = "successor", bufnr = b, flush_ms = 0 })
+    log:mount(w)
+    log:append("successor\n")
+    expect_lines(log, { "successor" })
+    local writer = assert(buf.record(b).writer_token)
+    devon.close_all({ client = "creator" })
+    devon.close_all({ client = "creator" })
+    assert(api.nvim_buf_is_valid(b) and api.nvim_win_is_valid(w), kind)
+    assert(api.nvim_win_get_buf(w) == b and rawequal(buf.record(b).writer_token, writer))
+    log:append("later\n")
+    expect_lines(log, { "successor", "later" })
+    devon.close_all({ client = "successor" })
+    assert(not api.nvim_buf_is_valid(b) and api.nvim_win_get_buf(w) == original)
+    api.nvim_win_close(w, true)
+  end
+end
+
+local function shared_scratch_lifetime()
+  for _, first in ipairs({ "creator", "successor" }) do
+    local log = Log.new({ client = "creator", flush_ms = 0 })
+    log:append("old\n")
+    expect_lines(log, { "old" })
+    local b = log:bufnr()
+    log:detach()
+    local original = api.nvim_get_current_buf()
+    local w = window(original, 0)
+    local next_log = Log.new({ client = "successor", bufnr = b, flush_ms = 0 })
+    next_log:mount(w)
+    next_log:append("new\n")
+    expect_lines(next_log, { "new" })
+    local token = assert(buf.record(b).writer_token)
+    devon.close_all({ client = first })
+    assert(
+      api.nvim_win_is_valid(w) and api.nvim_buf_is_valid(b),
+      "other client retains its scratch"
+    )
+    if first == "creator" then
+      log:destroy()
+      assert(rawequal(token, buf.record(b).writer_token))
+      expect(b, api.nvim_win_get_buf(w), "successor still visible")
+      next_log:append("later\n")
+      expect_lines(next_log, { "new", "later" })
+    end
+    devon.close_all({ client = first == "creator" and "successor" or "creator" })
+    expect(original, api.nvim_win_get_buf(w), "restore window before releasing last scratch owner")
+    assert(not api.nvim_buf_is_valid(b))
+    api.nvim_win_close(w, true)
+  end
+end
+
 local function pane_and_raw_window_lifecycle()
   local layout = devon.layout.new({ panes = { { name = "log" } } })
   local pane = layout:pane("log")
@@ -1065,6 +2230,9 @@ local function one_shot_and_late_append()
   end)
 end
 
+local lifecycle = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua")
+lifecycle.reused_display("log", false)
+lifecycle.reused_display("log", true)
 streaming_and_owned_undo()
 osc_termination()
 osc_interruption()
@@ -1072,16 +2240,32 @@ csi_embedded_controls()
 queue_and_partial_caps()
 first_append_in_fast_event()
 close_all_cancels_first_flush()
+close_before_first_paint()
+aborted_display_adoption()
+direct_scratch_attachment()
+rejected_target_is_never_reused()
 async_flush_waits_for_textlock()
+ready_from_fast_event()
+close_during_first_allocation()
+reentrant_log_creation()
 deferred_log_paint_respects_textlock()
 clear_resets_parser_and_preserves_overlay()
 independent_readers()
+mixed_readers()
+overlay_widths()
 lent_readers()
 first_lent_projection()
 first_lent_projection_with_queue_evictions()
 first_lent_projection_after_multiple_flushes()
 lent_undo()
 borrowed_mount_refusal()
+raw_restore_after_unlock()
+writer_during_allocation(false)
+writer_during_allocation(true)
+log_during_naming()
+log_during_filetype()
+window_scratch_successor()
+shared_scratch_lifetime()
 pane_and_raw_window_lifecycle()
 raw_log_releases_closed_windows_without_winclosed()
 one_shot_and_late_append()

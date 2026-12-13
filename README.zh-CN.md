@@ -104,6 +104,8 @@ local modal = devon.popup.new({
 
 **进度与会话。** 两个客户端应使用不同的进程级键，如 `alpha:build` 和 `beta:build`。即使 `source` 不同，同键也会替换旧任务。第 1 级保留按最近更新排序的独立快照，仅让完整业务键和代次都匹配的终态过期。普通状态栏表达式直接返回 `devon.status()`。拼接格式串时用 `devon.status({ escape_statusline = true })` 转义一次，确保 `50%` 正确显示。保存会话前，宿主在主循环中为每个待清理的客户端调用 `devon.close_all({ client = "alpha" })`，处理清理错误后再决定是否保存。关闭窗口后，进度仍留在当前进程中。
 
+**提示框草稿。** 提示框关闭时会销毁临时缓冲区。其他窗口不能通过 Devon 绑定该缓冲区。需要保留文本时，请在 `on_change` 或 `done` 回调中保存它。
+
 <a name="readme-architecture"></a>
 
 ## 分层架构

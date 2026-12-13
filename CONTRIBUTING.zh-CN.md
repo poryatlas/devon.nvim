@@ -114,6 +114,8 @@ fix(prompt): dispatch on_change outside textlock
 
 基点、试跑、候选和交付各用独立的干净检出。设置 `DEVON_PHASE=B`，从预先记录的完整提交号设置 `DEVON_EXPECTED_SHA`，将 `DEVON_NVIM_ROOT` 指向发行包解压目录的父目录。验收前后核对提交号和完整工作树状态，包括未跟踪的文件。在指南的隔离环境中用 `NVIM_BIN` 指定当前版本。三版各五项，共 15 行。复查阶段 A 的五版历史记录时使用 `DEVON_PHASE=A`，共 24 行。
 
+复核共享输入时，在两个窗口中分别测试留在原窗和切入另一窗，并对照同批与分批输入。复核资源清理时，交换客户端释放顺序，验证失败重试后仍保留原正文、视口和写入权。
+
 | 验证层级 | 每版命令与证据 |
 | --- | --- |
 | 离线无头与附着界面 | 运行 `sh tests/run.sh`（9/9，`--headless -u NONE -i NONE --noplugin`），包含新增回归与普通附着界面的输入。检查加载、查询、格式化和状态读取的纯度，惰性高亮与 ColorScheme 注册，三种迟到主题覆盖，渲染开销、标记、独立视口、乱序卸载、缩放、文本锁、模态事件、有界日志、字面百分号及健康报告。三个固定样本都须另跑 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua`，验证附着 `ui2` 与 `cmdheight = 0`。 |
