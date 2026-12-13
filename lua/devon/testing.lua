@@ -200,11 +200,12 @@ end
 -- from a same-tab call. Only the caller's real tab resolves that ambiguity.
 -- Observe the return before its first API read, including on a thrown error.
 local function reload_after_call(thread)
-  local borrowed = require("devon.style")._win_call_thread
+  local call_depth = require("devon.style")._win_call_thread
   local hook, mask, count = debug.gethook()
   if hook and type(hook) ~= "function" then
     return -- Never replace an external debugger's native hook.
   end
+  local depth
   debug.sethook(function(event, line)
     -- A new win_call can itself be the next API call. Ignore the hook
     -- and, on entry, the callee whose body has not yet begun. An uncaught
@@ -212,17 +213,54 @@ local function reload_after_call(thread)
     if
       (coroutine.running() == thread or (thread and coroutine.status(thread) == "dead"))
       and not vim.in_fast_event()
-      and not borrowed(event == "call" and 2 or 1)
     then
-      debug.sethook(hook, mask, count)
-      -- The host may have selected a different height after with_size
-      -- returned. Load the page itself, never the helper's earlier snapshot.
-      reload_page(api.nvim_get_current_tabpage(), api.nvim_list_tabpages()[vim.fn.tabpagenr("#")])
+      local remaining = call_depth(event == "call" and 2 or 1)
+      if remaining == 0 then
+        debug.sethook(hook, mask, count)
+      end
+      -- A command wrapper may read the option before it returns. Reload
+      -- the actual page on the way out of each original call, ignoring
+      -- later calls the host makes while unwinding.
+      if remaining == 0 or (depth and remaining < depth) then
+        reload_page(api.nvim_get_current_tabpage(), api.nvim_list_tabpages()[vim.fn.tabpagenr("#")])
+      end
+      depth = math.min(depth or remaining, remaining)
     end
     if hook and (event == "count" or mask:find(event:sub(1, 1), 1, true)) then
       return hook(event, line)
     end
   end, "cr" .. mask, count)
+end
+
+-- A top-level :lua command need not return to Lua. When the pre-call
+-- reading belonged to another tab, reload it through a matching page
+-- without overwriting a restore listener's newer choice.
+local function restore_command_height(entered, initial, pages, alternate)
+  local returned = api.nvim_get_current_tabpage()
+  if returned == entered and (pages[entered].original ~= initial or entered == alternate) then
+    for tab, page in pairs(pages) do
+      if tab ~= alternate and page.original == initial and api.nvim_tabpage_is_valid(tab) then
+        local previous = api.nvim_list_tabpages()[vim.fn.tabpagenr("#")]
+        api.nvim_win_call(api.nvim_tabpage_get_win(tab), function()
+          reload_page(tab, previous)
+        end)
+        break
+      end
+    end
+  end
+  -- Equal heights can diverge during the callback. Only after the Ex
+  -- command returns can we identify the caller without guessing its tab.
+  local final = vim.o.cmdheight
+  vim.schedule(function()
+    local current = api.nvim_get_current_tabpage()
+    if
+      current ~= returned
+      and vim.o.cmdheight == final
+      and require("devon.style")._mismatched_height()
+    then
+      reload_page(current, api.nvim_list_tabpages()[vim.fn.tabpagenr("#")])
+    end
+  end)
 end
 
 -- A native round trip can leave ordinary splits compressed and
@@ -385,20 +423,21 @@ function testing.with_size(cols, lines, fn, opts)
       error(err, 0)
     end
   end
-  local entered = api.nvim_get_current_tabpage()
+  local entered, initial = api.nvim_get_current_tabpage(), vim.o.cmdheight
+  local alternate = tabs[vim.fn.tabpagenr("#")]
   each_page(function(tab)
     pages[tab] = { original = height(tab) }
   end)
   -- In a borrowed 0.12 context the first reading can belong to another
   -- page. Only the round trip above has loaded the entered page's value.
-  local in_call, thread
+  local in_call, thread, native
   if visit and #tabs > 1 then
     pages[entered].original = vim.o.cmdheight
   end
   if #tabs > 1 then
     -- A temporary switch via an API command can hide win_execute and
     -- equal heights at entry can diverge during the callback.
-    in_call, thread = require("devon.style")._win_call_thread(nil, visit)
+    in_call, thread, native = require("devon.style")._win_call_thread(nil, visit)
   end
   if cols ~= orig_cols or lines ~= orig_lines then
     for tab, page in pairs(pages) do
@@ -410,7 +449,11 @@ function testing.with_size(cols, lines, fn, opts)
   end
   local function restore_foreground()
     if visit and in_call then
-      reload_after_call(thread)
+      if native then
+        restore_command_height(entered, initial, pages, alternate)
+      else
+        reload_after_call(thread)
+      end
     end
   end
   local function resize(width, rows)

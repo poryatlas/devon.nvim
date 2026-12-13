@@ -274,7 +274,7 @@ end
 -- The API command wrappers consume their arguments before running Lua.
 -- Check the bottom ordinary frame, including its winbar and status row,
 -- before trusting the foreground option in an otherwise opaque call.
-local function mismatched_height()
+function M._mismatched_height()
   local frame = vim.fn.winlayout()
   local status = vim.o.laststatus
   local rows = (status >= 2 or (status == 1 and frame[1] ~= "leaf")) and 1 or 0
@@ -308,8 +308,9 @@ local function is_borrowed_call(frame, level, thread, watch_commands)
     or frame.func == api.nvim_exec2
     or frame.func == api.nvim_command
     or frame.func == api.nvim_cmd
+    or frame.func == api.nvim_eval
   then
-    return watch_commands or mismatched_height()
+    return watch_commands or M._mismatched_height()
   end
   return frame.func == vim.api.nvim_win_call
 end
@@ -344,31 +345,46 @@ end
 -- With multiple tabs, 0.12 cannot distinguish a same-tab win_call from a
 -- borrowed context. Even a correctly configured float can be clamped to
 -- the foreground height. Defer an unsampled open until outside that call.
--- The resize helper's return hook passes skip to inspect only its own stack.
+-- The resize helper's return hook passes skip to count remaining
+-- boundaries on its own stack, without inspecting other threads.
 function M._win_call_thread(skip, watch_commands)
   if not skip and vim.fn.tabpagenr("$") == 1 then
     return false
   end
   -- The resize helper reloads the actual foreground after the outermost
   -- borrow returns. A nested call can finish in an inner coroutine.
-  local borrowed, caller = false, nil
+  local borrowed, caller, native = false, nil, false
+  local depth = 0
   local level = 2 + (skip or 0)
   while true do
     local frame = debug.getinfo(level, "Sf")
     if not frame then
-      if not skip and coroutine.running() then
+      if skip then
+        return depth
+      end
+      if coroutine.running() then
         -- A new coroutine resumed inside the callback sees only its own stack.
         vim.fn.luaeval("_A()", function()
-          local outer, thread = M._win_call_thread(nil, watch_commands)
+          local outer, thread, command = M._win_call_thread(nil, watch_commands)
           if outer then
-            borrowed, caller = true, thread
+            borrowed, caller, native = true, thread, command
           end
         end)
       end
-      return borrowed, caller
+      return borrowed, caller, native
     end
-    if is_borrowed_call(frame, level, nil, skip or watch_commands) then
+    -- A typed :call win_execute(..., "lua ...") has no enclosing Lua
+    -- caller. There is no return frame for a Lua debug hook to observe.
+    if
+      not skip
+      and not borrowed
+      and frame.source == ":lua"
+      and not debug.getinfo(level + 1, "S")
+    then
+      borrowed, native = watch_commands or M._mismatched_height(), true
+    elseif is_borrowed_call(frame, level, nil, skip or watch_commands) then
       borrowed, caller = true, coroutine.running()
+      depth = depth + 1
     elseif not skip and frame.what == "C" then
       local thread = borrowed_caller(level, frame, watch_commands)
       if thread then

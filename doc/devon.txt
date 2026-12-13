@@ -366,6 +366,13 @@ on error. If the editor clamps cmdheight, the original page recovers its
 prior value unless a write was observed or the effective value changed.
 A same-value write under :noautocmd is indistinguishable from no write.
 
+On Neovim 0.12, win_execute() can borrow a window in another tab without
+exposing the caller's tab to Lua. If both tabs started at the same height
+and the callback changed cmdheight, a following Vimscript command can still
+see the borrowed value until the next event-loop turn. For a synchronous
+read, call with_size() inside nvim_win_call() from Lua and read cmdheight
+after nvim_win_call() returns.
+
 RECIPES                                                        *devon-recipes*
 
 Select the host's preferred icon preset: >lua

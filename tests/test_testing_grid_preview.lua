@@ -817,6 +817,8 @@ function cases.nested_borrowed_height()
         "vimscript",
         "vimscript_throw",
         "nested_command",
+        "outer_command",
+        "outer_eval",
         "command",
         "cmd",
         "ordinary",
@@ -866,11 +868,19 @@ function cases.nested_borrowed_height()
             command=function() api.nvim_command("call "..ex) end,
             cmd=function() vim.cmd.call(ex) end,
             ordinary=function() api.nvim_call_function("luaeval",{"run_resize()"}) end,
+            outer_command=function() vim.cmd(code) end,
+            outer_eval=function() api.nvim_call_function("luaeval",{"run_resize()"}) end,
             execute=function() vim.fn.win_execute(a,code) end,
           }
           execute.vimscript_throw=execute.vimscript
           execute.nested_command=execute.command
           run_resize=route=="nested_command" and borrow or run
+          if route:match("^outer_") then
+            run_resize=function()
+              api.nvim_win_call(a,run)
+              assert(vim.o.cmdheight==4,route.." inner return")
+            end
+          end
           local ok,err = pcall(function()
             if execute[route] then return execute[route]() end
             api.nvim_win_call(a,function()
@@ -911,6 +921,83 @@ function cases.nested_borrowed_height()
       end
     end
   end, { width = 80, height = 24 })
+end
+
+function cases.native_command_borrow()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  for _, route in ipairs({ "input", "rpc", "eval", "ordinary", "equal", "script", "listener" }) do
+    attached.run(function(ui)
+      local command = ui.exec(
+        [[
+        local api, route = vim.api, ...
+        local original = route=="equal" and 4 or 6
+        vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, original
+        local a = api.nvim_get_current_win()
+        vim.cmd.tabnew()
+        vim.o.cmdheight = 4
+        vim.cmd.tabnew()
+        local c = api.nvim_get_current_win()
+        vim.o.cmdheight = 4
+        local wanted = route=="listener" and 5 or 4
+        local hook = function() end
+        debug.sethook(hook,"l",37)
+        function run_borrowed()
+          local popup = require("devon").win.new("float", {
+            enter=false, width=24, height=23, border="none",
+          })
+          local id = popup:open()
+          measured = id and api.nvim_win_get_height(id)
+          popup:destroy()
+          if route=="listener" then
+            api.nvim_create_autocmd("VimResized",{callback=function()
+              if vim.o.lines==24 then
+                api.nvim_set_current_win(c)
+                vim.o.cmdheight=5
+                api.nvim_set_current_win(a)
+                return true
+              end
+            end})
+          end
+          require("devon.testing").with_size(40,3,function()
+            if route=="equal" then vim.o.cmdheight=1 end
+          end,{notify=route=="listener"})
+          finished=true
+        end
+        function check_return()
+          local f,mask,n=debug.gethook()
+          debug.sethook()
+          assert(f==hook and mask=="l" and n==37,"host hook")
+          assert(api.nvim_get_current_win()==c and vim.fn.tabpagenr("#")==(route=="listener" and 3 or 2))
+          assert(api.nvim_win_get_height(c)==23-wanted and vim.o.cmdheight==wanted, "foreground height")
+          if route=="ordinary" then assert(measured==19,"ordinary :lua command")
+          else assert(not measured or measured==23-original, "borrowed height "..tostring(measured)) end
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight==(route=="equal" and 1 or original))
+        end
+        return route=="ordinary" and "lua run_borrowed()"
+          or ('call win_execute(%d, "lua run_borrowed()")'):format(a)
+      ]],
+        route
+      )
+      if route == "input" then
+        ui.input(":" .. command .. "<CR>")
+        ui.eventually("typed win_execute", "return {finished==true}")
+      elseif route == "eval" then
+        ui.exec("vim.api.nvim_eval(...)", command:sub(6))
+      elseif route == "script" then
+        ui.rpc("nvim_exec2", command .. "\nlet g:after = &cmdheight", {})
+        expect(4, ui.rpc("nvim_get_var", "after"), "next Vimscript command")
+      else
+        ui.rpc("nvim_command", command)
+      end
+      expect(
+        route == "listener" and 5 or 4,
+        ui.rpc("nvim_get_option_value", "cmdheight", {}),
+        route .. " on return"
+      )
+      ui.exec("assert(finished); check_return()")
+    end, { width = 80, height = 24 })
+  end
 end
 
 function cases.host_write_after_size()
