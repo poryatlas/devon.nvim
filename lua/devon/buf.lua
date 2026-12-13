@@ -291,9 +291,9 @@ function M._release_display(bufnr, widget)
   end
 end
 
--- Acquire the accepted display before releasing its predecessor. A pane may
--- still be detaching the previous writer. Keep failed releases for destroy().
-function M._sync_displays(owner, current, retiring)
+-- Pin the incoming display before a native swap can run client cleanup.
+-- Keep the outgoing display until the actual binding is known.
+function M._reserve_display(owner, current)
   local held = owner.display_holds
   if
     current
@@ -304,7 +304,15 @@ function M._sync_displays(owner, current, retiring)
     held = held or {}
     owner.display_holds = held
     held[current] = true
+    return true
   end
+end
+
+-- A pane may still be detaching the previous writer. Keep failed releases
+-- for destroy().
+function M._sync_displays(owner, current, retiring)
+  M._reserve_display(owner, current)
+  local held = owner.display_holds
   if held then
     local generation = (owner.display_generation or 0) + 1
     owner.display_generation = generation

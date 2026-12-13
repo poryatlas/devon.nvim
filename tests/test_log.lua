@@ -462,6 +462,37 @@ local function rejected_target_is_never_reused()
   end
 end
 
+local function direct_scratch_attachment()
+  for _, detach in ipairs({ false, true }) do
+    local source = Log.new({ client = "producer" })
+    local b = source:bufnr()
+    source:detach()
+    local sink = Log.new({ client = "consumer" })
+    local first, second = window(b, 0), window(b, 6)
+    local function attach(w)
+      local ctx =
+        { pane = "output", generation = 1, bufnr = b, winid = w, attachment = "owned_display" }
+      sink:attach(ctx)
+      return ctx
+    end
+    local a, other = attach(first), attach(second)
+    sink:set_state("loading", "successor")
+    expect_lines(sink, { "... successor" })
+    devon.close_all({ client = "producer" })
+    sink:detach(a)
+    assert(api.nvim_win_is_valid(second) and api.nvim_buf_is_valid(b))
+    sink:set_state("error", "next")
+    expect_lines(sink, { "next" })
+    if detach then
+      sink:detach(other)
+      assert(not api.nvim_buf_is_valid(b))
+    end
+    devon.close_all({ client = "consumer" })
+    assert(not api.nvim_buf_is_valid(b))
+    sink:destroy()
+  end
+end
+
 local function aborted_display_adoption()
   for _, route in ipairs({ "throw", "dispose", "partial", "later", "reader", "retry", "standalone" }) do
     local source = Log.new({ client = "original" })
@@ -680,6 +711,127 @@ local function async_flush_waits_for_textlock()
       end
       api.nvim_buf_delete(host, { force = true })
       api.nvim_buf_delete(target, { force = true })
+    end
+  end
+end
+
+local function reentrant_log_creation()
+  for _, route in ipairs({ "close", "fast", "main", "flush" }) do
+    local log = Log.new({ flush_ms = 0, client = "creating" })
+    log:set_state("loading", "working")
+    local ok, err, created
+    api.nvim_create_autocmd("BufNew", {
+      once = true,
+      callback = function(ev)
+        created = ev.buf
+        if route == "close" then
+          ok, err = pcall(devon.close_all, { client = "creating" })
+          return
+        end
+        ok, err = pcall(log.set_state, log, "error", "retry")
+      end,
+    })
+    local function publish()
+      log:append("done\n")
+      if route ~= "flush" then
+        log:set_state("ready")
+      end
+    end
+    if route == "fast" then
+      fast_event(publish)
+    else
+      publish()
+    end
+    checkpoint()
+    assert(ok, err)
+    if route == "close" then
+      assert(log.state.destroyed and not log.scratch and not log.state.bufnr)
+      assert(not api.nvim_buf_is_valid(created))
+    else
+      expect({ "retry" }, lines(assert(log.state.bufnr)), "newest state while allocating")
+      log:set_state("ready")
+      expect_lines(log, { "done" })
+    end
+    log:destroy()
+  end
+end
+
+local function ready_from_fast_event()
+  for _, lent in ipairs({ true, false }) do
+    for _, route in ipairs({ "fast", "main", "timer", "close", "locked" }) do
+      local b = lent and caller_buffer({ "HOST" }) or nil
+      local function observers()
+        return #api.nvim_get_autocmds({ event = "SafeState" })
+      end
+      local before = observers()
+      local log =
+        Log.new({ client = "ready", bufnr = b, flush_ms = route == "timer" and 5000 or 0 })
+      log:set_state("loading", "working")
+      local tick = b and api.nvim_buf_get_changedtick(b)
+      if route == "timer" then
+        log:append("first\n")
+        checkpoint()
+        assert(log.timer)
+      end
+      local function publish()
+        if route == "close" then
+          vim.schedule(function()
+            devon.close_all({ client = "ready" })
+          end)
+        end
+        if route ~= "locked" then
+          log:append("done\n")
+        end
+        log:set_state("ready")
+      end
+      if route == "main" then
+        publish()
+      elseif route == "locked" then
+        local host = caller_buffer({ "before" })
+        local ok, err
+        assert(api.nvim_buf_attach(host, false, {
+          on_lines = function()
+            ok, err = xpcall(function()
+              log:append("done\n")
+              checkpoint()
+              fast_event(publish)
+              checkpoint()
+              expect(b, log.state.bufnr, "no locked allocation")
+              if b then
+                expect(tick, api.nvim_buf_get_changedtick(b), "no locked paint")
+              end
+            end, debug.traceback)
+            return true
+          end,
+        }))
+        api.nvim_buf_set_lines(host, 0, -1, true, { "after" })
+        assert(ok, err)
+        api.nvim_exec_autocmds("SafeState", {})
+        checkpoint()
+        expect({ "done" }, lines(assert(log.state.bufnr)), "ready after textlock")
+        api.nvim_buf_delete(host, { force = true })
+      else
+        fast_event(publish)
+      end
+      checkpoint()
+      if route == "close" then
+        expect(nil, log.scratch, "no late scratch")
+        if b then
+          expect(tick, api.nvim_buf_get_changedtick(b), "no late write")
+        end
+      elseif route ~= "locked" then
+        expect(
+          route == "timer" and { "first", "done" } or { "done" },
+          lines(assert(log.state.bufnr)),
+          route
+        )
+        expect(nil, log.timer, "no pending timer")
+      end
+      log:destroy()
+      expect(before, observers(), "no orphaned safe-state observer " .. route)
+      if b then
+        api.nvim_buf_delete(b, { force = true })
+      end
     end
   end
 end
@@ -1537,8 +1689,11 @@ first_append_in_fast_event()
 close_all_cancels_first_flush()
 close_before_first_paint()
 aborted_display_adoption()
+direct_scratch_attachment()
 rejected_target_is_never_reused()
 async_flush_waits_for_textlock()
+ready_from_fast_event()
+reentrant_log_creation()
 deferred_log_paint_respects_textlock()
 clear_resets_parser_and_preserves_overlay()
 independent_readers()

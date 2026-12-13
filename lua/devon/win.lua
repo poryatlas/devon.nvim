@@ -568,7 +568,9 @@ end
 -- topology-only notification must not apply an unrelated, silent screen resize.
 function M._watch_geometry(group, tab, relevant, update, sync_enter)
   local force, measure = false, false
+  local row, status = style._tabline_rows(), vim.o.laststatus
   local pending = guard.coalesce(function()
+    row, status = style._tabline_rows(), vim.o.laststatus
     local full, recheck = force, measure
     force, measure = false, false
     -- Lost tabs still need the owner's external-close reconciliation.
@@ -576,14 +578,15 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
   end)
   -- A non-nested redirect can skip both tab events. On 0.12 remember the
   -- value at real foreground events, never inside a later nvim_win_call.
+  local sample
   if api.nvim_get_option_info2("cmdheight", {}).scope ~= "tab" then
     local active
-    local function sample(ev)
+    function sample(ev)
       local current = tab == api.nvim_get_current_tabpage()
       if
         current
         and (not active or pending.cmdheight ~= vim.o.cmdheight)
-        and style._can_sample_height()
+        and not style._win_call_thread()
       then
         pending.cmdheight = vim.o.cmdheight
         measure = measure or ev ~= nil
@@ -594,15 +597,25 @@ function M._watch_geometry(group, tab, relevant, update, sync_enter)
       active = current and (not ev or ev.event ~= "TabLeave")
     end
     sample()
-    api.nvim_create_autocmd(
-      { "TabLeave", "TabEnter", "SafeState" },
-      { group = group, callback = sample }
-    )
+    api.nvim_create_autocmd({ "TabLeave", "TabEnter" }, { group = group, callback = sample })
     api.nvim_create_autocmd(
       "OptionSet",
       { group = group, pattern = "cmdheight", callback = sample }
     )
   end
+  -- A non-nested callback can move a reserved row from bottom to top
+  -- without firing either OptionSet or WinResized. Ignore steady state.
+  api.nvim_create_autocmd("SafeState", {
+    group = group,
+    callback = function(ev)
+      if sample then
+        sample(ev)
+      end
+      if row ~= style._tabline_rows() or status ~= vim.o.laststatus then
+        pending.trigger()
+      end
+    end,
+  })
   api.nvim_create_autocmd("OptionSet", {
     group = group,
     pattern = { "cmdheight", "laststatus", "showtabline" },
@@ -940,15 +953,22 @@ local function swap_buffer(self, winid, binding)
 end
 
 local function bind_window(self, winid, binding)
+  local acquired = not self.layout_managed and buf._reserve_display(self, binding.bufnr)
   self.swapping = binding.bufnr
   local ok, result = pcall(swap_buffer, self, winid, binding)
   self.swapping = nil
   discard_borrow(binding)
   if not ok then
+    if acquired and self.display_holds then
+      pcall(buf._sync_displays, self, self._bufnr)
+    end
     error(result, 0)
   end
   if not result then
     self:_sync_buffer(true)
+    if acquired and self.display_holds then
+      buf._sync_displays(self, self._bufnr)
+    end
   end
   return result
 end

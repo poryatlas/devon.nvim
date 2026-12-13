@@ -636,6 +636,10 @@ function cases.ambiguous_page_size()
           "revisit_host",
           "resume_inside",
           "resume_outside",
+          "wrapped",
+          "nested_resume",
+          "wrapped_throw",
+          "wrapped_inner",
           "remove_previous",
           "mixed",
         }) do
@@ -650,9 +654,11 @@ function cases.ambiguous_page_size()
               windows[i]=api.nvim_get_current_win()
               vim.o.cmdheight=(route=="mixed" and i==1) and 6 or 4
             end
+            local wrapped=route:match("^wrapped")~=nil
+            local thrown=route=="throw" or route=="wrapped_throw"
             if closed then
               vim.cmd.tabclose()
-            elseif route~="mixed" then
+            elseif route~="mixed" and not wrapped and route~="nested_resume" then
               api.nvim_set_current_win(windows[1])
             end
             local host=api.nvim_get_current_win()
@@ -681,31 +687,42 @@ function cases.ambiguous_page_size()
                   api.nvim_set_current_win(target)
                 end
                 if route=="remove_previous" and not closed then vim.cmd("tabclose 3"); previous=0 end
-                if route=="throw" then error("original error",0) end
+                if thrown then error("original error",0) end
               end,{notify=notify})
               if route=="repeat" then resize(40,3,write,{notify=notify}) end
             end
             local function borrow()
               api.nvim_win_call(target, function()
-                if route=="resume_inside" then assert(coroutine.resume(coroutine.create(exercise)))
-                else exercise() end
+                if route=="resume_inside" or route=="wrapped_inner" then
+                  assert(coroutine.resume(coroutine.create(exercise)))
+                else
+                  exercise()
+                end
               end)
               return vim.o.cmdheight
             end
             local ok,err
             if route=="resume_outside" then ok,err=coroutine.resume(coroutine.create(borrow))
+            elseif wrapped then ok,err=pcall(coroutine.wrap(borrow))
+            elseif route=="nested_resume" then
+              ok,err=coroutine.resume(coroutine.create(function()
+                local resumed,height=coroutine.resume(coroutine.create(borrow))
+                assert(resumed,height)
+                return height
+              end))
             elseif route=="next_call" then ok,err=pcall(api.nvim_win_call,target,exercise)
             else ok,err=pcall(borrow) end
             local height=route=="next_call" and api.nvim_win_call(host,function() return vim.o.cmdheight end) or vim.o.cmdheight
             local wanted=host==target and wrote and 1 or 4
-            assert(ok==(route~="throw") and (ok or tostring(err):find("original error",1,true)),err)
-            if route=="resume_outside" then assert(err==wanted,route.." height "..err) end
-            assert(watchers()==before and debug.gethook()==hook)
+            assert(ok~=thrown and (ok or tostring(err):find("original error",1,true)),err)
+            if ok and route~="next_call" then assert(err==wanted,route.." height "..err) end
+            assert(watchers()==before and debug.gethook()==hook,route.." hook")
             if route=="repeat" then debug.sethook() end
             assert(previous==vim.fn.tabpagenr("#"),route)
             api.nvim_del_autocmd(id)
             assert(events==(notify and route~="empty" and (route=="repeat" and 4 or 2) or 0))
             assert(api.nvim_get_current_win()==host and vim.o.lines==24 and vim.o.columns==80)
+            assert(api.nvim_win_get_height(host)==23-wanted,route.." host height")
             local float=require("devon").win.new("float",{height=23,width=15,border="none",enter=false})
             local actual=api.nvim_win_get_height(assert(float:open()))
             float:destroy()
@@ -792,7 +809,16 @@ end
 function cases.host_write_after_size()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)
-    for _, route in ipairs({ "late", "throw", "back", "repeat", "resume", "control", "same" }) do
+    for _, route in ipairs({
+      "late",
+      "throw",
+      "back",
+      "repeat",
+      "resume",
+      "wrapped",
+      "control",
+      "same",
+    }) do
       ui.exec(
         [[
         local route=...
@@ -825,6 +851,7 @@ function cases.host_write_after_size()
         for i=1,route=="repeat" and 2 or 1 do
           local ok,result
           if route=="resume" then ok,result=coroutine.resume(coroutine.create(execute))
+          elseif route=="wrapped" then ok,result=pcall(coroutine.wrap(execute))
           else ok,result=pcall(execute) end
           local live=vim.o.cmdheight
           local fn,mask,count=debug.gethook()
@@ -852,7 +879,21 @@ function cases.borrowed_size_restores_host_window()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)
     for _, notify in ipairs({ false, true }) do
-      for _, route in ipairs({ "visit", "write", "host_write", "throw", "same", "split", "move" }) do
+      for _, route in ipairs({
+        "visit",
+        "write",
+        "host_write",
+        "throw",
+        "same",
+        "split",
+        "move",
+        "depart",
+        "depart_split",
+        "listener",
+        "listener_split",
+        "listener_throw",
+        "nested_write",
+      }) do
         ui.exec(
           [[
           local notify,route=...
@@ -866,7 +907,7 @@ function cases.borrowed_size_restores_host_window()
           api.nvim_buf_set_lines(0,0,-1,false,vim.fn["repeat"]({"line"},100))
           local host=api.nvim_get_current_win()
           local windows={host}
-          if route=="split" then
+          if route:match("split$") then
             vim.cmd.vsplit()
             table.insert(windows,api.nvim_get_current_win())
             api.nvim_set_current_win(host)
@@ -879,22 +920,45 @@ function cases.borrowed_size_restores_host_window()
             end)
           end
           local count=0
-          local id=api.nvim_create_autocmd("VimResized",{callback=function()count=count+1 end})
-          local ok,err=pcall(api.nvim_win_call,target,function()
+          local listener=route:match("^listener") and notify
+          local thrown=route=="throw" or route=="listener_throw"
+          local depart=route:match("^depart")
+          local previous=vim.fn.tabpagenr("#")
+          local id=api.nvim_create_autocmd("VimResized",{callback=function()
+            count=count+1
+            if listener and vim.o.lines==3 then
+              api.nvim_set_current_win(host)
+              api.nvim_set_current_win(target)
+            end
+          end})
+          local ok,err=pcall(api.nvim_win_call,depart and host or target,function()
             resize(route=="same" and 80 or 40,route=="same" and 24 or 3,function()
+              if listener then
+                if thrown then error("resize body",0) end
+                return
+              end
+              if depart then
+                api.nvim_set_current_win(target)
+                return
+              end
+              if route=="nested_write" then
+                api.nvim_win_call(host,function() vim.o.cmdheight=1 end)
+                return
+              end
               if route=="write" then vim.o.cmdheight=1 end
               api.nvim_set_current_win(host)
               if route=="host_write" then vim.o.cmdheight=1 end
               if route=="move" then api.nvim_win_set_cursor(host,{60,0}) end
               api.nvim_set_current_win(target)
-              if route=="throw" then error("resize body",0) end
+              if thrown then error("resize body",0) end
             end,{notify=notify})
           end)
-          assert(ok==(route~="throw") and (ok or tostring(err):find("resize body",1,true)),err)
+          assert(ok~=thrown and (ok or tostring(err):find("resize body",1,true)),err)
           api.nvim_del_autocmd(id)
           assert(count==(notify and 2 or 0))
           function check_host(stage)
-            local expected=route=="host_write" and 1 or 4
+            local expected=(route=="host_write" or route=="nested_write") and 1 or 4
+            assert(vim.fn.tabpagenr("#")==(route=="nested_write" and previous or 3),route.." previous tab")
             assert(api.nvim_get_current_win()==host and vim.o.columns==80 and vim.o.lines==24 and vim.o.cmdheight==expected,route.." cmdheight "..vim.o.cmdheight)
             for _,w in ipairs(windows) do
               local h,width=api.nvim_win_get_height(w),api.nvim_win_get_width(w)

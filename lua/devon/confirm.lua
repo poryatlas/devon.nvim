@@ -127,6 +127,18 @@ function Confirm:_visible()
   return self:_owns_buffer() and visible(self.winid) and visible(self.opts.owner_win)
 end
 
+function Confirm:_lose_ui()
+  if self.phase == "closed" or self.cancel_requested then
+    return
+  end
+  self.cancel_requested = true
+  if self.phase == "open" then
+    vim.schedule(function()
+      self:_finish()
+    end)
+  end
+end
+
 function Confirm:is_open()
   if self.phase ~= "open" or self.cancel_requested then
     return false
@@ -136,21 +148,21 @@ function Confirm:is_open()
   end
   -- A host can hide and show the window in a single input burst.
   -- Latch the observation now, but never close a window inside a query.
-  self.cancel_requested = true
-  vim.schedule(function()
-    self:_finish()
-  end)
+  self:_lose_ui()
   return false
+end
+
+-- Once lost, an owner cannot be reinstated by a later host callback.
+function Confirm:_check_owner()
+  if self.phase ~= "closed" and not vim.in_fast_event() and not visible(self.opts.owner_win) then
+    self:_lose_ui()
+  end
 end
 
 -- An error in a query, event or cleanup must not prevent the remaining steps.
 function Confirm:_attempt(callback, ...)
   local ok, value, extra = pcall(callback, ...)
-  -- Cleanup and authorization can both reenter the host. A later callback
-  -- showing the owner again cannot renew this request.
-  if self.phase ~= "closed" and not vim.in_fast_event() and not visible(self.opts.owner_win) then
-    self.cancel_requested = true
-  end
+  self:_check_owner()
   if not ok and not self.failure then
     self.failure = { err = value }
     if self.batch and not self.batch.failure then
@@ -271,6 +283,24 @@ function Confirm:_model_changed(binding)
 end
 
 function Confirm:_observe()
+  -- The dialog itself only exists for part of the authorization lifetime.
+  self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.registry, { clear = true })
+  api.nvim_create_autocmd({
+    "WinClosed",
+    "WinEnter",
+    "WinLeave",
+    "BufEnter",
+    "BufWinLeave",
+    "BufUnload",
+    "BufDelete",
+    "BufWipeout",
+  }, {
+    group = self.augroup,
+    callback = function()
+      self:_check_owner()
+    end,
+  })
+  self:_check_owner()
   local binding = self.binding
   if binding then
     local function changed()
@@ -290,12 +320,14 @@ function Confirm:_observe()
       external_serial = external_serial + 1
       external_bindings[self] = external_serial
       self.unsubs[#self.unsubs + 1] = binding.widget:_on_model_change(changed)
+      self:_check_owner()
     end
   end
   if self.token then
     self.unsubs[#self.unsubs + 1] = self.token:on_cancel(function()
       self:cancel()
     end)
+    self:_check_owner()
   end
 end
 
@@ -309,14 +341,14 @@ function Confirm:_dispose_ui()
   if self.bufnr then
     self:_attempt(buf.destroy, self.bufnr)
   end
-  if self.augroup then
-    pcall(api.nvim_del_augroup_by_id, self.augroup)
-    self.augroup = nil
-  end
 end
 
 function Confirm:_unregister()
   self.phase = "closed"
+  if self.augroup then
+    pcall(api.nvim_del_augroup_by_id, self.augroup)
+    self.augroup = nil
+  end
   external_bindings[self] = nil
   guard.unregister_instance(self.registry)
   self.registry = nil
@@ -515,17 +547,6 @@ function Confirm:_bind_keys()
 end
 
 function Confirm:_watch()
-  self.augroup = api.nvim_create_augroup("DevonConfirm" .. self.bufnr, { clear = true })
-  -- Closing our own window can run several host callbacks before destroy
-  -- returns. Only the owner's visibility matters during this transition.
-  api.nvim_create_autocmd({ "WinClosed", "BufWinLeave", "WinEnter", "BufEnter" }, {
-    group = self.augroup,
-    callback = function()
-      if self.phase == "finishing" and not visible(self.opts.owner_win) then
-        self.cancel_requested = true
-      end
-    end,
-  })
   -- Native hide leaves the handle valid and may leave keyboard focus on it.
   api.nvim_create_autocmd("SafeState", {
     group = self.augroup,
@@ -554,10 +575,7 @@ function Confirm:_watch()
     pattern = tostring(self.opts.owner_win),
     once = true,
     callback = function()
-      self.cancel_requested = true
-      vim.schedule(function()
-        self:_finish()
-      end)
+      self:_lose_ui()
     end,
   })
 end

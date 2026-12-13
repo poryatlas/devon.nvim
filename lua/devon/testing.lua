@@ -169,33 +169,6 @@ local function clear_alternate()
   end
 end
 
--- Neovim runs win_call callbacks on the main Lua thread. If a coroutine
--- resumes inside the callback, luaeval sees the main stack. Conversely,
--- a coroutine making the call is suspended at win_call while we run.
-local function win_call_thread()
-  if not require("devon.style")._can_sample_height() then
-    return true, coroutine.running()
-  end
-  if coroutine.running() then
-    return not vim.fn.luaeval("require('devon.style')._can_sample_height()"), nil
-  end
-  local level = 2
-  while true do
-    local frame = debug.getinfo(level, "f")
-    if not frame then
-      return false
-    end
-    if frame.func == coroutine.resume then
-      local _, thread = debug.getlocal(level, 1)
-      local top = type(thread) == "thread" and debug.getinfo(thread, 0, "f")
-      if top and top.func == api.nvim_win_call then
-        return true, thread
-      end
-    end
-    level = level + 1
-  end
-end
-
 local function select_page(tab)
   vim.cmd("noautocmd tabnext " .. api.nvim_tabpage_get_number(tab))
 end
@@ -227,18 +200,19 @@ end
 -- from a same-tab call. Only the caller's real tab resolves that ambiguity.
 -- Observe the return before its first API read, including on a thrown error.
 local function reload_after_call(thread)
-  local can_sample = require("devon.style")._can_sample_height
+  local borrowed = require("devon.style")._win_call_thread
   local hook, mask, count = debug.gethook()
   if hook and type(hook) ~= "function" then
     return -- Never replace an external debugger's native hook.
   end
   debug.sethook(function(event, line)
     -- A new win_call can itself be the next API call. Ignore the hook
-    -- and, on entry, the callee whose body has not yet begun.
+    -- and, on entry, the callee whose body has not yet begun. An uncaught
+    -- error in a wrapped coroutine unwinds straight to its caller.
     if
-      coroutine.running() == thread
+      (coroutine.running() == thread or (thread and coroutine.status(thread) == "dead"))
       and not vim.in_fast_event()
-      and can_sample(event == "call" and 2 or 1)
+      and not borrowed(event == "call" and 2 or 1)
     then
       debug.sethook(hook, mask, count)
       -- The host may have selected a different height after with_size
@@ -287,6 +261,8 @@ local function restore_frames(tab, frames, target)
       -- Equalizing recalculates the available width before replaying ratios.
       vim.cmd("noautocmd wincmd =")
       vim.cmd("noautocmd " .. frames.command)
+    elseif vim.o.cmdheight == target then
+      return -- Leave an unaffected page's live views alone.
     end
     if vim.o.cmdheight ~= target then
       vim.cmd("noautocmd set cmdheight=" .. target)
@@ -371,13 +347,11 @@ function testing.with_size(cols, lines, fn, opts)
     pages[entered].original = vim.o.cmdheight
   end
   if #tabs > 1 then
-    in_call, thread = win_call_thread()
+    in_call, thread = require("devon.style")._win_call_thread()
   end
   if in_call and (cols ~= orig_cols or lines ~= orig_lines) then
     for tab, page in pairs(pages) do
-      if tab ~= entered then
-        page.frames = save_frames(tab)
-      end
+      page.frames = save_frames(tab)
     end
   end
   local function restore_foreground()
@@ -405,9 +379,6 @@ function testing.with_size(cols, lines, fn, opts)
       local current = api.nvim_get_current_tabpage()
       if ev.event == "TabLeave" then
         leaving = current
-        if pages[current] then
-          pages[current].departed = true
-        end
       elseif ev.event == "WinEnter" then
         leaving = nil
       elseif ev.match == "cmdheight" then
@@ -431,6 +402,10 @@ function testing.with_size(cols, lines, fn, opts)
         end
       end)
       resize(orig_cols, orig_lines)
+      -- The global resize fixes the current tab. Any other tab, including
+      -- the one we borrowed, may have been left at the temporary size
+      -- without a TabLeave event inside a non-nested resize listener.
+      local current = api.nvim_get_current_tabpage()
       each_page(function(tab, page)
         local function set_height(value)
           if height(tab) ~= value then
@@ -441,7 +416,7 @@ function testing.with_size(cols, lines, fn, opts)
             end
           end
         end
-        if page.departed and page.frames then
+        if page.frames and tab ~= current then
           set_height(page.original)
           restore_frames(tab, page.frames, page.target)
         end

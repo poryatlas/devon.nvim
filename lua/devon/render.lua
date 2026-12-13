@@ -1889,6 +1889,9 @@ function RowEngine:_claim(participant, info)
     or buf.attach(bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
   if self.preferred_bufnr then
     self.scratch_bufnr = buf._hold_display(bufnr, self)
+  elseif not info._layout_managed and bufnr ~= self.scratch_bufnr then
+    -- The display belongs to the direct attachment, not to future mounts.
+    buf._reserve_display(self, bufnr)
   end
   if self.bound_bufnr ~= bufnr or self.attachment ~= mode then
     self.ready_views = {}
@@ -1899,6 +1902,8 @@ function RowEngine:_claim(participant, info)
   self.bound_bufnr, self.attachment, self.writer_token = bufnr, mode, token
   self.participants[participant.key] = participant
   self.attachment_generation = self.attachment_generation + 1
+  -- Both on_dispose and the raw window swap can synchronously close us.
+  self:_register()
 end
 
 function RowEngine:_release_writer()
@@ -1992,12 +1997,11 @@ function RowEngine:_watch(participant)
 end
 
 function RowEngine:_register()
-  local owned = self.scratch_bufnr ~= nil
-  if self.registry_id and self.registry_owned == owned then
+  local owned = self.scratch_bufnr ~= nil or self.display_holds ~= nil
+  if self.registry_id then
+    guard._set_owned_scratch(self.registry_id, owned)
     return
   end
-  guard.unregister_instance(self.registry_id)
-  self.registry_owned = owned
   self.registry_id = guard.register_instance({
     client = self.opts.client,
     owned_scratch = owned,
@@ -2038,7 +2042,6 @@ function RowEngine:_finish_attach(participant)
         end
       end,
     })
-  self:_register()
   theme._set_active_icons(self, self.opts.icons, has_visible_reader)
   theme._watch_widths(self, RowEngine._request_paint)
   local visible, changed = self:_refresh_geometry()
@@ -2047,12 +2050,20 @@ function RowEngine:_finish_attach(participant)
   end
 end
 
-local function rollback_scratch(self, prior)
+local function rollback_claim(self, prior, registered)
   if self.scratch_bufnr and self.scratch_bufnr ~= prior and not next(self.participants) then
     if pcall(buf._release_display, self.scratch_bufnr, self) then
       self.scratch_bufnr = nil
     else
       self:_register() -- A vetoed cleanup must remain reachable by close_all.
+    end
+  end
+  if not self.destroyed and not next(self.participants) and not self.scratch_bufnr then
+    if registered or self.display_holds then
+      self:_register()
+    else
+      guard.unregister_instance(self.registry_id)
+      self.registry_id = nil
     end
   end
 end
@@ -2071,7 +2082,7 @@ function RowEngine:attach(ctx)
     visible = false,
     set_right_chrome = ctx._set_right_chrome,
   }
-  local prior = self.scratch_bufnr
+  local prior, registered = self.scratch_bufnr, self.registry_id
   self:_claim(participant, ctx)
   if ctx.winid then
     participant.saved_ready_view = self.ready_views[ctx.winid]
@@ -2094,10 +2105,10 @@ function RowEngine:attach(ctx)
   end)
   if not ok then
     pcall(self._dispose, self, participant, false)
-    rollback_scratch(self, prior)
+    rollback_claim(self, prior, registered)
     error(err, 0)
   elseif participant.disposed then
-    rollback_scratch(self, prior)
+    rollback_claim(self, prior, registered)
   end
 end
 
@@ -2175,6 +2186,13 @@ function RowEngine:_dispose(participant, restore_raw)
   if restore_raw and participant.kind == "raw" then
     attempt(errors, self._restore_raw, self, participant, token)
   end
+  if self.display_holds and not self.destroyed and not next(self.participants) then
+    attempt(errors, buf._sync_displays, self, nil)
+    guard._set_owned_scratch(
+      self.registry_id,
+      self.scratch_bufnr ~= nil or self.display_holds ~= nil
+    )
+  end
   local visible, changed = self:_refresh_geometry()
   if not self.destroyed and #visible > 0 and (changed or not self.projection.state_kind) then
     self:_request_paint()
@@ -2231,13 +2249,14 @@ function RowEngine:mount(target)
     prev_raw_buf = api.nvim_win_get_buf(winid),
     prev_raw_view = api.nvim_win_call(winid, fn.winsaveview),
   }
-  local prior = self.scratch_bufnr
+  local prior, registered = self.scratch_bufnr, self.registry_id
   local ok, err = pcall(function()
     if
       not self.preferred_bufnr
       and (not bufnr or (bufnr == prior and not api.nvim_buf_is_valid(bufnr)))
     then
       assert(self.opts.attachment ~= "lent_display", "lent raw mount requires a display buffer")
+      self:_register() -- BufNew can run client cleanup before creation returns.
       bufnr = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
       if self.destroyed then
         buf.destroy(bufnr)
@@ -2255,7 +2274,7 @@ function RowEngine:mount(target)
     if not displays(participant) then
       buf._swap_display_buffer(winid, participant.prev_raw_buf, bufnr)
     end
-    if self.adapter.raw_chrome and displays(participant) and not participant.disposed then
+    if not participant.disposed and self.adapter.raw_chrome and displays(participant) then
       local setter = self.adapter.raw_chrome(winid, bufnr, participant.key)
       if setter and participant.disposed then
         setter(nil)
@@ -2274,14 +2293,14 @@ function RowEngine:mount(target)
   end)
   if not ok then
     pcall(self._dispose, self, participant, true)
-    rollback_scratch(self, prior)
+    rollback_claim(self, prior, registered)
     error(err, 0)
   end
 end
 
 function RowEngine:destroy()
   local first = not self.destroyed
-  if self.destroying or not (first or self.scratch_bufnr) then
+  if self.destroying or not (first or self.scratch_bufnr or self.display_holds) then
     return
   end
   self.destroying, self.destroyed = true, true
@@ -2302,7 +2321,8 @@ function RowEngine:destroy()
       self.scratch_bufnr = nil
     end)
   end
-  if not self.scratch_bufnr then
+  attempt(errors, buf._sync_displays, self, nil)
+  if not self.scratch_bufnr and not self.display_holds then
     guard.unregister_instance(self.registry_id)
     self.registry_id = nil
   end

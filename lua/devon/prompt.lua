@@ -241,7 +241,7 @@ function Prompt:_begin_finish(value)
     return
   end
   if self.phase == "finishing" then
-    if not self.stopping_insert then
+    if not self.stopping_insert or fn.mode():sub(1, 1) ~= "i" then
       self:_settle()
     end
     return
@@ -261,11 +261,13 @@ function Prompt:_begin_finish(value)
     -- stopinsert() takes effect on return to the input loop. Finishing there
     -- would move the restored pane's cursor or consume a chained startinsert!.
     self.stopping_insert = true
-    api.nvim_create_autocmd("ModeChanged", {
+    -- A host can suppress ModeChanged. At the next idle input boundary
+    -- the actual mode can also prove that stopinsert has taken effect.
+    api.nvim_create_autocmd({ "ModeChanged", "SafeState" }, {
       group = self.augroup,
-      pattern = "i*:*",
-      callback = function()
-        if vim.v.event.new_mode:sub(1, 1) == "i" then
+      callback = function(ev)
+        local mode = ev.event == "ModeChanged" and vim.v.event.new_mode or fn.mode()
+        if mode:sub(1, 1) == "i" then
           return
         end
         vim.schedule(function()

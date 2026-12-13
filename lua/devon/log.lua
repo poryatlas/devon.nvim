@@ -295,7 +295,7 @@ local function attempt(errors, work, ...)
 end
 
 function Log:_register()
-  local owned = self.scratch ~= nil
+  local owned = self.scratch ~= nil or self.display_holds ~= nil
   if self.registry_id then
     guard._set_owned_scratch(self.registry_id, owned)
     return
@@ -384,6 +384,10 @@ function Log:_claim(info)
     or buf.attach(info.bufnr, mode, { ns = self.ns, client = self.opts.client, _widget = self })
   if self.preferred_bufnr then
     self.scratch = buf._hold_display(info.bufnr, self)
+  elseif not info._layout_managed and info.bufnr ~= self.scratch then
+    -- Direct contexts have no pane to keep the display alive. This
+    -- temporary grant must not replace the log's own standalone scratch.
+    buf._reserve_display(self, info.bufnr)
   end
   local previous, previous_token = state.bufnr, self.writer
   if previous ~= info.bufnr then
@@ -409,7 +413,7 @@ function Log:_scratch()
     end
     if self.state.destroyed then
       buf.destroy(created)
-      error("log was destroyed while creating its buffer")
+      return nil
     end
     self.scratch = buf._hold_display(created, self, true)
     self:_register()
@@ -626,12 +630,15 @@ end
 
 function Log:_paint()
   local state = self.state
-  if
-    state.destroyed
-    or not self.has_content
-    or not state.bufnr
-    or not api.nvim_buf_is_valid(state.bufnr)
-  then
+  if state.destroyed or not self.has_content or self.creating_scratch then
+    return
+  end
+  -- Fast ready transitions merge the queue immediately. Only allocate
+  -- after textlock, and let BufNew updates feed this same paint.
+  if self.standalone and #state.ring_lines > 0 then
+    self:_standalone_buffer()
+  end
+  if state.destroyed or not state.bufnr or not api.nvim_buf_is_valid(state.bufnr) then
     return
   end
   if self.painting then
@@ -779,7 +786,6 @@ function Log:set_state(kind, message)
     if state.queue_count > 0 then
       self:_cancel_flush()
       self:_merge_queue()
-      self:_standalone_buffer()
     end
   elseif message ~= nil and type(message) ~= "string" then
     assert(vim.islist(message), "log state message must be a string or a fragment list")
@@ -878,6 +884,10 @@ function Log:_detach(ctx, restore)
   if restore and entry.raw then
     attempt(errors, self._restore_raw, self, entry.raw, token)
   end
+  if self.display_holds and not self.state.destroyed and not next(self.contexts) then
+    attempt(errors, buf._sync_displays, self, nil)
+    guard._set_owned_scratch(self.registry_id, self.scratch ~= nil or self.display_holds ~= nil)
+  end
   if errors[1] then
     error(errors[1], 0)
   end
@@ -915,7 +925,7 @@ local function rollback_claim(self, prior)
       self:_request_paint()
     end
   end
-  if prior.registered or self.has_content or self.stream_started then
+  if prior.registered or self.has_content or self.stream_started or self.display_holds then
     self:_register()
   else
     guard.unregister_instance(self.registry_id)
@@ -1011,7 +1021,7 @@ function Log:mount(target)
       and (not bufnr or (bufnr == previous_scratch and not api.nvim_buf_is_valid(bufnr)))
     then
       assert(self.opts.attachment ~= "lent_display", "lent log mount requires a display buffer")
-      bufnr = self:_scratch()
+      bufnr = assert(self:_scratch(), "log was destroyed while creating its buffer")
     end
     assert(shows(winid, previous), "raw log window changed during mount")
     ctx.bufnr = bufnr
@@ -1056,7 +1066,7 @@ end
 
 function Log:destroy()
   local state = self.state
-  if self.destroying or (state.destroyed and not self.scratch) then
+  if self.destroying or (state.destroyed and not self.scratch and not self.display_holds) then
     return
   end
   self.destroying, state.destroyed = true, true
@@ -1075,7 +1085,8 @@ function Log:destroy()
       self.scratch = nil
     end)
   end
-  if not self.scratch then
+  attempt(errors, buf._sync_displays, self, nil)
+  if not self.scratch and not self.display_holds then
     guard.unregister_instance(self.registry_id)
     self.registry_id = nil
   end
@@ -1145,7 +1156,6 @@ function M.new(opts)
     -- Keep accepted lines in the bounded queue until the drain can paint.
     self:_cancel_flush()
     self:_merge_queue()
-    self:_standalone_buffer()
     if state.state_kind == "ready" or not self.projection then
       self.paint_delivery.cancel()
       self:_paint()

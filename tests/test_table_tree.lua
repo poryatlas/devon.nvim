@@ -1719,6 +1719,113 @@ function cases.tree_rechecks_tab_after_formatting()
   widget:destroy()
 end
 
+function cases.cleanup_during_first_attach()
+  for _, kind in ipairs({ "table", "tree" }) do
+    for _, direct in ipairs({ false, true }) do
+      local b = caller_buffer({ "HOST" })
+      local host = api.nvim_get_current_buf()
+      local w = window(direct and b or host, 25, 0, { height = 5 })
+      local t = tick(b)
+      local rows = devon[kind].new({
+        client = "retiring",
+        bufnr = b,
+        attachment = "lent_display",
+        columns = { { id = "x", title = "X" } },
+      })
+      rows:set_state("loading", "late")
+      local closed, unsubscribed = false, 0
+      local function cleanup()
+        devon.close_all({ client = "retiring" })
+        closed = true
+      end
+      local ok, err
+      if direct then
+        rows:attach({
+          bufnr = b,
+          winid = w,
+          generation = 1,
+          pane = "output",
+          attachment = "lent_display",
+          on_dispose = function()
+            cleanup()
+            return function()
+              unsubscribed = unsubscribed + 1
+            end
+          end,
+        })
+      else
+        api.nvim_create_autocmd("BufWinEnter", { once = true, buffer = b, callback = cleanup })
+        ok, err = pcall(rows.mount, rows, w)
+      end
+      assert(closed)
+      checkpoint()
+      expect({ "HOST" }, lines(b), kind .. " no late output")
+      expect(t, tick(b), "no transient edits")
+      expect(direct and b or host, api.nvim_win_get_buf(w), "host binding")
+      assert(not (buf.record(b) or {}).writer_token)
+      expect(direct and 1 or 0, unsubscribed, "dispose returned after cleanup")
+      if not direct then
+        assert(not ok and tostring(err):find("raw mount lost", 1, true), tostring(err))
+      end
+      local other = devon.log.new({ bufnr = b, client = "survivor" })
+      other:set_state("error", "next")
+      devon.close_all({ client = "retiring" })
+      checkpoint()
+      expect({ "next" }, lines(b), "later owner survives")
+      other:destroy()
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(b, { force = true })
+    end
+  end
+end
+
+function cases.direct_scratch_attachment()
+  for _, kind in ipairs({ "table", "tree" }) do
+    for _, route in ipairs({ "detach", "destroy", "abort" }) do
+      local source = devon.log.new({ client = "producer" })
+      local b = source:bufnr()
+      source:detach()
+      local w = window(b, 25, 0)
+      local sink = devon[kind].new({ client = "consumer", columns = { { id = "x", title = "X" } } })
+      local ctx = {
+        pane = "output",
+        generation = 1,
+        bufnr = b,
+        winid = w,
+        attachment = "owned_display",
+        on_dispose = function(dispose)
+          if route == "abort" then
+            dispose()
+          end
+          return function() end
+        end,
+      }
+      sink:attach(ctx)
+      if route ~= "abort" then
+        sink:set_state("loading", "successor")
+        drain(sink)
+        assert(lines(b)[1]:find("successor", 1, true))
+      end
+      devon.close_all({ client = "producer" })
+      if route ~= "abort" then
+        assert(api.nvim_win_is_valid(w) and api.nvim_buf_is_valid(b))
+        sink:set_state("error", "next")
+        drain(sink)
+        assert(lines(b)[1]:find("next", 1, true))
+        if route == "detach" then
+          sink:detach(ctx)
+          assert(not api.nvim_buf_is_valid(b))
+        end
+      else
+        assert(not api.nvim_buf_is_valid(b))
+      end
+      devon.close_all({ client = "consumer" })
+      assert(not api.nvim_buf_is_valid(b))
+      sink:destroy()
+    end
+  end
+end
+
 function cases.aborted_scratch_adoption()
   for _, route in ipairs({ "dispose", "throw", "writer" }) do
     local creator = devon.log.new({ client = "old" })

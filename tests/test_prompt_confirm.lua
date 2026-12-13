@@ -1755,6 +1755,49 @@ function cases.prompt_enter_without_more_input()
   end)
 end
 
+function cases.prompt_missed_mode_change()
+  for _, embedded in ipairs({ false, true }) do
+    for _, key in ipairs({ "<CR>", "<Esc>" }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api, d = vim.api, require("devon")
+          host=api.nvim_get_current_win()
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+            function(v) results[#results+1]=tostring(v) end)
+          b=api.nvim_get_current_buf()
+        ]],
+          embedded
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        ui.exec([[vim.o.eventignore="ModeChanged"]])
+        ui.input(key)
+        ui.eventually("left insert", "return {vim.fn.mode()=='n'}")
+        ui.eventually("finish without ModeChanged", "return {#results>0,h.phase}")
+        expect(
+          { key == "<CR>" and "draft" or "nil", "ModeChanged", false, true },
+          ui.exec([[
+          return {results[1],vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
+        ]]),
+          "settle without changing host options"
+        )
+        ui.exec([[
+          vim.o.eventignore=""
+          d.close_all({client="draft"})
+          api.nvim_exec_autocmds("ModeChanged",{pattern="i:n"})
+        ]])
+        expect(1, ui.exec("return #results"), "late notification cannot settle twice")
+      end)
+    end
+  end
+end
+
 function cases.prompt_hidden_burst()
   for _, embedded in ipairs({ false, true }) do
     for _, route in ipairs({ "query", "edit", "insert", "visible" }) do
@@ -2699,6 +2742,38 @@ function cases.confirm_hidden_burst()
   end
 end
 
+function cases.confirm_owner_during_subscription()
+  local owner = api.nvim_open_win(0, true, {
+    relative = "editor",
+    row = 0,
+    col = 0,
+    width = 40,
+    height = 8,
+    border = "none",
+  })
+  local results = {}
+  local token = {
+    on_cancel = function()
+      api.nvim_win_set_config(owner, { hide = true })
+      return function()
+        results[#results + 1] = "off"
+      end
+    end,
+    is_cancelled = function()
+      api.nvim_win_set_config(owner, { hide = false })
+      return false
+    end,
+  }
+  local h = devon.confirm({ title = "Approve?", owner_win = owner, cancel_on = token }, function(ok)
+    results[#results + 1] = ok
+  end)
+  if h:is_open() then
+    keys("l<CR>")
+  end
+  api.nvim_win_close(owner, true)
+  expect({ false, "off" }, results, "owner hidden by subscription")
+end
+
 function cases.confirm_native_visibility()
   attached(function(ui)
     for _, route in ipairs({
@@ -2707,6 +2782,8 @@ function cases.confirm_native_visibility()
       "owner",
       "query",
       "reshow",
+      "final_enter",
+      "unload",
       "cleanup",
       "closed",
       "visible",
@@ -2716,6 +2793,7 @@ function cases.confirm_native_visibility()
         local api, route = vim.api, ...
         events = {}
         local function report(value) events[#events + 1] = value end
+        local host = api.nvim_get_current_win()
         local owner = api.nvim_open_win(0, true, {
           relative="editor", row=0, col=0, width=24, height=6, border="none",
         })
@@ -2725,6 +2803,11 @@ function cases.confirm_native_visibility()
           is_cancelled = function()
             if dialog and dialog.phase == "finishing" then
               if route == "query" then hide(owner) end
+              if route == "final_enter" then
+                hide(owner)
+                api.nvim_set_current_win(host)
+                api.nvim_win_set_config(owner, {hide=false})
+              end
               if route == "reshow" then api.nvim_win_set_config(owner, {hide=false}) end
             end
             return false
@@ -2754,10 +2837,28 @@ function cases.confirm_native_visibility()
             pattern=tostring(id), once=true, callback=function() hide(owner) end,
           })
         end
+        local observed
+        if route == "unload" or route == "final_enter" then
+          if route == "unload" then
+            api.nvim_create_autocmd("BufUnload", {
+              buffer=0, once=true, callback=function() hide(owner) end,
+            })
+          end
+          api.nvim_create_autocmd(route=="unload" and "BufWipeout" or "WinEnter", {
+            callback=function()
+              if api.nvim_win_get_config(owner).hide then
+                observed=true
+                if route=="unload" then api.nvim_win_set_config(owner,{hide=false}) end
+                return true
+              end
+            end,
+          })
+        end
         if route == "dialog" then hide(id); assert(api.nvim_get_current_win() == id) end
         if route == "owner" then hide(owner) end
         if route == "closed" then api.nvim_win_close(owner, true) end
         cleanup = function()
+          if route=="unload" or route=="final_enter" then assert(observed,route) end
           assert(not dialog:is_open() and not api.nvim_win_is_valid(id))
           if api.nvim_win_is_valid(owner) then api.nvim_win_close(owner, true) end
           return events

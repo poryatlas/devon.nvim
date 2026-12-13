@@ -536,14 +536,14 @@ local function update_right(pane, binding)
   end
 end
 
-local function sync_display(pane)
+local function sync_display(pane, acquired)
   local current = pane.bufnr
   if pane.lease and current == pane.lease.temp_bufnr then
     current = pane.lease.orig_bufnr
   end
   local had = pane.display_holds ~= nil
   buf._sync_displays(pane, current, pane.binding and pane.binding.ctx.bufnr)
-  if had ~= (pane.display_holds ~= nil) then
+  if acquired or had ~= (pane.display_holds ~= nil) then
     local layout = pane.public._layout
     layout.owned_scratch = false
     for _, other in pairs(layout.panes) do
@@ -774,6 +774,7 @@ local function attach(self, pane, lease, retained_writer)
     attachment = pane.attachment,
     role = pane_role(pane),
     generation = pane.attachment_gen,
+    _layout_managed = true,
     on_dispose = function(callback)
       return dispose:on_cancel(callback)
     end,
@@ -2162,7 +2163,7 @@ function Pane:_takeover(make_binding, on_lost)
   error(errors[1] or "could not take over the pane buffer", 0)
 end
 
-function Pane:set_buf(bufnr, opts)
+local function set_pane_display(self, bufnr, opts)
   local layout, pane = self._layout, self._pane
   if
     layout.destroying
@@ -2217,6 +2218,27 @@ function Pane:set_buf(bufnr, opts)
     end
   end
   return swapped
+end
+
+function Pane:set_buf(bufnr, opts)
+  local pane = self._pane
+  local target = bufnr == 0 and api.nvim_get_current_buf() or bufnr
+  if not pane.winid or not buf._reserve_display(pane, target) then
+    return set_pane_display(self, bufnr, opts)
+  end
+  local ok, result = pcall(set_pane_display, self, target, opts)
+  -- A nested redirect or destroy may already have released this hold.
+  if pane.display_holds and pane.display_holds[target] then
+    if ok then
+      sync_display(pane, true)
+    else
+      pcall(sync_display, pane, true)
+    end
+  end
+  if not ok then
+    error(result, 0)
+  end
+  return result
 end
 
 function Pane:mount(widget)

@@ -649,6 +649,30 @@ if mode == "standalone" then
   second_title:destroy()
   assert(not ui._setup_called)
 end
+-- Client cleanup inside a first mount must precede all deferred output.
+do
+  local b = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(b, 0, -1, false, { "HOST" })
+  local host = api.nvim_get_current_buf()
+  local w = api.nvim_open_win(
+    host,
+    false,
+    { relative = "editor", row = 0, col = 0, width = 25, height = 5, border = "none" }
+  )
+  local tree = ui.tree.new({ client = "mounting", bufnr = b, attachment = "lent_display" })
+  tree:set_state("loading", "late")
+  api.nvim_create_autocmd("BufWinEnter", {
+    buffer = b,
+    once = true,
+    callback = function()
+      ui.close_all({ client = "mounting" })
+    end,
+  })
+  assert(not pcall(tree.mount, tree, w))
+  assert(api.nvim_win_get_buf(w) == host and api.nvim_buf_get_lines(b, 0, 1, false)[1] == "HOST")
+  api.nvim_win_close(w, true)
+  api.nvim_buf_delete(b, { force = true })
+end
 -- A table may take over a standalone log's detached scratch.
 do
   local log = ui.log.new({ client = "before" })
@@ -706,7 +730,19 @@ for _, kind in ipairs({ "log", "tree" }) do
     assert(panel:open())
     local pane = panel:pane("output")
     local original = pane:bufnr()
+    local cleaned
+    if not closed then
+      api.nvim_create_autocmd("BufWinEnter", {
+        buffer = b,
+        once = true,
+        callback = function()
+          ui.close_all({ client = "source" })
+          cleaned = true
+        end,
+      })
+    end
     assert(pane:set_buf(b, { attachment = "owned_display" }))
+    assert(closed or cleaned)
     if kind == "log" then
       sink:append("successor\n")
     else

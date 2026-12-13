@@ -139,8 +139,13 @@ function guard._outside_textlock(deliver)
   local function cancel()
     pending, value = nil, nil
     if autocmd then
-      pcall(vim.api.nvim_del_autocmd, autocmd)
+      local id = autocmd
       autocmd = nil
+      -- A fast cancellation invalidates the delivery immediately. Remove
+      -- just this observer on the main loop, even if a new one is armed.
+      guard.schedule(function()
+        pcall(vim.api.nvim_del_autocmd, id)
+      end)
     end
   end
 

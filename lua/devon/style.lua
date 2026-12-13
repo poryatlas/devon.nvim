@@ -271,24 +271,71 @@ local function target_window(opts)
   end
 end
 
+-- win_call runs its callback on the main Lua thread. A suspended caller
+-- can be reached through a chain of resume arguments or wrap upvalues.
+-- Only follow active C frames, never arbitrary suspended host coroutines.
+local function borrowed_caller(level, frame)
+  local thread
+  while frame and frame.what == "C" do
+    local _, next_thread
+    if frame.func == coroutine.resume then
+      if thread then
+        _, next_thread = debug.getlocal(thread, 0, 1)
+      else
+        _, next_thread = debug.getlocal(level + 1, 1)
+      end
+    else
+      _, next_thread = debug.getupvalue(frame.func, 1)
+    end
+    if type(next_thread) ~= "thread" or coroutine.status(next_thread) ~= "normal" then
+      return
+    end
+    thread = next_thread
+    frame = debug.getinfo(thread, 0, "Sf")
+    if frame and frame.func == vim.api.nvim_win_call then
+      return thread
+    end
+  end
+end
+
 -- With multiple tabs, 0.12 cannot distinguish a same-tab win_call from a
 -- borrowed context. Even a correctly configured float can be clamped to
 -- the foreground height. Defer an unsampled open until outside that call.
-function M._can_sample_height(skip)
+-- The resize helper's return hook passes skip to inspect only its own stack.
+function M._win_call_thread(skip)
   if not skip and vim.fn.tabpagenr("$") == 1 then
-    return true
+    return false
   end
   local level = 2 + (skip or 0)
   while true do
-    local frame = debug.getinfo(level, "f")
+    local frame = debug.getinfo(level, "Sf")
     if not frame then
-      return true
+      if not skip and coroutine.running() then
+        -- A new coroutine resumed inside the callback sees only its own stack.
+        local borrowed, thread
+        vim.fn.luaeval("_A()", function()
+          borrowed, thread = M._win_call_thread()
+        end)
+        return borrowed, thread
+      end
+      return false
     end
     if frame.func == vim.api.nvim_win_call then
-      return false
+      return true, coroutine.running()
+    end
+    if not skip and frame.what == "C" then
+      local thread = borrowed_caller(level, frame)
+      if thread then
+        return true, thread
+      end
     end
     level = level + 1
   end
+end
+
+function M._tabline_rows()
+  local tabs = vim.o.showtabline
+  return (tabs == 2 or (tabs == 1 and vim.fn.tabpagenr("$") > 1)) and 1 or 0
 end
 
 -- Older releases expose the foreground cmdheight even inside a background
@@ -302,13 +349,12 @@ function M._editor_rect(tab, previous, watcher)
     cmdheight = api.nvim_get_option_value("cmdheight", { tab = tab })
   elseif watcher and vim.fn.tabpagenr("$") > 1 then
     cmdheight = watcher.cmdheight
-  elseif current == tab and M._can_sample_height() then
+  elseif current == tab and not M._win_call_thread() then
     cmdheight = vim.o.cmdheight
   elseif previous and previous.tab == tab then
     cmdheight = previous.cmdheight
   end
-  local tabs = vim.o.showtabline
-  local row = (tabs == 2 or (tabs == 1 and #api.nvim_list_tabpages() > 1)) and 1 or 0
+  local row = M._tabline_rows()
   local status = vim.o.laststatus >= 2
   if vim.o.laststatus == 1 then
     status = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1] ~= "leaf"

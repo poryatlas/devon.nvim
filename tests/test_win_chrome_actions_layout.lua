@@ -3589,6 +3589,68 @@ function cases.layout_reservations()
   end)
 end
 
+function cases.layout_reservation_moves_origin()
+  with_input(function(ui)
+    ui.resize(80, 22)
+    ui.exec([[
+      local api, d = vim.api, require("devon")
+      vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 1
+      local host = api.nvim_get_current_win()
+      local popup = d.win.new("float", { enter = false, width = 24, height = 23, border = "none" })
+      local id = assert(popup:open())
+      local count = 0
+      local widget = { attach = function() end, detach = function() end, destroy = function() end,
+        on_resize = function() count = count + 1 end }
+      local code, lines = api.nvim_create_buf(false, true), {}
+      for i = 1, 90 do lines[i] = tostring(i) end
+      api.nvim_buf_set_lines(code, 0, -1, false, lines)
+      local layout = d.layout.new({ mode = "float", hysteresis = 0, panes = {
+        { name = "main", widget = widget }, { name = "detail", role = "code", bufnr = code },
+      } })
+      assert(layout:open())
+      local main, detail = assert(layout:winid("main")), assert(layout:winid("detail"))
+      api.nvim_win_call(detail, function() vim.fn.winrestview({ lnum = 40, topline = 37 }) end)
+      local function view() return api.nvim_win_call(detail, vim.fn.winsaveview) end
+      local original = view()
+      function move_bar(row, through_user)
+        local function change()
+          vim.o.laststatus = row == 1 and 0 or 2
+          vim.o.showtabline = row == 1 and 2 or 0
+        end
+        count = 0
+        if through_user then
+          api.nvim_create_autocmd("User", { pattern = "MoveBar", once = true, callback = change })
+          api.nvim_exec_autocmds("User", { pattern = "MoveBar" })
+        else
+          change()
+        end
+      end
+      function aligned(row, expected)
+        local function top(w) return api.nvim_win_get_position(w)[1] end
+        local function cfg(w) return api.nvim_win_get_config(w) end
+        local live = view()
+        assert(popup:winid() == id and layout:winid("main") == main and layout:winid("detail") == detail)
+        assert(api.nvim_get_current_win() == main and layout:orientation() == "vertical")
+        assert(live.lnum == original.lnum and live.topline == original.topline)
+        local actual = { top(host), top(id), top(main), cfg(id).row, cfg(main).row,
+          cfg(id).height, api.nvim_win_get_height(id), count }
+        return { vim.deep_equal(actual, { row, row, row, row, row, 20, 20, expected }), actual }
+      end
+      function release() layout:destroy(); popup:destroy() end
+    ]])
+    ui.eventually("initial placement", "return aligned(0, 0)")
+    for _, through_user in ipairs({ false, true }) do
+      for _, row in ipairs({ 1, 0 }) do
+        ui.exec("move_bar(...)", row, through_user)
+        ui.eventually("same-height reservation moved", "return aligned(...)", row, 1)
+        ui.exec("for i=1,3 do vim.api.nvim_exec_autocmds('SafeState', {}) end")
+        ui.eventually("stable placement", "return aligned(...)", row, 1)
+      end
+    end
+    ui.exec("release()")
+  end)
+end
+
 function cases.layout_background_height()
   with_input(function(ui)
     ui.resize(80, 22)
@@ -3758,10 +3820,11 @@ end
 function cases.first_open_in_temporary_tab()
   with_input(function(ui)
     ui.resize(80, 24)
-    for _, explicit in ipairs({ false, true }) do
-      ui.exec(
-        [[
-        local api, d, explicit = vim.api, require("devon"), ...
+    for _, route in ipairs({ "direct", "inner", "outer", "resume", "mixed" }) do
+      for _, explicit in ipairs({ false, true }) do
+        ui.exec(
+          [[
+        local api, d, explicit, route = vim.api, require("devon"), ...
         vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
         local tab, host = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
         local lines = {}
@@ -3780,7 +3843,7 @@ function cases.first_open_in_temporary_tab()
           local opened = layout:open()
           if id then
             assert(api.nvim_win_get_config(id).height == 23 and api.nvim_win_get_height(id) == 23,
-              "first open borrowed command height")
+              route .. " first open borrowed command height")
           end
           if opened then
             assert(layout:orientation() == "vertical")
@@ -3788,17 +3851,29 @@ function cases.first_open_in_temporary_tab()
           end
           assert((id ~= nil) == opened)
         end
-        api.nvim_win_call(host, function()
+        local function borrowed()
           popup = d.win.new("float", { tabpage = explicit and tab or nil, enter = false,
             height = 23, width = 24, border = "none" })
           layout = d.layout.new({ mode = "float", hysteresis = 0,
             panes = { { name = "main" }, { name = "detail" } } })
-          open()
+          if route == "inner" or route == "mixed" then
+            assert(coroutine.resume(coroutine.create(open)))
+          else
+            open()
+          end
           assert(id or (not separate and #api.nvim_tabpage_list_wins(tab) == 1))
-        end)
+        end
+        local function call() api.nvim_win_call(host, borrowed) end
+        if route == "outer" or route == "mixed" then
+          coroutine.wrap(call)()
+        elseif route == "resume" then
+          assert(coroutine.resume(coroutine.create(call)))
+        else
+          call()
+        end
         assert(api.nvim_get_current_win() == other and vim.o.cmdheight == 6)
         api.nvim_set_current_tabpage(tab)
-        if not id then open() end
+        if not id then coroutine.wrap(open)() end
         assert(id and popup:winid() == id and api.nvim_win_get_config(id).height == 23)
         assert(api.nvim_win_get_height(id) == 23 and layout:orientation() == "vertical")
         assert(detail and layout:winid("detail") == detail)
@@ -3810,8 +3885,10 @@ function cases.first_open_in_temporary_tab()
         vim.cmd.tabclose()
         assert(api.nvim_get_current_win() == host and vim.o.cmdheight == 1)
       ]],
-        explicit
-      )
+          explicit,
+          route
+        )
+      end
     end
   end)
 end
@@ -4350,6 +4427,52 @@ function cases.actions_insert_user_priority()
   end)
 end
 
+function cases.cleanup_during_display_swap()
+  for _, mode in ipairs({ "float", "split" }) do
+    for _, layout in ipairs({ false, true }) do
+      for _, redirect in ipairs({ false, true }) do
+        local source = devon.log.new({ client = "source" })
+        local b = source:bufnr()
+        source:detach()
+        local reader = layout
+            and devon.layout.new({ mode = mode, client = "reader", panes = { { name = "data" } } })
+          or devon.win.new(mode, { client = "reader" })
+        assert(reader:open())
+        local handle = layout and reader:pane("data") or reader
+        local w, original = handle:winid(), handle:bufnr()
+        local other = redirect and api.nvim_create_buf(false, true)
+        local closed
+        api.nvim_create_autocmd("BufWinEnter", {
+          buffer = b,
+          once = true,
+          callback = function()
+            devon.close_all({ client = "source" })
+            closed = true
+            if redirect then
+              api.nvim_win_set_buf(w, other)
+            end
+          end,
+        })
+        local function bind(target)
+          return handle:set_buf(target, { attachment = "owned_display" })
+        end
+        local result = bind(b)
+        assert(closed and api.nvim_win_is_valid(w), mode .. " lost the reader")
+        expect(not redirect, result, "only accepted swaps succeed")
+        expect(other or b, api.nvim_win_get_buf(w), "preserve the chosen buffer")
+        devon.close_all({ client = "source" })
+        expect(not redirect, api.nvim_buf_is_valid(b), "release the rejected display")
+        assert(bind(original))
+        assert(not api.nvim_buf_is_valid(b))
+        reader:destroy()
+        if other then
+          api.nvim_buf_delete(other, { force = true })
+        end
+      end
+    end
+  end
+end
+
 function cases.reentrant_display_handoff()
   local function display(client)
     local log = devon.log.new({ client = client })
@@ -4571,7 +4694,7 @@ function cases.actions_reentrant_selection()
   end
 end
 
-function cases.actions_delete_redirect()
+function cases.actions_host_redirect()
   with_input(function(ui)
     ui.exec([[
       local api = vim.api
@@ -4587,7 +4710,7 @@ function cases.actions_delete_redirect()
         api.nvim_set_current_line("a")
         api.nvim_win_set_cursor(0,{1,0})
         local side
-        if event~="DirChanged" then side=api.nvim_create_buf(true,false) end
+        if event:sub(1,3)=="Buf" then side=api.nvim_create_buf(true,false) end
         hits,read = 0,""
         local sub=require("devon").actions.attach(0, {{mode=binding,key="jk",
           fn=function() hits=hits+1 end}}, {winid=pane,help_key=false})
@@ -4597,7 +4720,10 @@ function cases.actions_delete_redirect()
           if route=="rebind" and vim.fn.maparg("j",mode)=="OLD" then
             vim.keymap.set(mode,"j","NEW",{buffer=true})
           end
-          if side then api.nvim_buf_delete(side,{force=true}) else vim.cmd("lcd ..") end
+          if side then api.nvim_buf_delete(side,{force=true})
+          elseif event=="DirChanged" then vim.cmd("lcd ..")
+          elseif event=="ColorScheme" then vim.cmd("colorscheme default")
+          else api.nvim_exec_autocmds(event,{}) end
         end,{buffer=true})
         api.nvim_create_autocmd(event,{buffer=side,once=true,callback=function()
           if route=="read" then read=vim.fn.getcharstr() end
@@ -4608,14 +4734,22 @@ function cases.actions_delete_redirect()
           assert(vim.on_key()==listeners)
           if route=="rebind" then vim.keymap.del(mode,"j",{buffer=true}) end
           vim.keymap.del(mode,"<F4>",{buffer=true})
-          if not side then
+          if event=="DirChanged" then
             api.nvim_win_call(reverse and pane or host,function() vim.cmd.lcd(vim.fn.fnameescape(root)) end)
           end
         end
       end
     ]])
     for _, mode in ipairs({ "i", "c" }) do
-      for _, event in ipairs({ "DirChanged", "BufDelete", "BufWipeout", "BufUnload" }) do
+      for _, event in ipairs({
+        "ColorScheme",
+        "VimResized",
+        "WinResized",
+        "DirChanged",
+        "BufDelete",
+        "BufWipeout",
+        "BufUnload",
+      }) do
         for _, route in ipairs({ "in", "out", "read", "stay", "detach", "rebind" }) do
           ui.exec("prepare(...)", mode, route == "read" and mode or "!", event, route)
           ui.input(mode == "i" and "i" or ":")
@@ -4733,7 +4867,7 @@ function cases.actions_shared_prefix_restore()
       vim.cmd.vsplit()
       local pane=api.nvim_get_current_win()
       api.nvim_set_current_win(host)
-      function prepare(mode,short_first,action_first,route)
+      function prepare(mode,short_first,action_first,route,rebind)
         hit=""
         local function order(short) return short and {"j","jk"} or {"jk","j"} end
         local function map(k) hit=k end
@@ -4748,51 +4882,79 @@ function cases.actions_shared_prefix_restore()
           return require("devon").actions.attach(0,items,{winid=pane,help_key=false})
         end
         local function replace()
-          vim.keymap.set("n","jk",function()map("new")end,{buffer=true})
+          if rebind then
+            local key,scope=rebind[1],rebind[2]
+            if rebind[3] then vim.keymap.del(mode,key,{buffer=true}) end
+            vim.keymap.set(scope,key,function()map("new")end,{buffer=true,nowait=key=="j"})
+          end
         end
-        if route~="native" and route~="native_replace" then
+        if route~="native" then
           local separate=route=="reverse" or route=="ordered"
+          if route=="long" then specs={specs[action_first and 2 or 1]} end
           local one=attach(separate and {specs[1]} or specs)
           local two=separate and attach({specs[2]})
           api.nvim_set_current_win(pane)
           if route=="focus" then api.nvim_set_current_win(host) end
-          if route=="replace" then replace() end
+          if route=="cycle" then
+            api.nvim_set_current_win(host)
+            api.nvim_set_current_win(pane)
+          end
+          replace()
           if route=="reverse" then two:detach() end
           one:detach()
           if route=="ordered" then two:detach() end
           api.nvim_set_current_win(host)
-        elseif route=="native_replace" then
+        else
           replace()
         end
       end
-      function reset(mode)
-        local result=hit
-        vim.keymap.del(mode,"j",{buffer=true})
-        vim.keymap.del(mode,"jk",{buffer=true})
+      function reset()
+        local result={hit}
+        for _,m in ipairs(api.nvim_buf_get_keymap(0,"n")) do
+          if m.lhs=="j" or m.lhs=="jk" then result[#result+1]=m.lhs end
+        end
+        -- A widened rebind also occupies the visual, select and operator modes.
+        vim.keymap.del("","j",{buffer=true})
+        vim.keymap.del("","jk",{buffer=true})
         return result
       end
     ]])
     for _, mode in ipairs({ "n", "" }) do
       for _, short in ipairs({ false, true }) do
         for _, first in ipairs({ false, true }) do
-          local function read(route)
-            ui.exec("prepare(...)", mode, short, first, route)
+          local function read(route, rebind)
+            ui.exec("prepare(...)", mode, short, first, route, rebind)
             ui.input("j")
             vim.wait(25)
             local blocked = ui.rpc("nvim_get_mode").blocking
             ui.input("k")
             vim.wait(15)
-            return { blocked, ui.exec("return reset(...)", mode) }
+            return { blocked, ui.exec("return reset()") }
           end
           local native = read("native")
           for _, route in ipairs({ "batch", "reverse", "ordered", "focus" }) do
             expect(native, read(route), vim.inspect({ mode, short, first, route }))
           end
+          local long = { "jk", "n" }
           expect(
-            read("native_replace"),
-            read("replace"),
+            read("native", long),
+            read("batch", long),
             vim.inspect({ mode, short, first, "replace" })
           )
+          if mode == "n" then
+            for _, scope in ipairs({ "n", "" }) do
+              local recreate = { "j", scope, true }
+              expect(read("native", recreate), read("batch", recreate), "recreated short mapping")
+            end
+          else
+            for _, scope in ipairs({ "", "n" }) do
+              local key = { "j", scope }
+              local control = read("native", key)
+              for _, route in ipairs({ "batch", "reverse", "ordered", "long", "cycle" }) do
+                expect(control, read(route, key), vim.inspect({ mode, short, first, scope, route }))
+              end
+            end
+          end
         end
       end
     end
