@@ -1354,30 +1354,10 @@ function M.new(mode, opts)
   opts = opts or {}
   local base_role = opts.role or "panel"
   local attachment = opts.attachment
-  local bufnr, owned_bufnr
-  if opts.bufnr == nil then
-    attachment = attachment or "owned_display"
-    bufnr = buf.create_scratch({
-      role = base_role,
-      client = opts.client,
-      attachment = attachment,
-      filetype = opts.filetype,
-    })
-    owned_bufnr = bufnr
-  else
-    bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
-    attachment = attachment_mode(bufnr, attachment, base_role)
-  end
-
   local self = setmetatable({
     mode = mode,
     state = "closed",
-    _bufnr = bufnr,
-    -- Buffer swaps preserve the constructor's scratch allocation for disposal.
-    owned_bufnr = owned_bufnr,
     layout_managed = opts._layout_managed,
-    attachment = attachment,
-    role = attachment == "borrowed_readonly" and "code" or base_role,
     base_role = base_role,
     client = opts.client,
     style = vim.tbl_extend("force", {}, opts),
@@ -1387,17 +1367,33 @@ function M.new(mode, opts)
     chrome_slots = { left = opts.title, center = opts.center, right = opts.footer },
     applied_options = {},
   }, Win)
-  if owned_bufnr then
-    buf._hold_display(owned_bufnr, self, true)
-  elseif not self.layout_managed then
-    buf._sync_displays(self, bufnr)
+  if opts.bufnr == nil then
+    attachment = attachment or "owned_display"
+    self._bufnr = buf.create_scratch({
+      _owner = self,
+      role = base_role,
+      client = opts.client,
+      attachment = attachment,
+      filetype = opts.filetype,
+    })
+    -- Buffer swaps preserve the constructor's scratch allocation for disposal.
+    self.owned_bufnr = self._bufnr
+  else
+    self._bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
+    attachment = attachment_mode(self._bufnr, attachment, base_role)
+    if not self.layout_managed then
+      buf._sync_displays(self, self._bufnr)
+    end
   end
-  self.owned_scratch = owned_bufnr ~= nil or self.display_holds ~= nil
+  self.attachment = attachment
+  self.role = attachment == "borrowed_readonly" and "code" or base_role
+  self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
   self.registry_id = guard.register_instance({
     client = opts.client,
     owned_scratch = self.owned_scratch,
     destroy = function()
       self:destroy()
+      return self.state == "destroyed"
     end,
   })
   return self
@@ -1463,7 +1459,7 @@ end
 function Win:open(cfg)
   reconcile_close(self, self._winid)
   assert(self.state ~= "destroyed", "cannot open destroyed DevonWin")
-  if self.opening or self.closing or self.destroying then
+  if self.opening or self.closing or self.destroying or self.destroy_requested then
     return nil
   end
   if self:is_open() then
@@ -1684,11 +1680,19 @@ function Win:close()
   self.closing = true
   local ok, err = pcall(close_window, self)
   self.closing = nil
+  if ok and self.style.on_close then
+    ok, err = pcall(self.style.on_close)
+  end
+  -- WinClosed may have requested destruction while the native window
+  -- was still closing. Finish disposal even when on_close failed.
+  if self.destroy_requested and self.state == "closed" then
+    local disposed, failure = pcall(self.destroy, self)
+    if ok and not disposed then
+      error(failure, 0)
+    end
+  end
   if not ok then
     error(err, 0)
-  end
-  if self.style.on_close then
-    self.style.on_close()
   end
 end
 
@@ -1964,9 +1968,14 @@ function Win:scroll(delta)
 end
 
 function Win:destroy()
-  if self.state == "destroyed" or self.destroying or self.closing then
+  if self.state == "destroyed" or self.destroying then
     return
   end
+  if self.closing then
+    self.destroy_requested = true
+    return
+  end
+  self.destroy_requested = nil
   self.destroying = true
   local closed, close_error = pcall(self.close, self)
   local disposed, dispose_error = true, nil

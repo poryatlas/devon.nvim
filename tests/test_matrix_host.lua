@@ -791,6 +791,95 @@ do
   ui.close_all({ client = "reader" })
   assert(not api.nvim_buf_is_valid(b))
 end
+-- A FileType callback can adopt a display before its constructor returns.
+for _, kind in ipairs({ "float", "split", "layout" }) do
+  for _, route in ipairs({ "retain", "release", "rollback" }) do
+    local b, successor, winid
+    local valid = api.nvim_buf_is_valid
+    api.nvim_create_autocmd("FileType", {
+      pattern = "devoncase",
+      once = true,
+      callback = function(ev)
+        b = ev.buf
+        successor = ui.win.new(
+          "float",
+          { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+        )
+        winid = assert(successor:open())
+        if route == "release" then
+          ui.close_all({ client = "B" })
+        elseif route == "rollback" then
+          -- Reject the creator's final validity check after B has opened.
+          -- FileType callback errors alone need not fail an option write.
+          api.nvim_buf_is_valid = function(id)
+            if id == b then
+              error("reject creator")
+            end
+            return valid(id)
+          end
+        end
+      end,
+    })
+    local ok, creator = pcall(function()
+      if kind == "layout" then
+        return ui.layout.new({ client = "A", panes = { { name = "data", filetype = "devoncase" } } })
+      end
+      return ui.win.new(kind, { client = "A", enter = false, filetype = "devoncase" })
+    end)
+    api.nvim_buf_is_valid = valid
+    assert(ok == (route ~= "rollback"), tostring(creator))
+    if not ok then
+      assert(tostring(creator):find("reject creator", 1, true))
+    end
+    assert(b and api.nvim_buf_is_valid(b), kind)
+    if route == "release" then
+      assert(not api.nvim_win_is_valid(winid))
+      assert(creator:open())
+    else
+      assert(api.nvim_win_get_buf(winid) == b)
+    end
+    ui.close_all({ client = "A" })
+    if route ~= "release" then
+      assert(api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == b, kind)
+      successor:close()
+      assert(successor:open())
+      ui.close_all({ client = "B" })
+    end
+    assert(not api.nvim_buf_is_valid(b), kind)
+  end
+end
+
+-- A client may ask for disposal during native close. Other holders keep
+-- the display, even when the original owner can no longer reopen it.
+for _, kind in ipairs({ "float", "split", "layout" }) do
+  local owner
+  if kind == "layout" then
+    owner = ui.layout.new({ client = "A", panes = { { name = "panel" } } })
+  else
+    owner = ui.win.new(kind, { client = "A", enter = false })
+  end
+  assert(owner:open())
+  local view = kind == "layout" and owner:pane("panel") or owner
+  local b, w = view:bufnr(), view:winid()
+  local successor = ui.win.new("float", { client = "B", bufnr = b, enter = false })
+  local other = assert(successor:open())
+  local ok, err
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(w),
+    once = true,
+    callback = function()
+      ok, err = pcall(ui.close_all, { client = "A" })
+    end,
+  })
+  owner:close()
+  assert(ok, err)
+  ui.close_all({ client = "A" })
+  assert(owner.state == "destroyed" and not pcall(owner.open, owner), kind)
+  assert(api.nvim_win_get_buf(other) == b)
+  ui.close_all({ client = "B" })
+  assert(not api.nvim_buf_is_valid(b))
+end
+
 client.destroy()
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then

@@ -1709,6 +1709,86 @@ function cases.prompt_title_across_relayout()
   end)
 end
 
+function cases.prompt_cancel_during_insert_enter()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({ "client", "direct", "burst", "stable", "redirect", "insert" }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"line1","line2"})
+          api.nvim_win_set_cursor(host,{1,0})
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          ]],
+          embedded
+        )
+        if route == "insert" then
+          ui.input("i")
+          ui.eventually("host insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec(
+          [[
+          local route=...
+          if route=="redirect" then
+            other=api.nvim_open_win(api.nvim_create_buf(false,true),false,{split="right",win=host})
+          end
+          if route~="stable" and route~="insert" then
+            api.nvim_create_autocmd("InsertEnter",{once=true,callback=function()
+              assert(vim.fn.mode()=="n")
+              if route=="redirect" then api.nvim_set_current_win(other) end
+              if route=="direct" then h:cancel() else d.close_all({client="draft"}) end
+              if route=="burst" then h:cancel(); vim.wait(5) end
+            end})
+          end
+          local function open()
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+              function(v) results[#results+1]=tostring(v) end)
+            b=api.nvim_get_current_buf()
+          end
+          if route=="burst" then vim.keymap.set("n","<F4>",open,{buffer=true}) else open() end
+          ]],
+          route
+        )
+        if route == "burst" then
+          ui.input("<F4>j")
+        elseif route == "stable" or route == "insert" then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec("d.close_all({client='draft'})")
+        end
+        ui.eventually("prompt cancelled", "return {#results>0, h.phase}")
+        vim.wait(30)
+        ui.input("j")
+        vim.wait(50)
+        local insert = route == "insert"
+        local expected_mode = (insert or route == "redirect") and "i" or "n"
+        expect(
+          {
+            { "nil" },
+            true,
+            false,
+            expected_mode,
+            insert and "jline1" or "line1",
+            expected_mode == "i" and 1 or 2,
+          },
+          ui.exec([[
+          d.close_all({client="draft"})
+          return {results,api.nvim_get_current_win()==(other or host),api.nvim_buf_is_valid(b),
+            vim.fn.mode(),api.nvim_buf_get_lines(api.nvim_win_get_buf(host),0,1,false)[1],
+            api.nvim_win_get_cursor(host)[1]}
+          ]]),
+          route
+        )
+      end)
+    end
+  end
+end
+
 function cases.prompt_enter_without_more_input()
   attached(function(ui)
     for _, embedded in ipairs({ false, true }) do
@@ -1755,6 +1835,107 @@ function cases.prompt_enter_without_more_input()
   end)
 end
 
+function cases.prompt_commit_without_safe_state()
+  for _, embedded in ipairs({ false, true }) do
+    for _, route in ipairs({
+      "single",
+      "all",
+      "burst",
+      "paste",
+      "complete",
+      "locked",
+      "empty",
+      "cancel",
+      "redirect",
+    }) do
+      attached(function(ui)
+        ui.exec(
+          [[
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"first","second"})
+          if ... then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          results={}
+          h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+            function(v)
+              api.nvim_put({}, "c", false, false)
+              results[#results+1]=tostring(v)
+            end)
+          b=api.nvim_get_current_buf()
+          vim.keymap.set("i","<F3>",function() vim.wait(10); return "" end,{buffer=true,expr=true})
+          vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(host) end,{buffer=true})
+          ]],
+          embedded
+        )
+        ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        local ignored = route == "all" and "all" or "SafeState"
+        ui.exec([[vim.o.eventignore=...]], ignored)
+        if route == "paste" then
+          ui.rpc("nvim_paste", "中\n\nไทย", true, -1)
+        elseif route == "complete" then
+          ui.exec([[
+            vim.o.completeopt="menuone,noinsert,noselect"
+            vim.fn.complete(1,{"draftX","draftY"})
+          ]])
+          ui.eventually("completion visible", "return {vim.fn.pumvisible()==1}")
+          ui.input("<C-n><CR>")
+          ui.eventually(
+            "accept only",
+            "return {vim.fn.pumvisible()==0 and vim.fn.getline(1)=='draftX'}"
+          )
+          expect(0, ui.exec("return #results"), "accept does not commit")
+        end
+        local keys = {
+          single = "<CR>",
+          all = "<CR>",
+          burst = "<CR>more<CR>",
+          complete = "<CR>",
+          locked = "<CR><F3>more",
+          empty = "<CR><F3>",
+          paste = "<CR><CR>",
+          cancel = "<CR><Esc>",
+          redirect = "<CR><F4>",
+        }
+        ui.input(keys[route])
+        if route == "single" or route == "all" or route == "empty" then
+          -- Let the child drain this batch without another input or RPC.
+          vim.wait(300)
+          ui.input("j")
+        end
+        ui.eventually("prompt finished", "return {#results>0, h.phase}")
+        local values = {
+          single = "draft",
+          all = "draft",
+          burst = "draftmore",
+          complete = "draftX",
+          locked = "draftmore",
+          empty = "draft",
+          paste = "draft中  ไทย",
+          cancel = "nil",
+          redirect = "nil",
+        }
+        expect(
+          { { values[route] }, ignored, false, true },
+          ui.exec([[
+            return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),api.nvim_get_current_win()==host}
+          ]]),
+          route
+        )
+        if route == "single" or route == "all" or route == "empty" then
+          expect({ 2, "first" }, ui.exec("return {vim.fn.line('.'),vim.fn.getline(1)}"), route)
+        end
+        ui.exec([[vim.o.eventignore=""; api.nvim_exec_autocmds("SafeState",{})]])
+        vim.wait(15)
+        expect(1, ui.exec("return #results"), "late SafeState cannot submit twice")
+      end)
+    end
+  end
+end
+
 function cases.prompt_missed_mode_change()
   for _, embedded in ipairs({ false, true }) do
     for _, key in ipairs({ "<CR>", "<Esc>" }) do
@@ -1794,6 +1975,61 @@ function cases.prompt_missed_mode_change()
         ]])
         expect(1, ui.exec("return #results"), "late notification cannot settle twice")
       end)
+    end
+  end
+end
+
+function cases.prompt_reentry_without_mode_change()
+  for _, embedded in ipairs({ false, true }) do
+    for _, redirect in ipairs({ false, true }) do
+      for _, ignored in ipairs({ "", "ModeChanged" }) do
+        attached(function(ui)
+          ui.exec(
+            [[
+            api,d=vim.api,require("devon")
+            host=api.nvim_get_current_win()
+            other=api.nvim_open_win(api.nvim_create_buf(false,true),false,{split="right"})
+            if ... then
+              form=d.layout.new({mode="float",panes={{name="entry"}}})
+              assert(form:open())
+              api.nvim_set_current_win(host)
+            end
+            results={}
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
+              function(v) results[#results+1]=tostring(v) end)
+            b=api.nvim_get_current_buf()
+            vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(other) end,{buffer=true})
+            ]],
+            embedded
+          )
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+          ui.exec("vim.o.eventignore=...", ignored)
+          ui.input(redirect and "<Esc>iX<F4>" or "<Esc>iX")
+          ui.eventually("cancel on first leave", "return {#results>0,h.phase,vim.fn.getline(1)}")
+          expect(
+            { { "nil" }, ignored, false, true, "i" },
+            ui.exec(
+              [[
+              return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),
+                api.nvim_get_current_win()==(... and other or host),vim.fn.mode()}
+            ]],
+              redirect
+            ),
+            "settle despite immediate reentry"
+          )
+          ui.input("Z")
+          ui.eventually("host owns input", "return {vim.fn.getline(1)=='Z'}")
+          ui.exec([[
+            vim.o.eventignore=""
+            d.close_all({client="draft"})
+            d.close_all({client="draft"})
+            api.nvim_exec_autocmds("ModeChanged",{pattern="i:n"})
+            api.nvim_exec_autocmds("InsertLeave",{})
+          ]])
+          vim.wait(15)
+          expect(1, ui.exec("return #results"), "late leave and cleanup cannot cancel twice")
+        end)
+      end
     end
   end
 end
@@ -2738,6 +2974,55 @@ function cases.confirm_hidden_burst()
       local allowed = route == "visible"
       expect({ allowed }, ui.exec("return calls"), route)
       expect({ allowed, allowed }, ui.exec("return queries"), route .. " visibility")
+    end)
+  end
+end
+
+function cases.confirm_last_select_listener()
+  for _, route in ipairs({ "owner", "dialog", "peer", "visible", "error" }) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local a,route=vim.api,...
+        local owner=a.nvim_open_win(a.nvim_create_buf(false,true),true,
+          {relative="editor",row=0,col=0,width=40,height=8,border="none"})
+        results={}
+        local function record(s) results[#results+1]=s end
+        local token={is_cancelled=function() return false end,
+          on_cancel=function()return function()record("off")end end}
+        local h=require("devon").confirm({title="Approve?",owner_win=owner,cancel_on=token},
+          function(v)record("done "..tostring(v))end)
+        local target=route=="dialog" and a.nvim_get_current_win() or owner
+        h:on("select",function()
+          if route~="visible" then a.nvim_win_set_config(target,{hide=true}) end
+          if route=="error" then error("select failed") end
+        end)
+        if route=="peer" then h:on("select",function()record("unexpected")end) end
+        h:on("confirm",function()record("confirm")end)
+        h:on("cancel",function()record("cancel")end)
+        h:on("close",function(v)record("close "..tostring(v))end)
+        vim.keymap.set("n","<F4>",function()
+          assert(a.nvim_win_get_config(target).hide==(route~="visible"))
+          a.nvim_win_set_config(target,{hide=false})
+        end,{buffer=true})
+        if route=="error" then
+          vim.keymap.set("n","l",function()
+            local ok,err=pcall(h._select,h,"confirm")
+            assert(not ok and tostring(err):find("select failed",1,true))
+          end,{buffer=true})
+        end
+      ]],
+        route
+      )
+      ui.input("l<F4><CR>")
+      ui.eventually("select cleanup", "return {#results>=4,results}")
+      local allowed = route == "visible"
+      expect({
+        allowed and "confirm" or "cancel",
+        "close " .. tostring(allowed),
+        "done " .. tostring(allowed),
+        "off",
+      }, ui.exec("return results"), route)
     end)
   end
 end

@@ -257,14 +257,19 @@ function guard._modal_events(names, done)
 
   local function deliver(event, active, ...)
     local failure
+    if active and not active() then
+      return
+    end
     for _, entry in ipairs(vim.list_slice(listeners[event])) do
-      if active and not active() then
-        break
-      end
       if entry.callback then
         local ok, err = pcall(entry.callback, ...)
         if not ok and not failure then
           failure = { err = err }
+        end
+        -- Observe a lost owner before another key can restore it, even
+        -- when the last listener was the one to hide it or raise an error.
+        if active and not active() then
+          break
         end
       end
     end
@@ -446,14 +451,14 @@ end
 ---@field id integer
 ---@field client? string
 ---@field owned_scratch boolean
----@field destroy fun()
+---@field destroy fun():boolean? A false result keeps a deferred disposal registered.
 
 ---@type { instances: table<integer, DevonLifecycleEntry> }
 local registry = { instances = {} }
 local destroying = {}
 local last_instance_id = 0
 
----@param entry { client?: string, owned_scratch: boolean, destroy: fun() }
+---@param entry { client?: string, owned_scratch: boolean, destroy: fun():boolean? }
 ---@return integer
 function guard.register_instance(entry)
   vim.validate("entry", entry, "table")
@@ -505,14 +510,14 @@ function guard.close_all(opts)
   for _, entry in ipairs(matching) do
     if instances[entry.id] == entry and not destroying[entry.id] then
       destroying[entry.id] = true
-      local ok, err = pcall(entry.destroy)
+      local ok, result = pcall(entry.destroy)
       destroying[entry.id] = nil
       if ok then
-        if instances[entry.id] == entry then
+        if result ~= false and instances[entry.id] == entry then
           instances[entry.id] = nil
         end
       elseif not failed then
-        failed, first_error = true, err
+        failed, first_error = true, result
       end
     end
   end

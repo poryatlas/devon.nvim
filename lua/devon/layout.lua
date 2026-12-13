@@ -2351,10 +2351,24 @@ function M.new(spec)
           opts[key] = spec[key]
         end
       end
+      local pane = {
+        name = pane_spec.name,
+        index = index,
+        opts = opts,
+        size = pane_spec.size,
+        attachment_gen = 0,
+        is_visible = false,
+        widget = pane_spec.widget,
+        actions = pane_spec.actions or {},
+        slots = { left = opts.title, center = opts.center, right = opts.footer },
+        views = {},
+        mapping_states = {},
+      }
       local bufnr, attachment, owned_bufnr = pane_spec.bufnr, pane_spec.attachment
       if bufnr == nil then
         attachment = attachment or "owned_display"
         bufnr = buf.create_scratch({
+          _owner = pane,
           role = opts.role,
           client = self.client,
           attachment = attachment,
@@ -2370,27 +2384,10 @@ function M.new(spec)
           or (record and record.mode)
           or "lent_display"
       end
-      local pane = {
-        name = pane_spec.name,
-        index = index,
-        opts = opts,
-        size = pane_spec.size,
-        bufnr = bufnr,
-        owned_bufnr = owned_bufnr,
-        attachment = attachment,
-        attachment_gen = 0,
-        is_visible = false,
-        widget = pane_spec.widget,
-        actions = pane_spec.actions or {},
-        slots = { left = opts.title, center = opts.center, right = opts.footer },
-        views = {},
-        mapping_states = {},
-      }
+      pane.bufnr, pane.owned_bufnr, pane.attachment = bufnr, owned_bufnr, attachment
       -- A closed layout can reopen this standalone display without
       -- keeping a writer (or even a window) attached in the meantime.
-      if owned_bufnr then
-        buf._hold_display(bufnr, pane, true)
-      else
+      if not owned_bufnr then
         buf._sync_displays(pane, bufnr)
         if pane.display_holds then
           self.owned_scratch = true
@@ -2404,6 +2401,7 @@ function M.new(spec)
       owned_scratch = self.owned_scratch,
       destroy = function()
         self:destroy()
+        return self.state == "destroyed"
       end,
     })
   end)

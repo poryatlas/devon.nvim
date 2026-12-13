@@ -119,6 +119,10 @@ function Prompt:_stop_work()
   self.updates.cancel()
   self.change_delivery.cancel()
   self.finish_delivery.cancel()
+  if self.commit_retry and not self.commit_retry:is_closing() then
+    self.commit_retry:close()
+  end
+  self.commit_retry = nil
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
     self.augroup = nil
@@ -234,6 +238,11 @@ function Prompt:_finish(value, external)
   self.finish_delivery.run(value)
 end
 
+local function ignored(event)
+  local events = "," .. vim.o.eventignore:lower() .. ","
+  return events:find(",all,", 1, true) or events:find("," .. event .. ",", 1, true)
+end
+
 function Prompt:_begin_finish(value)
   local external = self.native_closed
   if not external and self.float and not self.float:is_open() then
@@ -249,10 +258,36 @@ function Prompt:_begin_finish(value)
   if not self:_active() then
     return
   end
+  local leaving_prompt = self:_has_input()
+  -- InsertEnter runs in Normal mode. Closing the window in that callback
+  -- lets Insert mode start in the restored host buffer instead. A nested
+  -- wait can run the scheduled check before the autocmd has returned.
+  if
+    leaving_prompt
+    and self.cancel_requested
+    and fn.mode() == "n"
+    and vim.v.insertmode == "i"
+    and fn.state("x") ~= ""
+  then
+    if not self.awaiting_insert then
+      self.awaiting_insert = true
+      local function resume()
+        if self:_active() and fn.state("x") == "" then
+          self:_finish(nil)
+        end
+      end
+      api.nvim_create_autocmd({ "ModeChanged", "SafeState" }, {
+        group = self.augroup,
+        once = true,
+        callback = vim.schedule_wrap(resume),
+      })
+      vim.schedule(resume)
+    end
+    return
+  end
   self.phase = "finishing"
   self.pending_value = value
   local current = api.nvim_get_current_win()
-  local leaving_prompt = self:_has_input()
   local leaving_closed_prompt = external
     and self.native_focus
     and current == self.origin.winid
@@ -261,9 +296,9 @@ function Prompt:_begin_finish(value)
     -- stopinsert() takes effect on return to the input loop. Finishing there
     -- would move the restored pane's cursor or consume a chained startinsert!.
     self.stopping_insert = true
-    -- A host can suppress ModeChanged. At the next idle input boundary
-    -- the actual mode can also prove that stopinsert has taken effect.
-    api.nvim_create_autocmd({ "ModeChanged", "SafeState" }, {
+    -- A host can suppress ModeChanged. Observe InsertLeave before another
+    -- key in the same batch can re-enter Insert mode. Idle is a fallback.
+    api.nvim_create_autocmd({ "ModeChanged", "InsertLeave", "SafeState" }, {
       group = self.augroup,
       callback = function(ev)
         local mode = ev.event == "ModeChanged" and vim.v.event.new_mode or fn.mode()
@@ -280,6 +315,14 @@ function Prompt:_begin_finish(value)
       end,
     })
     vim.cmd.stopinsert()
+    if ignored("modechanged") and ignored("insertleave") and ignored("safestate") then
+      -- No exit event can fire. Check once after returning to the input loop.
+      vim.defer_fn(function()
+        if self.phase == "finishing" and fn.mode():sub(1, 1) ~= "i" then
+          self:_finish(nil)
+        end
+      end, 0)
+    end
     return
   end
   if leaving_prompt then
@@ -340,7 +383,7 @@ local function queue_change(self)
   end)
 end
 
-function Prompt:_commit()
+function Prompt:_commit(value)
   if self.phase ~= "commit_requested" then
     return
   end
@@ -353,7 +396,9 @@ function Prompt:_commit()
     self:_finish(nil)
     return
   end
-  self:_finish(self:_read())
+  value = value or self:_read()
+  self:_finish(value)
+  return value
 end
 
 function Prompt:_request_commit()
@@ -379,9 +424,43 @@ function Prompt:_request_commit()
       end)
     end,
   })
-  -- An unchanged prompt can otherwise sleep until the next user key.
-  -- Wake the main loop once. SafeState still decides when input has drained.
-  vim.schedule(function() end)
+  -- Wake once even for unchanged input. If a host's nested wait consumes
+  -- this wake while typeahead remains, recheck when that batch updates
+  -- the prompt. Keep the normal SafeState path authoritative when enabled.
+  local function wake()
+    if self.phase ~= "commit_requested" then
+      return
+    end
+    if not ignored("safestate") then
+      return
+    end
+    if fn.state("moxa") == "" then
+      local value = self:_commit()
+      -- A final empty <expr> can run this wake inside vim.wait() under
+      -- textlock, with no subsequent edit event. Retry the drained value
+      -- once after a short wait, rechecking ownership and cancellation.
+      if self.phase == "commit_requested" and not self.commit_retry then
+        self.commit_retry = vim.defer_fn(function()
+          self.commit_retry = nil
+          if self.phase == "commit_requested" then
+            if value then
+              self:_commit(value)
+            else
+              self:_finish(nil)
+            end
+          end
+        end, 50)
+      end
+    elseif api.nvim_buf_is_valid(self.bufnr) then
+      api.nvim_create_autocmd({ "TextChangedI", "TextChangedP", "CursorMovedI", "CompleteDone" }, {
+        group = self.augroup,
+        buffer = self.bufnr,
+        once = true,
+        callback = vim.schedule_wrap(wake),
+      })
+    end
+  end
+  vim.schedule(wake)
   return ""
 end
 

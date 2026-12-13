@@ -213,6 +213,11 @@ function M.create_scratch(opts)
     rec.role = role
     rec.client = client
     mutated_owned = true
+    -- Window and pane constructors must hold their allocation before
+    -- BufFilePost or FileType can hand it to another display or writer.
+    if opts._owner and mode == "owned_display" then
+      M._hold_display(bufnr, opts._owner, true)
+    end
 
     local bo = vim.bo[bufnr]
     bo.buftype = "nofile"
@@ -228,6 +233,15 @@ function M.create_scratch(opts)
     assert(api.nvim_buf_is_valid(bufnr), "scratch buffer was wiped during setup")
   end)
   if not ok then
+    local entry = tracked[bufnr]
+    if entry and entry.holders and entry.holders[opts._owner] then
+      entry.holders[opts._owner] = nil
+      if next(entry.holders) then
+        -- Only this constructor failed. A successor still owns the display.
+        error(err, 0)
+      end
+      entry.holders = nil
+    end
     pcall(api.nvim_buf_delete, bufnr, { force = true })
     if not api.nvim_buf_is_valid(bufnr) then
       untrack(bufnr)
@@ -258,7 +272,7 @@ end
 function M._hold_display(bufnr, widget, created)
   local entry = tracked[bufnr]
   if created and entry.record.mode == "owned_display" then
-    entry.holders = {}
+    entry.holders = entry.holders or {}
   end
   if entry and entry.holders then
     entry.holders[widget] = true

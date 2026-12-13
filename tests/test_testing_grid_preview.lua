@@ -806,6 +806,83 @@ function cases.restore_listener_selects_host_height()
   end, { width = 80, height = 24 })
 end
 
+function cases.nested_borrowed_height()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, notify in ipairs({ false, true }) do
+      for _, route in ipairs({ "wrapped", "resume", "execute", "plain", "empty", "late", "throw" }) do
+        ui.exec(
+          [[
+          local notify, route = ...
+          local api, resize = vim.api, require("devon.testing").with_size
+          vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 6
+          local a = api.nvim_get_current_win()
+          vim.cmd.tabnew()
+          local b = api.nvim_get_current_win()
+          vim.o.cmdheight = 4
+          vim.cmd.tabnew()
+          local c = api.nvim_get_current_win()
+          vim.o.cmdheight = 4
+          local function watchers() return #api.nvim_get_autocmds({event="OptionSet"}) end
+          local previous, before = vim.fn.tabpagenr("#"), watchers()
+          local count = 0
+          local listener = api.nvim_create_autocmd("VimResized", {callback=function() count=count+1 end})
+          local hook = function() end
+          debug.sethook(hook,"l",37)
+          local function run()
+            if route=="empty" then return end
+            resize(40,3,function()
+              if route=="resume" then vim.o.cmdheight=1 end
+              if route=="throw" then error("resize body",0) end
+            end,{notify=notify})
+          end
+          local function borrow() api.nvim_win_call(b,run) end
+          local ok,err = pcall(function()
+            if route=="execute" then
+              run_resize=run
+              vim.fn.win_execute(a,"lua run_resize()")
+              run_resize=nil
+              return
+            end
+            api.nvim_win_call(a,function()
+              if route=="plain" then borrow()
+              elseif route=="resume" then assert(coroutine.resume(coroutine.create(borrow)))
+              else coroutine.wrap(borrow)() end
+              if route=="late" then
+                api.nvim_set_current_win(c)
+                vim.o.cmdheight=5
+                previous=vim.fn.tabpagenr("#")
+              end
+            end)
+          end)
+          local live = vim.o.cmdheight
+          local f,mask,interval = debug.gethook()
+          debug.sethook()
+          assert(f==hook and mask=="l" and interval==37 and watchers()==before,route.." observers")
+          assert(ok==(route~="throw") and (ok or tostring(err):find("resize body",1,true)),err)
+          api.nvim_del_autocmd(listener)
+          assert(count==(route~="empty" and notify and 2 or 0),route.." notifications")
+          local wanted = route=="late" and 5 or 4
+          assert(api.nvim_get_current_win()==c and vim.fn.tabpagenr("#")==previous,route.." focus")
+          local float=require("devon").win.new("float",{height=23,width=15,border="none",enter=false})
+          local height = api.nvim_win_get_height(assert(float:open()))
+          float:destroy()
+          assert(live==wanted and api.nvim_win_get_height(c)==23-wanted and height==23-wanted,
+            route.." foreground "..live.." float "..height)
+          api.nvim_set_current_win(a)
+          assert(vim.o.cmdheight==6,route.." outer "..vim.o.cmdheight)
+          api.nvim_set_current_win(b)
+          assert(vim.o.cmdheight==(route=="resume" and 1 or 4),route.." inner "..vim.o.cmdheight)
+          vim.cmd.tabonly()
+        ]],
+          notify,
+          route
+        )
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
 function cases.host_write_after_size()
   local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
   attached.run(function(ui)
@@ -982,6 +1059,99 @@ function cases.borrowed_size_restores_host_window()
           vim.cmd("only!")
           vim.cmd("enew!")
         ]])
+      end
+    end
+  end, { width = 80, height = 24 })
+end
+
+function cases.foreground_split_roundtrip()
+  local attached = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/attached_ui.lua")
+  attached.run(function(ui)
+    for _, vertical in ipairs({ false, true }) do
+      for _, notify in ipairs({ false, true }) do
+        for _, route in ipairs({
+          "plain",
+          "focus",
+          "focus_resize",
+          "throw",
+          "nested",
+          "move",
+          "scroll",
+          "resize",
+          "height",
+          "close",
+        }) do
+          ui.exec(
+            [[
+            local vertical, notify, route = ...
+            local api, resize = vim.api, require("devon.testing").with_size
+            vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 2, 0, 4
+            local w = api.nvim_get_current_win()
+            api.nvim_buf_set_lines(0,0,-1,false,vim.fn["repeat"]({"line"},100))
+            if vertical then vim.cmd.vsplit(); vim.cmd("vertical resize 21")
+            else vim.cmd.split(); vim.cmd("resize 6") end
+            local other = api.nvim_get_current_win()
+            api.nvim_set_current_win(w)
+            local function set_view(win,line,top)
+              api.nvim_win_call(win,function() vim.fn.winrestview({lnum=line,topline=top}) end)
+            end
+            set_view(w,20,18)
+            set_view(other,40,38)
+            vim.cmd("redraw!")
+            local function view(win)
+              local v = api.nvim_win_call(win,vim.fn.winsaveview)
+              return {api.nvim_win_get_width(win),api.nvim_win_get_height(win),v.lnum,v.topline}
+            end
+            local expected = {view(w),view(other)}
+            local events = {}
+            local id = api.nvim_create_autocmd("VimResized",{callback=function()
+              events[#events+1]={vim.o.columns,vim.o.lines}
+            end})
+            local rows = ((route=="resize" or route=="focus_resize") or route=="scroll" or route=="height") and 20 or vertical and 3 or 8
+            local ok,err = pcall(resize,40,rows,function()
+              if route=="focus" or route=="focus_resize" then
+                api.nvim_set_current_win(other)
+                api.nvim_set_current_win(w)
+              end
+              if route=="throw" then error("foreground failure",0)
+              elseif route=="nested" then resize(52,12,function() end,{notify=false})
+              elseif route=="height" then vim.o.cmdheight=2
+              elseif route=="move" then api.nvim_win_set_cursor(other,{60,0})
+              elseif route=="scroll" then set_view(other,40,37)
+              elseif (route=="resize" or route=="focus_resize") then
+                api.nvim_win_call(other,function()
+                  vim.cmd(vertical and "vertical resize 14" or "resize 5")
+                end)
+              elseif route=="close" then api.nvim_win_close(other,true) end
+            end,{notify=notify})
+            api.nvim_del_autocmd(id)
+            assert(ok==(route~="throw") and (ok or tostring(err):find("foreground failure",1,true)),err)
+            assert(vim.deep_equal(events,notify and {{40,rows},{80,24}} or {}),vim.inspect(events))
+            assert(vim.o.cmdheight==(route=="height" and 2 or 4) and api.nvim_get_current_win()==w)
+            vim.cmd("redraw!")
+            if route=="close" then
+              assert(not api.nvim_win_is_valid(other) and #api.nvim_list_wins()==1)
+            else
+              local actual={view(w),view(other)}
+              if route=="move" then
+                expected[2][3],expected[2][4]=60,actual[2][4]
+              elseif route=="height" then
+                if vertical then expected[1][2],expected[2][2]=21,21
+                else expected[1][2]=14 end
+              elseif route=="scroll" then expected[2][4]=37
+              elseif (route=="resize" or route=="focus_resize") then
+                if vertical then expected[1][1],expected[2][1]=65,14
+                else expected[1][2],expected[2][2]=13,5 end
+              end
+              assert(vim.deep_equal(expected,actual),route.." "..vim.inspect(actual))
+              api.nvim_win_close(other,true)
+            end
+          ]],
+            vertical,
+            notify,
+            route
+          )
+        end
       end
     end
   end, { width = 80, height = 24 })

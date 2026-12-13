@@ -271,6 +271,22 @@ local function target_window(opts)
   end
 end
 
+-- vim.fn.win_execute tail-calls vim.call with the function name as
+-- its first argument. Check it rather than treating every Vim function
+-- on the stack as a temporary switch of the current window.
+local function is_borrowed_call(frame, level, thread)
+  if frame.func == vim.call then
+    local _, name
+    if thread then
+      _, name = debug.getlocal(thread, level, 1)
+    else
+      _, name = debug.getlocal(level + 1, 1)
+    end
+    return name == "win_execute"
+  end
+  return frame.func == vim.api.nvim_win_call
+end
+
 -- win_call runs its callback on the main Lua thread. A suspended caller
 -- can be reached through a chain of resume arguments or wrap upvalues.
 -- Only follow active C frames, never arbitrary suspended host coroutines.
@@ -292,7 +308,7 @@ local function borrowed_caller(level, frame)
     end
     thread = next_thread
     frame = debug.getinfo(thread, 0, "Sf")
-    if frame and frame.func == vim.api.nvim_win_call then
+    if frame and is_borrowed_call(frame, 0, thread) then
       return thread
     end
   end
@@ -306,27 +322,30 @@ function M._win_call_thread(skip)
   if not skip and vim.fn.tabpagenr("$") == 1 then
     return false
   end
+  -- The resize helper reloads the actual foreground after the outermost
+  -- borrow returns. A nested call can finish in an inner coroutine.
+  local borrowed, caller = false, nil
   local level = 2 + (skip or 0)
   while true do
     local frame = debug.getinfo(level, "Sf")
     if not frame then
       if not skip and coroutine.running() then
         -- A new coroutine resumed inside the callback sees only its own stack.
-        local borrowed, thread
         vim.fn.luaeval("_A()", function()
-          borrowed, thread = M._win_call_thread()
+          local outer, thread = M._win_call_thread()
+          if outer then
+            borrowed, caller = true, thread
+          end
         end)
-        return borrowed, thread
       end
-      return false
+      return borrowed, caller
     end
-    if frame.func == vim.api.nvim_win_call then
-      return true, coroutine.running()
-    end
-    if not skip and frame.what == "C" then
+    if is_borrowed_call(frame, level) then
+      borrowed, caller = true, coroutine.running()
+    elseif not skip and frame.what == "C" then
       local thread = borrowed_caller(level, frame)
       if thread then
-        return true, thread
+        borrowed, caller = true, thread
       end
     end
     level = level + 1

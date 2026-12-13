@@ -225,8 +225,8 @@ local function reload_after_call(thread)
   end, "cr" .. mask, count)
 end
 
--- A page entered and left at the temporary size may keep a stale frame
--- after win_call restores the foreground. Save ordinary splits only.
+-- A native round trip can leave ordinary splits compressed and
+-- scroll each reader independently, even on the current tab.
 local function save_frames(tab)
   local layout = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
   local frames = { layout = layout, views = {} }
@@ -252,17 +252,42 @@ local function save_frames(tab)
   return frames
 end
 
-local function restore_frames(tab, frames, target)
+-- A callback may change a divider or scroll without moving the cursor.
+-- Preserve changes made after Neovim first clamped each temporary view.
+local function keep_frame_changes(tab, frames, temporary)
+  local live = save_frames(tab)
+  if not vim.deep_equal(temporary.layout, live.layout) then
+    return
+  end
+  if live.command ~= temporary.command then
+    local focus = temporary.focus
+    if
+      not focus
+      or api.nvim_win_get_width(focus.win) ~= focus.width
+      or api.nvim_win_get_height(focus.win) ~= focus.height
+    then
+      frames.command = nil
+    end
+  end
+  for win, saved in pairs(frames.views) do
+    local current = live.views[win]
+    if current and not vim.deep_equal(current.view, temporary.views[win].view) then
+      saved.view = current.view
+    end
+  end
+end
+
+local function restore_frames(tab, frames, target, foreground)
   if not vim.deep_equal(frames.layout, vim.fn.winlayout(api.nvim_tabpage_get_number(tab))) then
     return
   end
   api.nvim_win_call(frames.anchor, function()
-    if vim.fn.winrestcmd() ~= frames.command then
+    if frames.command and vim.fn.winrestcmd() ~= frames.command then
       -- Equalizing recalculates the available width before replaying ratios.
       vim.cmd("noautocmd wincmd =")
       vim.cmd("noautocmd " .. frames.command)
-    elseif vim.o.cmdheight == target then
-      return -- Leave an unaffected page's live views alone.
+    elseif not foreground and vim.o.cmdheight == target then
+      return -- Leave an unaffected background page's live views alone.
     end
     if vim.o.cmdheight ~= target then
       vim.cmd("noautocmd set cmdheight=" .. target)
@@ -349,9 +374,12 @@ function testing.with_size(cols, lines, fn, opts)
   if #tabs > 1 then
     in_call, thread = require("devon.style")._win_call_thread()
   end
-  if in_call and (cols ~= orig_cols or lines ~= orig_lines) then
+  if cols ~= orig_cols or lines ~= orig_lines then
     for tab, page in pairs(pages) do
-      page.frames = save_frames(tab)
+      page.split = tab == entered and vim.fn.winlayout()[1] ~= "leaf"
+      if in_call or page.split then
+        page.frames = save_frames(tab)
+      end
     end
   end
   local function restore_foreground()
@@ -381,6 +409,20 @@ function testing.with_size(cols, lines, fn, opts)
         leaving = current
       elseif ev.event == "WinEnter" then
         leaving = nil
+        -- WinEnter precedes Neovim's automatic growth to winwidth and
+        -- winheight. Do not mistake that for a host moving a divider.
+        local temporary = pages[current] and pages[current].temporary
+        local win = api.nvim_get_current_win()
+        if temporary and temporary.views[win] and temporary.command == vim.fn.winrestcmd() then
+          local width, height = api.nvim_win_get_width(win), api.nvim_win_get_height(win)
+          if width < vim.o.winwidth or height < vim.o.winheight then
+            temporary.focus = {
+              win = win,
+              width = math.max(width, vim.o.winwidth),
+              height = math.max(height, vim.o.winheight),
+            }
+          end
+        end
       elseif ev.match == "cmdheight" then
         -- A tab switch can itself emit OptionSet before WinEnter.
         local switch = leaving and leaving ~= current and vim.v.option_old ~= vim.v.option_new
@@ -394,6 +436,9 @@ function testing.with_size(cols, lines, fn, opts)
     local removed, remove_err = pcall(api.nvim_del_autocmd, watcher)
     local restored, err = pcall(function()
       each_page(function(tab, page)
+        if page.temporary then
+          keep_frame_changes(tab, page.frames, page.temporary)
+        end
         local live = height(tab)
         if page.clamped and (page.written or live ~= page.clamped) then
           page.target = live
@@ -402,9 +447,6 @@ function testing.with_size(cols, lines, fn, opts)
         end
       end)
       resize(orig_cols, orig_lines)
-      -- The global resize fixes the current tab. Any other tab, including
-      -- the one we borrowed, may have been left at the temporary size
-      -- without a TabLeave event inside a non-nested resize listener.
       local current = api.nvim_get_current_tabpage()
       each_page(function(tab, page)
         local function set_height(value)
@@ -416,9 +458,11 @@ function testing.with_size(cols, lines, fn, opts)
             end
           end
         end
-        if page.frames and tab ~= current then
+        -- The global resize may leave a borrowed page at its temporary
+        -- size or restore a foreground split with the wrong proportions.
+        if page.frames and (page.split or tab ~= current) then
           set_height(page.original)
-          restore_frames(tab, page.frames, page.target)
+          restore_frames(tab, page.frames, page.target, page.split)
         end
         set_height(page.target)
       end)
@@ -444,6 +488,9 @@ function testing.with_size(cols, lines, fn, opts)
     resize(cols, lines)
     each_page(function(tab, page)
       page.clamped = height(tab)
+      if page.split then
+        page.temporary = save_frames(tab)
+      end
     end)
     resized()
     return fn()

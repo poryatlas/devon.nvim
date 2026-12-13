@@ -54,6 +54,9 @@ local M = {}
 ---@field ownership ActionOwnership
 ---@field saved_primary? table
 ---@field before_split? table<string, boolean>
+---@field original_mask? integer Native modes before the first dispatcher split this key.
+---@field order? table Shared only until the first dispatcher is restored.
+---@field remap? integer Modes the host replaced together during this activation.
 ---@field alias? { key: string, saved?: table, primary?: table }
 ---@field mode string
 ---@field bufnr integer
@@ -297,14 +300,272 @@ local function input_priority(bufnr, mode, slot)
   end
 end
 
-local function replaces_other_modes(slot, mask)
-  for mode, group in pairs(slots[slot.bufnr] or {}) do
-    local peer = group[slot.lhs]
-    if peer and peer ~= slot and peer.generation and bit.band(mask, mode_bits[mode]) ~= 0 then
-      return true
+-- Restoring a sibling can split a combined host rebind. Record its scope
+-- on every displaced dispatcher before the first mode is restored.
+local function note_replacement(slot, current)
+  if current and current.mode_bits ~= mode_bits[slot.mode] then
+    for mode, group in pairs(slots[slot.bufnr] or {}) do
+      local peer = group[slot.lhs]
+      if
+        peer
+        and peer ~= slot
+        and peer.generation
+        and bit.band(current.mode_bits, mode_bits[mode]) ~= 0
+      then
+        peer.remap = current.mode_bits
+        slot.remap = current.mode_bits
+      end
     end
   end
-  return false
+  return slot.remap or (current and current.mode_bits)
+end
+
+-- A combined rebind reuses the first matching entry in Neovim's list.
+-- Put the dispatchers standing in for native entries first, followed by
+-- their extra modes in the same order. If the host deletes a single-mode
+-- key first, the replacement lands among those extra modes instead.
+-- Only reorder a complete set of our own non-nowait, unaliased mappings.
+local function arrange_dispatchers(slot)
+  local mode = slot.mode
+  if slot.gate or mode == "l" or mode == "t" or slot.ownership.alternate then
+    return
+  end
+  local groups = slots[slot.bufnr]
+  local family = (mode == "i" or mode == "c") and "!" or ""
+  if
+    (mode == "x" or mode == "s")
+    and not (groups.n and groups.n[slot.lhs])
+    and not (groups.o and groups.o[slot.lhs])
+  then
+    family = "v"
+  end
+  local modes = combined_modes[family]
+  local head = slot.lhs:sub(1, 1)
+  local active, keys, singles = {}, {}, {}
+  local count = 0
+  for _, m in ipairs(modes) do
+    if not groups[m] or not groups[m][slot.lhs] or not groups[m][slot.lhs].generation then
+      return
+    end
+    for lhs, s in pairs(groups[m]) do
+      if lhs:sub(1, 1) == head and s.generation then
+        if s.ownership.alternate or s.nowait or s.gate then
+          return
+        end
+        active[s.dispatcher] = s
+        if not keys[lhs] then
+          keys[lhs] = { masks = {} }
+          count = count + 1
+        end
+        table.insert(keys[lhs], s)
+        if s.original_mask == mode_bits[m] then
+          singles[m] = (singles[m] or 0) + 1
+        end
+      end
+    end
+  end
+  if count < 2 or not next(singles) then
+    return
+  end
+  for _, key in pairs(keys) do
+    if #key ~= #modes then
+      return
+    end
+  end
+  local maps = api.nvim_buf_get_keymap(slot.bufnr, family)
+  local native, live, primary = {}, {}, {}
+  for i = #maps, 1, -1 do
+    local map = maps[i]
+    local s = active[map.callback]
+    if not s and map.nowait == 1 and map.lhsraw:sub(1, 1) == head then
+      -- Never move a dispatcher ahead of a host's immediate prefix.
+      for lower in pairs(live) do
+        if
+          bit.band(map.mode_bits, mode_bits[lower.mode]) ~= 0
+          and lower.lhs:sub(1, #map.lhsraw) == map.lhsraw
+        then
+          return
+        end
+      end
+    end
+    if s then
+      live[s] = map
+      local key = keys[s.lhs]
+      local mask = s.original_mask
+      if mask and not key.masks[mask] then
+        key.masks[mask] = true
+        for _, peer in ipairs(key) do
+          if peer.original_mask == mask and (singles[peer.mode] or 0) > (singles[s.mode] or 0) then
+            s = peer
+          end
+        end
+        primary[s] = true
+        native[#native + 1] = s
+      end
+    end
+  end
+  for _, key in pairs(keys) do
+    if not next(key.masks) then
+      return
+    end
+  end
+  -- Splitting a combined key may have changed its physical position. Use
+  -- the pre-split order if all keys have the same original mode in common.
+  if #native == count then
+    for _, s in ipairs(native) do
+      if s.mode ~= native[1].mode then
+        return
+      end
+    end
+    for i = 2, #native do
+      local s, j = native[i], i
+      while j > 1 and s.before_split[native[j - 1].lhs] do
+        native[j] = native[j - 1]
+        j = j - 1
+      end
+      native[j] = s
+    end
+  end
+  -- A host prefix in another mode can be ahead of a single-mode
+  -- entry. Keep only its position and scope, never a stale callback.
+  local ahead = {}
+  for _, s in ipairs(native) do
+    if s.original_mask == mode_bits[s.mode] then
+      for _, map in ipairs(maps) do
+        if map == live[s] then
+          break
+        end
+        if
+          not active[map.callback]
+          and map.lhsraw:sub(1, 1) == head
+          and bit.band(map.mode_bits, s.original_mask) == 0
+        then
+          ahead[s] = ahead[s] or {}
+          ahead[s][map.lhsraw] = map.mode_bits
+        end
+      end
+    end
+  end
+  local group = {
+    family = family,
+    keys = keys,
+    active = active,
+    primary = primary,
+    ahead = ahead,
+    oldest = native[1],
+  }
+  for _, s in pairs(active) do
+    if not live[s] then
+      return
+    end
+  end
+  for _, anchor in ipairs(native) do
+    for _, s in ipairs(keys[anchor.lhs]) do
+      if not primary[s] and s.order ~= group then
+        vim.fn.mapset(s.mode, false, live[s])
+      end
+      s.order = group
+    end
+  end
+  for _, s in ipairs(native) do
+    vim.fn.mapset(s.mode, false, live[s])
+  end
+end
+
+-- A direct expansion inherits its old position in the list, including
+-- other modes. Replay only live definitions for an affected nowait prefix.
+local function sibling_priority(maps, index, ahead, active)
+  local lhs = maps[index].lhsraw
+  local prefix
+  for _, map in ipairs(maps) do
+    local key = map.lhsraw
+    local s = active[map.callback]
+    local saved = s and s.ownership.saved
+    if
+      (map.nowait == 1 or (saved and saved.nowait == 1))
+      and lhs:sub(1, #key) == key
+      and (not prefix or #key < #prefix)
+    then
+      prefix = key
+    end
+  end
+  if not prefix then
+    return
+  end
+  local moved = false
+  local higher = {}
+  for i = #maps, 1, -1 do
+    local map = maps[i]
+    if
+      i ~= index
+      and map.lhsraw:sub(1, #prefix) == prefix
+      and not active[map.callback]
+      and (i < index or ahead[map.lhsraw] == map.mode_bits)
+    then
+      if map.lhsrawalt or map.lhsraw:find("[%c\128]") then
+        return
+      end
+      if i > index then
+        moved = true
+      end
+      higher[#higher + 1] = map
+    end
+  end
+  if not moved then
+    return
+  end
+  for _, map in ipairs(higher) do
+    vim.fn.mapset(map.mode == " " and "" or map.mode, false, map)
+  end
+end
+
+-- Read the list once before any sibling can split a host replacement.
+local function observe_rebind(slot)
+  local group = slot.order
+  if not group then
+    return
+  end
+  for _, s in pairs(group.active) do
+    s.order = nil
+  end
+  local rank, extra, replacements = {}, math.huge, {}
+  local maps = api.nvim_buf_get_keymap(slot.bufnr, group.family)
+  local last = 0
+  for i, map in ipairs(maps) do
+    local current = group.active[map.callback]
+    if current and group.primary[current] then
+      last = i
+      for _, s in ipairs(group.keys[current.lhs]) do
+        if s.original_mask == current.original_mask then
+          rank[s] = i
+        end
+      end
+    elseif current then
+      extra = math.min(extra, i)
+    elseif group.keys[map.lhsraw] and map.mode == (group.family == "" and " " or group.family) then
+      replacements[map.lhsraw] = i
+    end
+  end
+  for lhs, i in pairs(replacements) do
+    local n = 0
+    for _, s in ipairs(group.keys[lhs]) do
+      if group.primary[s] then
+        n = n + 1
+      end
+    end
+    for _, s in ipairs(group.keys[lhs]) do
+      if n == 1 and group.ahead[s] and i < extra and (i < last or s == group.oldest) then
+        sibling_priority(maps, i, group.ahead[s], group.active)
+      end
+      prefix_peers(s, function(peer)
+        if rank[peer] and n > 1 then
+          peer.before_split[lhs] = i < rank[peer]
+        elseif s.original_mask == mode_bits[s.mode] and i > extra then
+          peer.before_split[lhs] = true
+        end
+      end)
+    end
+  end
 end
 
 local function restore_mapping(bufnr, mode, slot)
@@ -312,10 +573,12 @@ local function restore_mapping(bufnr, mode, slot)
     return
   end
   api.nvim_buf_call(bufnr, function()
+    observe_rebind(slot)
     local live = local_mapping(slot.key, mode)
     local owns_key = live and live.callback == slot.dispatcher
     if not owns_key then
       slot.ownership.replaced = true
+      note_replacement(slot, live)
     end
     -- Rebinding all the original modes replaces the host mapping in
     -- place. Only a narrower remap would have split and promoted it.
@@ -328,17 +591,16 @@ local function restore_mapping(bufnr, mode, slot)
       local current = local_mapping(changed.key, mode)
       if current and current.callback ~= changed.dispatcher then
         local prior = sibling.before_split
-        if
-          saved.mode_bits == mode_bits[mode]
-          and not replaces_other_modes(changed, current.mode_bits)
-        then
+        local mask = note_replacement(changed, current)
+        local original = changed.original_mask or saved.mode_bits
+        if original == mode_bits[mode] and not changed.remap then
           -- A single-mode key can move ahead when the host deletes and
           -- recreates it. Preserve known precedence but allow a live promotion.
           if prior[saved.lhsraw] == false then
             prior[saved.lhsraw] = nil
           end
         else
-          local split = bit.band(current.mode_bits, saved.mode_bits) ~= saved.mode_bits
+          local split = bit.band(mask, original) ~= original
           prior[saved.lhsraw] = split or prior[saved.lhsraw] == true
         end
       end
@@ -377,6 +639,10 @@ local function restore_mapping(bufnr, mode, slot)
     if priority then
       for _, map in ipairs(priority) do
         if map.lhsraw ~= paired_key then
+          local changed = slots[bufnr] and slots[bufnr][mode] and slots[bufnr][mode][map.lhsraw]
+          if changed and changed.generation and changed.dispatcher ~= map.callback then
+            note_replacement(changed, map)
+          end
           vim.fn.mapset(mode, false, map)
         end
       end
@@ -408,6 +674,7 @@ end
 
 local function retire(slot)
   if slot.generation then
+    slot.order = nil
     dispatchers[slot.generation] = nil
     slot.generation, slot.dispatcher, slot.pending = nil, nil, nil
   end
@@ -504,6 +771,19 @@ local function activate(bufnr, mode, slot)
 
   -- Each activation can split a combined mapping, or a host rebind can
   -- rejoin previously split modes. Keep the order without holding callbacks.
+  slot.original_mask = slot.ownership.saved and slot.ownership.saved.mode_bits
+  if slot.original_mask then
+    for _, group in pairs(slots[bufnr] or {}) do
+      local peer = group[slot.lhs]
+      local mask = peer and peer.generation and peer.original_mask
+      if mask and bit.band(mask, mode_bits[mode]) ~= 0 then
+        slot.original_mask = mask
+        break
+      end
+    end
+  end
+  slot.order = nil
+  slot.remap = nil
   slot.before_split = nil
   local saved = slot.saved_primary or slot.ownership.saved
   if saved then
@@ -588,6 +868,7 @@ local function activate(bufnr, mode, slot)
   then
     slot.alias = slot.ownership.alternate
   end
+  arrange_dispatchers(slot)
 end
 
 -- Deleting the only unnamed buffer can reset its contents, mappings and
@@ -804,6 +1085,9 @@ local function watch_focus()
     "WinEnter",
     "BufEnter",
     "BufAdd",
+    "BufNew",
+    "QuickFixCmdPost",
+    "DiagnosticChanged",
     "BufUnload",
     "BufDelete",
     "BufWipeout",

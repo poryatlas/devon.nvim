@@ -210,9 +210,21 @@ do
   assert(vim.deep_equal(direct, warnings()))
   api.nvim_win_close(id, true)
   assert(#warnings() == 0, "last direct reader closed")
-  for _, route in ipairs({ "close", "replace" }) do
-    local mixed = loading()
+  local function mixed_readers(route, mode)
+    local display
+    if mode == "lent_display" then
+      display = api.nvim_create_buf(false, false)
+    elseif mode == "owned_display" then
+      display = devon.buf.create_scratch()
+    end
+    local mixed =
+      devon.log.new({ bufnr = display, attachment = mode, icons = "unicode", flush_ms = 0 })
     mixed:set_state("loading", "abcdefgh")
+    local target = mixed:bufnr()
+    assert(vim.wait(500, function()
+      return devon.buf.record(target).writer_token ~= nil
+    end))
+    assert(#warnings() == 0, "standalone writer has no visible reader")
     local wide, narrow = reader(mixed), reader(mixed)
     api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
     mixed:mount(narrow)
@@ -223,7 +235,22 @@ do
       api.nvim_win_set_buf(narrow, api.nvim_create_buf(false, true))
     end
     api.nvim_exec_autocmds("SafeState", {})
+    local settled = false
+    vim.schedule(function()
+      settled = true
+    end)
+    assert(vim.wait(500, function()
+      return settled
+    end))
     assert(vim.deep_equal(direct, warnings()), "remaining direct reader after " .. route)
+    mixed:set_state("loading", "ABCDEFGH")
+    assert(vim.deep_equal(direct, warnings()), "updated direct reader")
+    if route == "close" then
+      api.nvim_win_close(wide, true)
+    else
+      mixed:detach()
+    end
+    assert(#warnings() == 0, "last reader gone or writer detached")
     mixed:destroy()
     assert(#warnings() == 0, "release mixed diagnostics")
     for _, winid in ipairs({ wide, narrow }) do
@@ -231,6 +258,14 @@ do
         api.nvim_win_close(winid, true)
       end
     end
+    if display then
+      api.nvim_buf_delete(display, { force = true })
+    end
+  end
+  for _, route in ipairs({ "close", "replace" }) do
+    mixed_readers(route)
+    mixed_readers(route, "lent_display")
+    mixed_readers(route, "owned_display")
   end
   id = reader(log)
   log:mount(id)

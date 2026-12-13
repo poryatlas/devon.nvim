@@ -295,7 +295,7 @@ local function attempt(errors, work, ...)
 end
 
 function Log:_register()
-  local owned = self.scratch ~= nil or self.display_holds ~= nil
+  local owned = self.creating_scratch == true or self.scratch ~= nil or self.display_holds ~= nil
   if self.registry_id then
     guard._set_owned_scratch(self.registry_id, owned)
     return
@@ -405,18 +405,35 @@ end
 function Log:_scratch()
   if not self.scratch or not api.nvim_buf_is_valid(self.scratch) then
     assert(not self.creating_scratch, "log scratch creation is already in progress")
+    -- BufNew can synchronously close the client before a first direct
+    -- reader or raw mount has acquired a buffer or a writer.
+    local registered = self.registry_id
     self.creating_scratch = true
+    self:_register()
     local ok, created = pcall(buf.create_scratch, { role = "log", client = self.opts.client })
     self.creating_scratch = nil
     if not ok then
+      if
+        not registered
+        and not self.has_content
+        and not self.stream_started
+        and not self.writer
+        and not self.display_holds
+      then
+        guard.unregister_instance(self.registry_id)
+        self.registry_id = nil
+      elseif self.registry_id then
+        self:_register()
+      end
       error(created, 0)
-    end
-    if self.state.destroyed then
-      buf.destroy(created)
-      return nil
     end
     self.scratch = buf._hold_display(created, self, true)
     self:_register()
+    if self.state.destroyed then
+      -- Keep a failed wipeout reachable for a later cleanup retry.
+      self:destroy()
+      return nil
+    end
   end
   return self.scratch
 end
@@ -836,6 +853,7 @@ function Log:_restore_raw(raw, token)
 end
 
 function Log:_stop_paint()
+  self.standalone_writer = nil
   theme._set_active_icons(self, nil)
   self.paint_pending, self.repaint = false, nil
   self.paint_delivery.cancel()
@@ -865,7 +883,9 @@ function Log:_detach(ctx, restore)
       entry.raw
       and not restore
       and not self.state.destroyed
-      and ctx.bufnr == self.scratch
+      -- Explicit displays can already have a standalone writer without
+      -- transferring the caller's buffer lifetime to the log.
+      and (ctx.bufnr == self.scratch or rawequal(token, self.standalone_writer))
       and has_reader(self, ctx.winid)
     then
       self.standalone = true
@@ -1034,6 +1054,9 @@ function Log:mount(target)
       mounting = true,
     }
     self:_claim(ctx)
+    if prior.standalone then
+      self.standalone_writer = prior.writer
+    end
     self.contexts[ctx], self.standalone = { raw = raw }, false
     local token = self.writer
     if previous ~= bufnr then
