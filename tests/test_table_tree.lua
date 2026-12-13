@@ -1370,6 +1370,48 @@ function cases.raw_mount_retains_destructive_hidden_buffers()
   widget:destroy()
 end
 
+function cases.raw_rows_shared_during_naming()
+  for _, make in ipairs({ small_table, tree_widget.new }) do
+    for _, route in ipairs({ "retain", "release", "cancel" }) do
+      local host = caller_buffer()
+      local w = window(host, 25, 0, { height = 5 })
+      local rows = make({ client = "A" })
+      local b, other, id
+      api.nvim_create_autocmd("BufFilePost", {
+        once = true,
+        callback = function(ev)
+          b = ev.buf
+          other = devon.win.new(
+            "float",
+            { client = "B", bufnr = b, attachment = "owned_display", enter = false }
+          )
+          id = assert(other:open())
+          if route ~= "retain" then
+            devon.close_all({ client = route == "release" and "B" or "A" })
+          end
+        end,
+      })
+      local ok, err = pcall(rows.mount, rows, w)
+      assert(ok == (route ~= "cancel"), tostring(err))
+      if ok then
+        assert(api.nvim_win_get_buf(w) == b and buf.record(b).writer_token)
+      end
+      devon.close_all({ client = "A" })
+      assert(api.nvim_win_get_buf(w) == host)
+      if route ~= "release" then
+        assert(api.nvim_win_is_valid(id) and api.nvim_win_get_buf(id) == b)
+        assert(not buf.record(b).writer_token)
+        other:close()
+        assert(other:open())
+        devon.close_all({ client = "B" })
+      end
+      assert(not api.nvim_buf_is_valid(b))
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(host, { force = true })
+    end
+  end
+end
+
 function cases.raw_widgets_release_closed_windows_without_winclosed()
   for _, kind in ipairs({ "table", "tree" }) do
     local bufnr = caller_buffer()
@@ -1717,6 +1759,71 @@ function cases.tree_rechecks_tab_after_formatting()
   assert(lines(bufnr)[1]:find("New item", 1, true), "return paints the accepted item")
   expect("new", widget:current_id(winid), "selection matches the returned projection")
   widget:destroy()
+end
+
+function cases.cleanup_during_first_row_allocation()
+  local lent = caller_buffer()
+  local other = small_table({ client = "B", bufnr = lent, attachment = "lent_display" })
+  local other_win = window(lent, 25, 6)
+  other:mount(other_win)
+  local token = assert(buf.record(lent).writer_token)
+  for _, make in ipairs({ small_table, tree_widget.new }) do
+    for _, route in ipairs({ "all", "client", "retry", "normal" }) do
+      local host = caller_buffer()
+      local w = window(host, 25, 0, { height = 5 })
+      local old_tick = tick(host)
+      local rows = make({ client = "A" })
+      local allocated, clean, err, nested
+      api.nvim_create_autocmd("BufNew", {
+        once = true,
+        callback = function(ev)
+          allocated = ev.buf
+          if route == "client" then
+            clean, err = pcall(devon.close_all, { client = "A" })
+          elseif route == "normal" then
+            nested = pcall(rows.mount, rows, w)
+            clean, err = pcall(devon.close_all, { client = "unrelated" })
+          else
+            clean, err = pcall(devon.close_all)
+          end
+        end,
+      })
+      local delete = api.nvim_buf_delete
+      if route == "retry" then
+        api.nvim_buf_delete = function(target, ...)
+          if target == allocated then
+            error("veto")
+          end
+          return delete(target, ...)
+        end
+      end
+      local mounted = pcall(rows.mount, rows, w)
+      api.nvim_buf_delete = delete
+      assert(clean, err)
+      local updated = pcall(rows.set_state, rows, "loading", "late")
+      checkpoint()
+      expect(route == "normal", mounted, "mount during " .. route)
+      expect(route == "normal", updated, "update during " .. route)
+      if route == "normal" then
+        expect(false, nested, "reentrant allocation cannot replace the in-flight mount")
+        drain(rows)
+        assert(api.nvim_win_get_buf(w) == allocated and lines(allocated)[1]:find("late", 1, true))
+      elseif route == "retry" then
+        assert(api.nvim_buf_is_valid(allocated) and not buf.record(allocated).writer_token)
+      else
+        assert(not api.nvim_buf_is_valid(allocated))
+      end
+      devon.close_all()
+      assert(api.nvim_win_get_buf(w) == host and old_tick == tick(host))
+      assert(not api.nvim_buf_is_valid(allocated) and not rows.registry_id)
+      assert(rawequal(token, buf.record(lent).writer_token))
+      api.nvim_win_close(w, true)
+      api.nvim_buf_delete(host, { force = true })
+    end
+  end
+  other:destroy()
+  api.nvim_win_close(other_win, true)
+  api.nvim_buf_delete(lent, { force = true })
 end
 
 function cases.cleanup_during_first_attach()

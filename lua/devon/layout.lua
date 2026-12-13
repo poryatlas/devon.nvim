@@ -583,6 +583,11 @@ local function detach(pane, errors, binding)
   if binding.actions then
     attempt(errors, binding.actions.detach, binding.actions)
   end
+  -- Replacement must release the writer promised during mount preflight,
+  -- even if closing this view alone would keep a standalone writer live.
+  if binding.widget ~= pane.widget then
+    binding.ctx._replacing_widget = true
+  end
   attempt(errors, binding.dispose.cancel, binding.dispose)
   if binding.widget then
     attempt(errors, binding.widget.detach, binding.widget, binding.ctx)
@@ -2342,7 +2347,7 @@ function M.new(spec)
     }
   end
 
-  local ok, err = pcall(function()
+  win._construct(self, function(scratch)
     for index, pane_spec in ipairs(spec.panes) do
       local opts = { role = pane_spec.role or "panel" }
       for _, key in ipairs(style_fields) do
@@ -2358,7 +2363,7 @@ function M.new(spec)
         size = pane_spec.size,
         attachment_gen = 0,
         is_visible = false,
-        widget = pane_spec.widget,
+        pending_widget = pane_spec.widget,
         actions = pane_spec.actions or {},
         slots = { left = opts.title, center = opts.center, right = opts.footer },
         views = {},
@@ -2367,7 +2372,7 @@ function M.new(spec)
       local bufnr, attachment, owned_bufnr = pane_spec.bufnr, pane_spec.attachment
       if bufnr == nil then
         attachment = attachment or "owned_display"
-        bufnr = buf.create_scratch({
+        bufnr = scratch({
           _owner = pane,
           role = opts.role,
           client = self.client,
@@ -2395,26 +2400,14 @@ function M.new(spec)
       end
       pane.public = setmetatable({ name = pane.name, _pane = pane, _layout = self }, Pane)
       self.panes[pane.name], self.pane_order[index] = pane, pane.name
+      if self.destroy_requested then
+        return
+      end
     end
-    self.registry_id = guard.register_instance({
-      client = self.client,
-      owned_scratch = self.owned_scratch,
-      destroy = function()
-        self:destroy()
-        return self.state == "destroyed"
-      end,
-    })
   end)
-  if not ok then
-    for _, pane in pairs(self.panes) do
-      if pane.display_holds then
-        pcall(buf._sync_displays, pane, nil)
-      end
-      if pane.owned_bufnr then
-        pcall(buf._release_owned, pane.owned_bufnr, pane)
-      end
-    end
-    error(err, 0)
+  -- A failed constructor never takes ownership of caller widgets.
+  for _, pane in pairs(self.panes) do
+    pane.widget, pane.pending_widget = pane.pending_widget, nil
   end
   return self
 end

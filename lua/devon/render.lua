@@ -1840,6 +1840,7 @@ function RowEngine:_attachment_for(info, releasing_writer)
   local bufnr = info.bufnr
   if
     self.destroyed
+    or self.creating_scratch
     or info.role == "code"
     or not (is_integer(bufnr) and bufnr > 0 and api.nvim_buf_is_valid(bufnr))
   then
@@ -1997,7 +1998,9 @@ function RowEngine:_watch(participant)
 end
 
 function RowEngine:_register()
-  local owned = self.scratch_bufnr ~= nil or self.display_holds ~= nil
+  local owned = self.creating_scratch == true
+    or self.scratch_bufnr ~= nil
+    or self.display_holds ~= nil
   if self.registry_id then
     guard._set_owned_scratch(self.registry_id, owned)
     return
@@ -2219,6 +2222,7 @@ end
 
 function RowEngine:mount(target)
   assert(not self.destroyed, "cannot mount a destroyed row widget")
+  assert(not self.creating_scratch, "row scratch creation is already in progress")
   if type(target) == "table" then
     return target:mount(self)
   end
@@ -2256,13 +2260,15 @@ function RowEngine:mount(target)
       and (not bufnr or (bufnr == prior and not api.nvim_buf_is_valid(bufnr)))
     then
       assert(self.opts.attachment ~= "lent_display", "lent raw mount requires a display buffer")
-      self:_register() -- BufNew can run client cleanup before creation returns.
-      bufnr = buf.create_scratch({ role = self.adapter.kind, client = self.opts.client })
-      if self.destroyed then
-        buf.destroy(bufnr)
-        error("row widget was destroyed during raw mount")
-      end
-      self.scratch_bufnr = buf._hold_display(bufnr, self, true)
+      -- BufNew can run default or client cleanup before creation returns.
+      self.creating_scratch = true
+      self:_register()
+      bufnr =
+        buf.create_scratch({ role = self.adapter.kind, client = self.opts.client, _owner = self })
+      self.creating_scratch = nil
+      -- Roll back only this claim if BufFilePost already handed off the display.
+      self.scratch_bufnr = bufnr
+      assert(not self.destroyed, "row widget was destroyed during raw mount")
     end
     assert(
       api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == participant.prev_raw_buf,
@@ -2292,6 +2298,7 @@ function RowEngine:mount(target)
     self:_finish_attach(participant)
   end)
   if not ok then
+    self.creating_scratch = nil
     pcall(self._dispose, self, participant, true)
     rollback_claim(self, prior, registered)
     error(err, 0)

@@ -229,13 +229,12 @@ end
 -- scroll each reader independently, even on the current tab.
 local function save_frames(tab)
   local layout = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))
-  local frames = { layout = layout, views = {} }
+  local frames = { layout = layout, views = {}, positions = {} }
   local function collect(node)
     if node[1] == "leaf" then
       local win = node[2]
+      frames.positions[win] = api.nvim_win_get_position(win)
       api.nvim_win_call(win, function()
-        frames.anchor = frames.anchor or win
-        frames.command = frames.command or vim.fn.winrestcmd()
         frames.views[win] = {
           buf = api.nvim_win_get_buf(win),
           tick = api.nvim_buf_get_changedtick(0),
@@ -248,8 +247,29 @@ local function save_frames(tab)
       end
     end
   end
-  collect(layout)
+  -- A cross-tab win_call can change the tab's remembered active window.
+  -- Anchor the entire traversal on that window and visit leaves inside it.
+  api.nvim_win_call(api.nvim_tabpage_get_win(tab), function()
+    frames.command = vim.fn.winrestcmd()
+    collect(layout)
+  end)
   return frames
+end
+
+-- Entering or returning to a split can grow it to winwidth/winheight.
+-- A non-nested event may hide the entire focus round trip from WinEnter.
+local function expect_focus(temporary, win)
+  if not temporary.views[win] then
+    return
+  end
+  local width, height = api.nvim_win_get_width(win), api.nvim_win_get_height(win)
+  if width < vim.o.winwidth or height < vim.o.winheight then
+    temporary.focus = {
+      win = win,
+      width = width < vim.o.winwidth and vim.o.winwidth or nil,
+      height = height < vim.o.winheight and vim.o.winheight or nil,
+    }
+  end
 end
 
 -- A callback may change a divider or scroll without moving the cursor.
@@ -259,12 +279,13 @@ local function keep_frame_changes(tab, frames, temporary)
   if not vim.deep_equal(temporary.layout, live.layout) then
     return
   end
-  if live.command ~= temporary.command then
+  -- A command-height write can grow the last row without moving a divider.
+  if not vim.deep_equal(live.positions, temporary.positions) then
     local focus = temporary.focus
     if
       not focus
-      or api.nvim_win_get_width(focus.win) ~= focus.width
-      or api.nvim_win_get_height(focus.win) ~= focus.height
+      or (focus.width and api.nvim_win_get_width(focus.win) ~= focus.width)
+      or (focus.height and api.nvim_win_get_height(focus.win) ~= focus.height)
     then
       frames.command = nil
     end
@@ -281,7 +302,7 @@ local function restore_frames(tab, frames, target, foreground)
   if not vim.deep_equal(frames.layout, vim.fn.winlayout(api.nvim_tabpage_get_number(tab))) then
     return
   end
-  api.nvim_win_call(frames.anchor, function()
+  api.nvim_win_call(api.nvim_tabpage_get_win(tab), function()
     if frames.command and vim.fn.winrestcmd() ~= frames.command then
       -- Equalizing recalculates the available width before replaying ratios.
       vim.cmd("noautocmd wincmd =")
@@ -336,12 +357,15 @@ function testing.with_size(cols, lines, fn, opts)
   if not per_tab and script then
     tabs = { api.nvim_get_current_tabpage() }
   end
-  local function each_page(visit_page)
+  local function each_page(visit_page, reflow_splits)
     local current = api.nvim_get_current_tabpage()
     local previous = api.nvim_list_tabpages()[vim.fn.tabpagenr("#")]
     local switched = false
     local function select_tab(tab)
-      if visit and tab ~= api.nvim_get_current_tabpage() then
+      -- 0.13 first reflows a background split on tab entry. Do that
+      -- before measuring the clamped state and before restoring views.
+      local reflow = reflow_splits and pages[tab].split and not script
+      if (visit or reflow) and tab ~= api.nvim_get_current_tabpage() then
         select_page(tab)
         switched = true
       end
@@ -372,11 +396,13 @@ function testing.with_size(cols, lines, fn, opts)
     pages[entered].original = vim.o.cmdheight
   end
   if #tabs > 1 then
-    in_call, thread = require("devon.style")._win_call_thread()
+    -- A temporary switch via an API command can hide win_execute and
+    -- equal heights at entry can diverge during the callback.
+    in_call, thread = require("devon.style")._win_call_thread(nil, visit)
   end
   if cols ~= orig_cols or lines ~= orig_lines then
     for tab, page in pairs(pages) do
-      page.split = tab == entered and vim.fn.winlayout()[1] ~= "leaf"
+      page.split = vim.fn.winlayout(api.nvim_tabpage_get_number(tab))[1] ~= "leaf"
       if in_call or page.split then
         page.frames = save_frames(tab)
       end
@@ -412,16 +438,8 @@ function testing.with_size(cols, lines, fn, opts)
         -- WinEnter precedes Neovim's automatic growth to winwidth and
         -- winheight. Do not mistake that for a host moving a divider.
         local temporary = pages[current] and pages[current].temporary
-        local win = api.nvim_get_current_win()
-        if temporary and temporary.views[win] and temporary.command == vim.fn.winrestcmd() then
-          local width, height = api.nvim_win_get_width(win), api.nvim_win_get_height(win)
-          if width < vim.o.winwidth or height < vim.o.winheight then
-            temporary.focus = {
-              win = win,
-              width = math.max(width, vim.o.winwidth),
-              height = math.max(height, vim.o.winheight),
-            }
-          end
+        if temporary and temporary.command == vim.fn.winrestcmd() then
+          expect_focus(temporary, api.nvim_get_current_win())
         end
       elseif ev.match == "cmdheight" then
         -- A tab switch can itself emit OptionSet before WinEnter.
@@ -435,10 +453,12 @@ function testing.with_size(cols, lines, fn, opts)
   local function restore(ok, ...)
     local removed, remove_err = pcall(api.nvim_del_autocmd, watcher)
     local restored, err = pcall(function()
-      each_page(function(tab, page)
-        if page.temporary then
+      for tab, page in pairs(pages) do
+        if page.temporary and api.nvim_tabpage_is_valid(tab) then
           keep_frame_changes(tab, page.frames, page.temporary)
         end
+      end
+      each_page(function(tab, page)
         local live = height(tab)
         if page.clamped and (page.written or live ~= page.clamped) then
           page.target = live
@@ -465,7 +485,7 @@ function testing.with_size(cols, lines, fn, opts)
           restore_frames(tab, page.frames, page.target, page.split)
         end
         set_height(page.target)
-      end)
+      end, true)
       resized()
     end)
     local reloaded, reload_err = pcall(restore_foreground)
@@ -488,10 +508,14 @@ function testing.with_size(cols, lines, fn, opts)
     resize(cols, lines)
     each_page(function(tab, page)
       page.clamped = height(tab)
+    end, true)
+    -- Restoring the alternate tab can still grow its selected split.
+    for tab, page in pairs(pages) do
       if page.split then
         page.temporary = save_frames(tab)
+        expect_focus(page.temporary, api.nvim_tabpage_get_win(tab))
       end
-    end)
+    end
     resized()
     return fn()
   end))

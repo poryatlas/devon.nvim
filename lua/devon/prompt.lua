@@ -120,8 +120,12 @@ function Prompt:_stop_work()
   self.change_delivery.cancel()
   self.finish_delivery.cancel()
   if self.commit_observer then
-    vim.on_key(nil, self.commit_observer)
+    self.commit_observer()
     self.commit_observer = nil
+  end
+  if self.exit_observer then
+    vim.on_key(nil, self.exit_observer)
+    self.exit_observer = nil
   end
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
@@ -296,6 +300,12 @@ function Prompt:_begin_finish(value)
     -- stopinsert() takes effect on return to the input loop. Finishing there
     -- would move the restored pane's cursor or consume a chained startinsert!.
     self.stopping_insert = true
+    local function resume()
+      if self.phase == "finishing" then
+        self.stopping_insert = false
+        self:_finish(nil)
+      end
+    end
     -- A host can suppress ModeChanged. Observe InsertLeave before another
     -- key in the same batch can re-enter Insert mode. Idle is a fallback.
     api.nvim_create_autocmd({ "ModeChanged", "InsertLeave", "SafeState" }, {
@@ -305,17 +315,24 @@ function Prompt:_begin_finish(value)
         if mode:sub(1, 1) == "i" then
           return
         end
-        vim.schedule(function()
-          if self.phase == "finishing" then
-            self.stopping_insert = false
-            self:_finish(nil)
-          end
-        end)
+        vim.schedule(resume)
         return true
       end,
     })
+    local no_leave = ignored("modechanged") and ignored("insertleave")
+    if no_leave then
+      -- The next Normal key can itself start Insert mode. Observe the
+      -- intervening exit before the key executes, without consuming it.
+      self.exit_observer = vim.on_key(function()
+        if fn.mode():sub(1, 1) ~= "i" then
+          vim.on_key(nil, self.exit_observer)
+          self.exit_observer = nil
+          vim.schedule(resume)
+        end
+      end)
+    end
     vim.cmd.stopinsert()
-    if ignored("modechanged") and ignored("insertleave") and ignored("safestate") then
+    if no_leave and ignored("safestate") then
       -- No exit event can fire. Check once after returning to the input loop.
       vim.defer_fn(function()
         if self.phase == "finishing" and fn.mode():sub(1, 1) ~= "i" then
@@ -383,8 +400,23 @@ local function queue_change(self)
   end)
 end
 
-function Prompt:_commit()
+function Prompt:_commit(wake, queued)
   if self.phase ~= "commit_requested" then
+    return
+  end
+  -- A nested wait can run our wake before the mapping returns its text.
+  -- Recheck even on a marker since a host mapping can also emit <Ignore>.
+  local busy = wake ~= "SafeState" and fn.state("m") ~= ""
+  if busy or (queued and fn.state("S") ~= "") or guard._textlocked() then
+    if not self.commit_observer then
+      self.commit_observer = guard._after_input(function()
+        self.commit_observer = nil
+        self:_commit("marker")
+      end)
+    end
+    return
+  end
+  if wake == "scheduled" and not ignored("safestate") then
     return
   end
   if
@@ -418,48 +450,16 @@ function Prompt:_request_commit()
     once = true,
     callback = function()
       vim.schedule(function()
-        self:_commit()
+        self:_commit("SafeState")
       end)
     end,
   })
-  -- Wake once even for unchanged input. If a host's nested wait consumes
-  -- this wake while typeahead remains, recheck when that batch updates
-  -- the prompt. Keep the normal SafeState path authoritative when enabled.
-  local function wake()
-    if self.phase ~= "commit_requested" then
-      return
-    end
-    if not ignored("safestate") then
-      return
-    end
-    if fn.state("moxa") == "" then
-      self:_commit()
-      -- A last <expr> can drain scheduled work inside vim.wait() under
-      -- textlock, then return no text at all. Queue one unmapped no-op
-      -- behind it so we can resume after the mapping, regardless of duration.
-      if self.phase == "commit_requested" and not self.commit_observer then
-        local marker = vim.keycode("<Ignore>")
-        self.commit_observer = vim.on_key(function(key)
-          if key == marker then
-            vim.on_key(nil, self.commit_observer)
-            self.commit_observer = nil
-            vim.schedule(function()
-              self:_commit()
-            end)
-          end
-        end)
-        api.nvim_feedkeys(marker, "n", false)
-      end
-    elseif api.nvim_buf_is_valid(self.bufnr) then
-      api.nvim_create_autocmd({ "TextChangedI", "TextChangedP", "CursorMovedI", "CompleteDone" }, {
-        group = self.augroup,
-        buffer = self.bufnr,
-        once = true,
-        callback = vim.schedule_wrap(wake),
-      })
-    end
-  end
-  vim.schedule(wake)
+  -- A final non-expression mapping can still be running after it took
+  -- the last queued key. Remember the typeahead until we return to idle.
+  local queued = fn.state("m") ~= ""
+  vim.schedule(function()
+    self:_commit("scheduled", queued)
+  end)
   return ""
 end
 
@@ -667,6 +667,7 @@ function M.open(opts, done)
       owned_scratch = true,
       destroy = function()
         self:cancel()
+        return self.phase == "closed"
       end,
     })
     if pane then

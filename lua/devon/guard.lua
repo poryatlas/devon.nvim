@@ -132,12 +132,48 @@ function guard.schedule(fn)
   end
 end
 
+-- A nested wait can drain scheduled callbacks inside an expression mapping.
+-- An empty put checks the textlock without changing the current buffer.
+function guard._textlocked()
+  local ok, err = pcall(vim.api.nvim_put, {}, "c", false, false)
+  if not ok and not tostring(err):find("E565:", 1, true) then
+    error(err, 0)
+  end
+  return not ok
+end
+
+-- Wait for an unmapped no-op behind the current typeahead. A mapping may
+-- return no text, so neither a change event nor SafeState is guaranteed.
+function guard._after_input(callback)
+  local marker = vim.keycode("<Ignore>")
+  local observer
+  local function remove()
+    if observer then
+      vim.on_key(nil, observer)
+      observer = nil
+    end
+  end
+  observer = vim.on_key(function(key)
+    if key == marker then
+      remove()
+      vim.schedule(callback)
+    end
+  end)
+  vim.api.nvim_feedkeys(marker, "n", false)
+  return remove
+end
+
 function guard._outside_textlock(deliver)
-  local pending, value, scheduled, autocmd
+  local pending, value, scheduled, autocmd, observer
   local check
 
   local function cancel()
     pending, value = nil, nil
+    if observer then
+      local remove = observer
+      observer = nil
+      guard.schedule(remove)
+    end
     if autocmd then
       local id = autocmd
       autocmd = nil
@@ -163,14 +199,23 @@ function guard._outside_textlock(deliver)
     if not pending then
       return
     end
-    -- An empty put changes nothing but still checks Neovim's textlock. A
-    -- host's nested vim.wait() can run scheduled callbacks with the lock held.
-    local ok, err = pcall(vim.api.nvim_put, {}, "c", false, false)
-    if not ok then
-      if not tostring(err):find("E565:", 1, true) then
-        error(err, 0)
+    if guard._textlocked() then
+      if not autocmd then
+        autocmd = vim.api.nvim_create_autocmd("SafeState", { callback = schedule_check })
+        -- Retry once on the main loop even if the host suppresses SafeState.
+        schedule_check()
+      elseif not observer then
+        -- A nested wait used that retry under the same lock. Resume when
+        -- input advances, without polling or waking a later delivery.
+        local remove
+        remove = guard._after_input(function()
+          if observer == remove then
+            observer = nil
+            check()
+          end
+        end)
+        observer = remove
       end
-      autocmd = autocmd or vim.api.nvim_create_autocmd("SafeState", { callback = schedule_check })
       return
     end
     local input = value

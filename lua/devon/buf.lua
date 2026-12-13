@@ -213,10 +213,10 @@ function M.create_scratch(opts)
     rec.role = role
     rec.client = client
     mutated_owned = true
-    -- Window and pane constructors must hold their allocation before
+    -- Every managed display must hold its allocation before
     -- BufFilePost or FileType can hand it to another display or writer.
     if opts._owner and mode == "owned_display" then
-      M._hold_display(bufnr, opts._owner, true)
+      tracked[bufnr].holders = { [opts._owner] = true }
     end
 
     local bo = vim.bo[bufnr]
@@ -269,11 +269,8 @@ end
 
 -- Displays created by widgets, windows and layouts can outlive their first
 -- client. A writer grant alone never transfers ownership of a lent buffer.
-function M._hold_display(bufnr, widget, created)
+function M._hold_display(bufnr, widget)
   local entry = tracked[bufnr]
-  if created and entry.record.mode == "owned_display" then
-    entry.holders = entry.holders or {}
-  end
   if entry and entry.holders then
     entry.holders[widget] = true
     return bufnr

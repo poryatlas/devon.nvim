@@ -1285,6 +1285,38 @@ local function expect_closed_layout(layout)
   end
 end
 
+function cases.layout_cancel_second_allocation()
+  local widget, calls = detail_widget()
+  local host = api.nvim_get_current_win()
+  local allocated = {}
+  local id = api.nvim_create_autocmd("FileType", {
+    pattern = "devoncase",
+    callback = function(ev)
+      allocated[#allocated + 1] = ev.buf
+      if #allocated == 2 then
+        devon.close_all({ client = "building" })
+      end
+    end,
+  })
+  local ok = pcall(devon.layout.new, {
+    client = "building",
+    panes = {
+      { name = "primary", filetype = "devoncase" },
+      { name = "detail", filetype = "devoncase", widget = widget },
+    },
+  })
+  api.nvim_del_autocmd(id)
+  expect(2, #allocated)
+  expect(false, ok, "cleanup while creating the second pane cancels the layout")
+  for _, bufnr in ipairs(allocated) do
+    assert(not api.nvim_buf_is_valid(bufnr))
+  end
+  devon.close_all({ client = "building" })
+  expect(host, api.nvim_get_current_win())
+  expect(0, calls.attach)
+  expect(0, calls.destroy, "an aborted constructor never took ownership of the widget")
+end
+
 function cases.layout_reversible_close_and_widget()
   for _, mode in ipairs(modes) do
     for _, mapped in ipairs({ false, true }) do
@@ -3890,7 +3922,20 @@ end
 function cases.first_open_in_temporary_tab()
   with_input(function(ui)
     ui.resize(80, 24)
-    for _, route in ipairs({ "execute", "direct", "inner", "outer", "resume", "mixed" }) do
+    for _, route in ipairs({
+      "execute",
+      "api",
+      "call",
+      "vimscript",
+      "command",
+      "cmd",
+      "foreground",
+      "direct",
+      "inner",
+      "outer",
+      "resume",
+      "mixed",
+    }) do
       for _, explicit in ipairs({ false, true }) do
         ui.exec(
           [[
@@ -3934,9 +3979,25 @@ function cases.first_open_in_temporary_tab()
           assert(id or (not separate and #api.nvim_tabpage_list_wins(tab) == 1))
         end
         local function call() api.nvim_win_call(host, borrowed) end
-        if route == "execute" then
+        local code = "lua open_in_target()"
+        local ex = ('win_execute(%d, "%s")'):format(host,code)
+        local execute = {
+          execute = function() vim.fn.win_execute(host,code) end,
+          api = function() api.nvim_call_function("win_execute",{host,code}) end,
+          call = function() vim.fn.call("win_execute",{host,code}) end,
+          vimscript = function() vim.cmd("call "..ex) end,
+          command = function() api.nvim_command("call "..ex) end,
+          cmd = function() vim.cmd.call(ex) end,
+          foreground = function()
+            api.nvim_set_current_tabpage(tab)
+            api.nvim_call_function("luaeval",{"open_in_target()"})
+            assert(id and detail, "ordinary calls in the foreground must open immediately")
+            api.nvim_set_current_win(other)
+          end,
+        }
+        if execute[route] then
           open_in_target = borrowed
-          vim.fn.win_execute(host, "lua open_in_target()")
+          execute[route]()
           open_in_target = nil
         elseif route == "outer" or route == "mixed" then
           coroutine.wrap(call)()
@@ -4798,6 +4859,12 @@ local function host_redirect(events)
           if side then api.nvim_buf_delete(side,{force=true})
           elseif event=="BufNew" then created=api.nvim_create_buf(false,true)
           elseif event=="QuickFixCmdPost" then vim.cmd("cgetexpr []")
+          elseif event=="RecordingEnter" or event=="RecordingLeave" then
+            -- getcharstr() reads :normal's typeahead before the outer input.
+            local keys=event=="RecordingEnter" and "qaxq" or "qaqx"
+            vim.cmd("normal! "..(route=="read" and keys or "qaq"))
+            local landed = reverse or route=="stay" or route=="rebind"
+            assert(fired and api.nvim_get_current_win()==(landed and host or pane))
           elseif event=="DiagnosticChanged" then vim.diagnostic.set(api.nvim_create_namespace("redirect"),0,{})
           elseif event=="DirChanged" then vim.cmd("lcd ..")
           elseif event=="ColorScheme" then vim.cmd("colorscheme default")
@@ -4830,7 +4897,8 @@ local function host_redirect(events)
           ui.eventually("stable input", [[return {vim.fn.mode()==...}]], mode)
           vim.wait(30)
           local hit = route == "in" or route == "read"
-          ui.input("<F4>" .. (route == "read" and "x" or "") .. (hit and "jk" or "j"))
+          local raw = route == "read" and not event:match("^Recording")
+          ui.input("<F4>" .. (raw and "x" or "") .. (hit and "jk" or "j"))
           vim.wait(45)
           local blocked = ui.rpc("nvim_get_mode").blocking
           if blocked then
@@ -4867,6 +4935,10 @@ end
 
 function cases.actions_diagnostic_redirect()
   host_redirect({ "QuickFixCmdPost", "DiagnosticChanged" })
+end
+
+function cases.actions_recording_redirect()
+  host_redirect({ "RecordingEnter", "RecordingLeave", "WinScrolled", "User" })
 end
 
 function cases.actions_paired_prefix_order()
@@ -4946,7 +5018,7 @@ end
 
 -- Exercise both orders of each pair and compare against Neovim in the
 -- same buffer. Remove the entire mode family between the two runs.
-local function remap_matrix(mode, combined, recreate)
+local function remap_matrix(mode, combined, recreate, immediate)
   local host, pane = shared_windows(api.nvim_get_current_buf())
   local function old() end
   local function replacement() end
@@ -4960,8 +5032,8 @@ local function remap_matrix(mode, combined, recreate)
     if route then
       local focus = route == "focus" or route == "repeat"
       local opts = { winid = focus and pane or nil, help_key = false }
-      local a = { key = actions[1], mode = binding, fn = error }
-      local b = { key = actions[2], mode = binding, fn = error }
+      local a = { key = actions[1], mode = binding, fn = error, nowait = immediate }
+      local b = { key = actions[2], mode = binding, fn = error, nowait = immediate }
       if route == "ordered" or route == "reverse" then
         first = devon.actions.attach(0, { a }, opts)
         second = devon.actions.attach(0, { b }, opts)
@@ -5030,12 +5102,12 @@ local function remap_matrix(mode, combined, recreate)
   compare(#dimensions)
 end
 
-local function remap_input(mode, combined, prefix, recreate)
+local function remap_input(mode, combined, prefix, recreate, variant)
   with_input(function(ui)
     for _, attached in ipairs({ false, true }) do
       ui.exec(
         [[
-        local api,mode,combined,attached,recreate=vim.api,...
+        local api,mode,combined,attached,recreate,variant=vim.api,...
         vim.o.timeout=false
         api.nvim_set_current_buf(api.nvim_create_buf(false,true))
         local host=api.nvim_get_current_win()
@@ -5046,9 +5118,10 @@ local function remap_input(mode, combined, prefix, recreate)
         local other=({n="x",i="c",c="i",o="n",s="x",x="s"})[mode]
         local untouched=function()hit="sibling" end
         local specs={}
-        for _,key in ipairs({"j","jk"}) do
+        if variant=="extra" then specs[1]={key="jz",mode=combined,fn=error} end
+        for _,key in ipairs({"j",variant=="tab" and "j<Tab>" or "jk"}) do
           vim.keymap.set(mode,key,function()hit=key end,{buffer=true,nowait=key=="j"})
-          specs[#specs+1]={key=key,mode=combined,fn=error}
+          specs[#specs+1]={key=key,mode=combined,fn=error,nowait=variant=="immediate"}
         end
         vim.keymap.set(other,"jX",untouched,{buffer=true})
         local handle
@@ -5064,24 +5137,25 @@ local function remap_input(mode, combined, prefix, recreate)
         for _,map in ipairs(api.nvim_buf_get_keymap(0,other)) do
           if map.lhs=="j" or map.lhs=="jX" then first=map.lhs; break end
         end
-        assert(first==(recreate and "j" or "jX"),"changed sibling priority: "..first)
+        assert(first==(recreate and "j" or "jX"),variant.." "..tostring(recreate).." changed sibling priority: "..first)
         api.nvim_set_current_win(host)
         api.nvim_win_close(pane,true)
       ]],
         mode,
         combined,
         attached,
-        recreate
+        recreate,
+        variant
       )
       ui.input(prefix .. "j")
       vim.wait(40)
       local blocked = ui.rpc("nvim_get_mode").blocking
-      ui.input("k")
+      ui.input(variant == "tab" and "<Tab>" or "k")
       vim.wait(35)
       expect(
-        { not recreate, recreate and "new" or "jk" },
+        { not recreate, recreate and "new" or variant == "tab" and "j<Tab>" or "jk" },
         { blocked, ui.exec("return hit") },
-        vim.inspect({ mode, attached, recreate })
+        vim.inspect({ mode, attached, recreate, variant })
       )
       ui.input("<Esc>")
       ui.eventually("leave mode", [[return {vim.fn.mode()=="n"}]])
@@ -5093,8 +5167,12 @@ for mode, prefix in pairs({ n = "", i = "i", c = ":", o = "d", x = "v", s = "gh"
   cases["actions_combined_" .. mode] = function()
     local combined = (mode == "i" or mode == "c") and "!" or ""
     for _, recreate in ipairs({ false, true }) do
-      remap_input(mode, combined, prefix, recreate)
-      remap_matrix(mode, combined, recreate)
+      for _, variant in ipairs({ "default", "immediate", "extra", "tab" }) do
+        remap_input(mode, combined, prefix, recreate, variant)
+      end
+      for _, immediate in ipairs({ false, true }) do
+        remap_matrix(mode, combined, recreate, immediate)
+      end
     end
   end
 end

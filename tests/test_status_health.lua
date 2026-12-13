@@ -227,12 +227,28 @@ do
     assert(#warnings() == 0, "standalone writer has no visible reader")
     local wide, narrow = reader(mixed), reader(mixed)
     api.nvim_win_set_config(narrow, { relative = "editor", width = 8, row = 5, col = 0 })
+    local panel
+    if route == "layout" or route == "raw-first" then
+      panel = devon.layout.new({
+        client = "pane",
+        panes = {
+          { name = "p", bufnr = target, attachment = mode or "owned_display", widget = mixed },
+        },
+      })
+      assert(panel:open())
+    end
     mixed:mount(narrow)
     assert(vim.deep_equal(direct, warnings()), "mixed readers")
-    if route == "close" then
+    if route == "layout" then
+      panel:close()
+    end
+    if route ~= "replace" then
       api.nvim_win_close(narrow, true)
     else
       api.nvim_win_set_buf(narrow, api.nvim_create_buf(false, true))
+    end
+    if route == "raw-first" then
+      panel:close()
     end
     api.nvim_exec_autocmds("SafeState", {})
     local settled = false
@@ -252,6 +268,9 @@ do
     end
     assert(#warnings() == 0, "last reader gone or writer detached")
     mixed:destroy()
+    if panel then
+      panel:destroy()
+    end
     assert(#warnings() == 0, "release mixed diagnostics")
     for _, winid in ipairs({ wide, narrow }) do
       if api.nvim_win_is_valid(winid) then
@@ -262,7 +281,7 @@ do
       api.nvim_buf_delete(display, { force = true })
     end
   end
-  for _, route in ipairs({ "close", "replace" }) do
+  for _, route in ipairs({ "close", "replace", "layout", "raw-first" }) do
     mixed_readers(route)
     mixed_readers(route, "lent_display")
     mixed_readers(route, "owned_display")

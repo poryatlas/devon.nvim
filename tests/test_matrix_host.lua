@@ -791,13 +791,13 @@ do
   ui.close_all({ client = "reader" })
   assert(not api.nvim_buf_is_valid(b))
 end
--- A FileType callback can adopt a display before its constructor returns.
-for _, kind in ipairs({ "float", "split", "layout" }) do
+-- A display may already have readers at naming time, even without FileType.
+for _, kind in ipairs({ "float", "split", "layout", "log" }) do
   for _, route in ipairs({ "retain", "release", "rollback" }) do
     local b, successor, winid
     local valid = api.nvim_buf_is_valid
-    api.nvim_create_autocmd("FileType", {
-      pattern = "devoncase",
+    api.nvim_create_autocmd(kind == "log" and "BufFilePost" or "FileType", {
+      pattern = kind == "log" and "*" or "devoncase",
       once = true,
       callback = function(ev)
         b = ev.buf
@@ -810,7 +810,7 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
           ui.close_all({ client = "B" })
         elseif route == "rollback" then
           -- Reject the creator's final validity check after B has opened.
-          -- FileType callback errors alone need not fail an option write.
+          -- A callback error alone need not fail the native operation.
           api.nvim_buf_is_valid = function(id)
             if id == b then
               error("reject creator")
@@ -821,7 +821,11 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
       end,
     })
     local ok, creator = pcall(function()
-      if kind == "layout" then
+      if kind == "log" then
+        local log = ui.log.new({ client = "A" })
+        assert(log:bufnr() == b)
+        return log
+      elseif kind == "layout" then
         return ui.layout.new({ client = "A", panes = { { name = "data", filetype = "devoncase" } } })
       end
       return ui.win.new(kind, { client = "A", enter = false, filetype = "devoncase" })
@@ -834,7 +838,11 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
     assert(b and api.nvim_buf_is_valid(b), kind)
     if route == "release" then
       assert(not api.nvim_win_is_valid(winid))
-      assert(creator:open())
+      if kind == "log" then
+        assert(creator:bufnr() == b)
+      else
+        assert(creator:open())
+      end
     else
       assert(api.nvim_win_get_buf(winid) == b)
     end
@@ -847,6 +855,69 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
     end
     assert(not api.nvim_buf_is_valid(b), kind)
   end
+end
+
+-- A constructor can be cancelled before it returns its first buffer.
+for _, kind in ipairs({ "float", "split", "layout" }) do
+  local function create()
+    if kind == "layout" then
+      return ui.layout.new({ client = "A", panes = { { name = "data", filetype = "devoncase" } } })
+    end
+    return ui.win.new(kind, { client = "A", filetype = "devoncase", enter = false })
+  end
+  local host, original = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  for _, event in ipairs({ "BufNew", "FileType" }) do
+    for _, route in ipairs({ "cancel", "retry", "retain" }) do
+      local b, clean, err, other, id
+      if event == "BufNew" and route == "retain" then
+        other = ui.win.new("float", { client = "B", enter = false })
+        id = assert(other:open())
+      end
+      api.nvim_create_autocmd(event, {
+        once = true,
+        callback = function(ev)
+          b = ev.buf
+          if event == "FileType" and route == "retain" then
+            other = ui.win.new("float", { client = "B", bufnr = b, enter = false })
+            id = assert(other:open())
+          end
+          clean, err = pcall(ui.close_all, { client = "A" })
+        end,
+      })
+      local delete = api.nvim_buf_delete
+      if route == "retry" then
+        api.nvim_buf_delete = function(target, ...)
+          if target == b then
+            error("refused constructor cleanup")
+          end
+          return delete(target, ...)
+        end
+      end
+      local ok, failure = pcall(create)
+      api.nvim_buf_delete = delete
+      assert(clean, err)
+      assert(not ok, kind .. " survived " .. event .. " cleanup")
+      if route == "retry" then
+        assert(tostring(failure):find("refused constructor cleanup", 1, true), failure)
+        assert(api.nvim_buf_is_valid(b) and ui.buf.record(b).owned)
+      elseif not other or event == "BufNew" then
+        assert(not api.nvim_buf_is_valid(b))
+      end
+      ui.close_all({ client = "A" })
+      ui.close_all({ client = "A" })
+      if other then
+        assert(api.nvim_win_get_buf(id) == other:bufnr() and other:is_open())
+        assert((other:bufnr() == b) == (event == "FileType"))
+        ui.close_all({ client = "B" })
+      end
+      assert(not api.nvim_buf_is_valid(b))
+      assert(api.nvim_get_current_win() == host and api.nvim_get_current_buf() == original)
+    end
+  end
+  local fresh = create()
+  assert(fresh:open())
+  fresh:destroy()
+  fresh:destroy()
 end
 
 -- A client may ask for disposal during native close. Other holders keep
@@ -881,6 +952,30 @@ for _, kind in ipairs({ "float", "split", "layout" }) do
 end
 
 client.destroy()
+-- Default cleanup also covers in-flight scratch mounts. Caller windows
+-- remain bound to their original content in each client load order.
+for _, kind in ipairs({ "table", "tree", "log" }) do
+  local host = api.nvim_get_current_buf()
+  local w = api.nvim_open_win(
+    host,
+    false,
+    { relative = "editor", row = 0, col = 0, width = 25, height = 5, border = "none" }
+  )
+  local widget = ui[kind].new({ client = "A", columns = { { id = "x", title = "X" } } })
+  local allocated, clean, err
+  api.nvim_create_autocmd("BufNew", {
+    once = true,
+    callback = function(ev)
+      allocated = ev.buf
+      clean, err = pcall(ui.close_all)
+    end,
+  })
+  local mounted = pcall(widget.mount, widget, w)
+  assert(clean, err)
+  assert(not mounted and not pcall(widget.set_state, widget, "loading", "late"), kind)
+  assert(not api.nvim_buf_is_valid(allocated) and api.nvim_win_get_buf(w) == host)
+  api.nvim_win_close(w, true)
+end
 io.stdout:write(mode, " icons + health + cleanup PASS\n")
 if mode == "standalone" then
   help_topics()

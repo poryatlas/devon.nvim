@@ -623,6 +623,7 @@ function M.open(opts, done)
       owned_scratch = true,
       destroy = function()
         self:cancel()
+        return self.phase == "closed"
       end,
     })
     self:_observe()

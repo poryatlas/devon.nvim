@@ -324,10 +324,11 @@ end
 -- Put the dispatchers standing in for native entries first, followed by
 -- their extra modes in the same order. If the host deletes a single-mode
 -- key first, the replacement lands among those extra modes instead.
--- Only reorder a complete set of our own non-nowait, unaliased mappings.
+-- A plain special key (e.g. <Tab>) is one entry. Don't split a native
+-- alias pair or reapply a dispatcher over a separately rebound alias.
 local function arrange_dispatchers(slot)
   local mode = slot.mode
-  if slot.gate or mode == "l" or mode == "t" or slot.ownership.alternate then
+  if slot.gate or mode == "l" or mode == "t" then
     return
   end
   local groups = slots[slot.bufnr]
@@ -349,26 +350,36 @@ local function arrange_dispatchers(slot)
     end
     for lhs, s in pairs(groups[m]) do
       if lhs:sub(1, 1) == head and s.generation then
-        if s.ownership.alternate or s.nowait or s.gate then
+        if s.alias or s.saved_primary or s.gate then
           return
         end
         active[s.dispatcher] = s
         if not keys[lhs] then
           keys[lhs] = { masks = {} }
-          count = count + 1
         end
         table.insert(keys[lhs], s)
+        if s.original_mask and not keys[lhs].displaced then
+          keys[lhs].displaced = true
+          count = count + 1
+        end
         if s.original_mask == mode_bits[m] then
           singles[m] = (singles[m] or 0) + 1
         end
       end
     end
   end
-  if count < 2 or not next(singles) then
+  if count < 2 or not next(singles) or not keys[slot.lhs].displaced then
     return
   end
-  for _, key in pairs(keys) do
-    if #key ~= #modes then
+  -- A newly introduced action has no native position to reconstruct.
+  -- It can't serve as a marker for a host key that was deleted first.
+  for lhs, key in pairs(keys) do
+    if not key.displaced then
+      keys[lhs] = nil
+      for _, s in ipairs(key) do
+        active[s.dispatcher] = nil
+      end
+    elseif #key ~= #modes then
       return
     end
   end
@@ -402,11 +413,6 @@ local function arrange_dispatchers(slot)
         primary[s] = true
         native[#native + 1] = s
       end
-    end
-  end
-  for _, key in pairs(keys) do
-    if not next(key.masks) then
-      return
     end
   end
   -- Splitting a combined key may have changed its physical position. Use
@@ -967,13 +973,13 @@ end
 -- A subsequent non-nested autocmd can move the focus without WinEnter.
 -- Avoid reserving another window's multi-key mapping while the host may
 -- still read raw input. Resolve ownership only when a prefix is pressed.
-local function prepare_input()
+local function prepare_input(outer_mode)
   local bufnr = api.nvim_get_current_buf()
   local groups = slots[bufnr]
   if not groups or not current_buffer(bufnr) then
     return
   end
-  local mode = vim.fn.mode(1)
+  local mode = outer_mode or vim.fn.mode(1)
   if mode == "R" or mode == "Rv" then
     mode = "i"
   end
@@ -1081,6 +1087,7 @@ local function watch_focus()
     return
   end
   local pending = false
+  local input_mode = vim.fn.mode(1)
   local events = {
     "WinEnter",
     "BufEnter",
@@ -1088,6 +1095,10 @@ local function watch_focus()
     "BufNew",
     "QuickFixCmdPost",
     "DiagnosticChanged",
+    "RecordingEnter",
+    "RecordingLeave",
+    "InsertLeave",
+    "CmdlineLeave",
     "BufUnload",
     "BufDelete",
     "BufWipeout",
@@ -1095,6 +1106,7 @@ local function watch_focus()
     "ColorScheme",
     "VimResized",
     "WinResized",
+    "WinScrolled",
     "WinClosed",
     "User",
     "OptionSet",
@@ -1106,6 +1118,19 @@ local function watch_focus()
     desc = "Select Devon actions for the active window",
     callback = function(event)
       local name = event.event
+      -- :normal inside an input mapping temporarily reports Normal mode
+      -- (even for ModeChanged), but doesn't leave the outer input session.
+      if name == "InsertLeave" or name == "CmdlineLeave" then
+        input_mode = nil
+        return
+      end
+      if name == "ModeChanged" or name == "SafeState" then
+        local mode = vim.fn.mode(1)
+        if name == "SafeState" or mode == "i" or mode == "c" or mode == "R" or mode == "Rv" then
+          input_mode = mode
+        end
+      end
+      local recording = name == "RecordingEnter" or name == "RecordingLeave"
       if name == "SafeState" then
         prune_subscriptions()
       end
@@ -1117,7 +1142,11 @@ local function watch_focus()
       end
       if name == "WinEnter" or name == "BufEnter" then
         sync_current()
-      elseif not prepare_input() and name ~= "User" and name ~= "WinClosed" then
+      elseif
+        not prepare_input(recording and input_mode)
+        and name ~= "User"
+        and name ~= "WinClosed"
+      then
         -- Even an unrelated buffer, UI or directory change can redirect the
         -- remaining input. Only User and WinClosed always need a late check.
         return

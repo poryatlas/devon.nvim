@@ -1346,6 +1346,38 @@ local function close_window(self)
   end
 end
 
+-- BufNew and FileType can close a window or layout before the allocator
+-- returns its buffer. Defer that disposal until all claims are reachable.
+function M._construct(self, initialize)
+  local creating = true
+  self.registry_id = guard.register_instance({
+    client = self.client,
+    owned_scratch = false,
+    destroy = function()
+      if creating then
+        self.destroy_requested = true
+        return false
+      end
+      self:destroy()
+      return self.state == "destroyed"
+    end,
+  })
+  local ok, err = pcall(initialize, function(opts)
+    guard._set_owned_scratch(self.registry_id, true)
+    return buf.create_scratch(opts)
+  end)
+  creating = false
+  if not ok then
+    pcall(self.destroy, self)
+    error(err, 0)
+  end
+  if self.destroy_requested then
+    self:destroy()
+    error("construction cancelled by close_all")
+  end
+  guard._set_owned_scratch(self.registry_id, self.owned_scratch)
+end
+
 ---@param mode "float" | "split"
 ---@param opts? DevonWindowOpts
 ---@return DevonWin
@@ -1367,35 +1399,29 @@ function M.new(mode, opts)
     chrome_slots = { left = opts.title, center = opts.center, right = opts.footer },
     applied_options = {},
   }, Win)
-  if opts.bufnr == nil then
-    attachment = attachment or "owned_display"
-    self._bufnr = buf.create_scratch({
-      _owner = self,
-      role = base_role,
-      client = opts.client,
-      attachment = attachment,
-      filetype = opts.filetype,
-    })
-    -- Buffer swaps preserve the constructor's scratch allocation for disposal.
-    self.owned_bufnr = self._bufnr
-  else
-    self._bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
-    attachment = attachment_mode(self._bufnr, attachment, base_role)
-    if not self.layout_managed then
-      buf._sync_displays(self, self._bufnr)
+  M._construct(self, function(scratch)
+    if opts.bufnr == nil then
+      attachment = attachment or "owned_display"
+      self._bufnr = scratch({
+        _owner = self,
+        role = base_role,
+        client = opts.client,
+        attachment = attachment,
+        filetype = opts.filetype,
+      })
+      -- Buffer swaps preserve the constructor's scratch allocation for disposal.
+      self.owned_bufnr = self._bufnr
+    else
+      self._bufnr = assert(buffer_number(opts.bufnr), "invalid buffer number")
+      attachment = attachment_mode(self._bufnr, attachment, base_role)
+      if not self.layout_managed then
+        buf._sync_displays(self, self._bufnr)
+      end
     end
-  end
-  self.attachment = attachment
-  self.role = attachment == "borrowed_readonly" and "code" or base_role
-  self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
-  self.registry_id = guard.register_instance({
-    client = opts.client,
-    owned_scratch = self.owned_scratch,
-    destroy = function()
-      self:destroy()
-      return self.state == "destroyed"
-    end,
-  })
+    self.attachment = attachment
+    self.role = attachment == "borrowed_readonly" and "code" or base_role
+    self.owned_scratch = self.owned_bufnr ~= nil or self.display_holds ~= nil
+  end)
   return self
 end
 

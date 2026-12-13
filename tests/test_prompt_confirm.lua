@@ -1838,6 +1838,16 @@ end
 function cases.prompt_commit_without_safe_state()
   for _, embedded in ipairs({ false, true }) do
     for _, route in ipairs({
+      "edit",
+      "literal_edit",
+      "normal_literal_edit",
+      "literal_ignore",
+      "normal_literal_ignore",
+      "normal_empty",
+      "normal_repeat",
+      "normal_double",
+      "repeat_enter",
+      "double",
       "single",
       "all",
       "burst",
@@ -1872,17 +1882,23 @@ function cases.prompt_commit_without_safe_state()
           b=api.nvim_get_current_buf()
           local route=select(2,...)
           vim.keymap.set("i","<F3>",function()
-            vim.wait((route=="empty" or route=="locked") and 10 or 100)
+            vim.wait((route=="slow" or route=="mapped" or route=="revoked") and 100 or 10)
             if route=="revoked" then h:cancel() end
+            if route:match("literal_") then return "<Ignore>" end
             return route=="mapped" and "more" or ""
           end,{buffer=true,expr=true})
           vim.keymap.set("i","<F4>",function() api.nvim_set_current_win(host) end,{buffer=true})
+          vim.keymap.set("i","<F5>",function() vim.wait(10); return "more" end,{buffer=true,expr=true})
+          vim.keymap.set("i","<F6>",function()
+            vim.wait(10)
+            api.nvim_buf_set_text(0,0,5,0,5,{"more"})
+          end,{buffer=true})
           ]],
           embedded,
           route
         )
         ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
-        local ignored = route == "all" and "all" or "SafeState"
+        local ignored = route:match("^normal_") and "" or route == "all" and "all" or "SafeState"
         ui.exec([[vim.o.eventignore=...]], ignored)
         if route == "paste" then
           ui.rpc("nvim_paste", "中\n\nไทย", true, -1)
@@ -1900,6 +1916,16 @@ function cases.prompt_commit_without_safe_state()
           expect(0, ui.exec("return #results"), "accept does not commit")
         end
         local keys = {
+          edit = "<CR><F6>",
+          literal_edit = "<CR><F3><F6>",
+          normal_literal_edit = "<CR><F3><F6>",
+          literal_ignore = "<CR><F3><F5>",
+          normal_literal_ignore = "<CR><F3><F5>",
+          normal_empty = "<CR><F3>",
+          normal_repeat = "<CR><F3><CR>",
+          normal_double = "<CR><F3><F3>",
+          repeat_enter = "<CR><F3><CR>",
+          double = "<CR><F3><F3>",
           single = "<CR>",
           all = "<CR>",
           burst = "<CR>more<CR>",
@@ -1914,13 +1940,24 @@ function cases.prompt_commit_without_safe_state()
           redirect = "<CR><F4>",
         }
         ui.input(keys[route])
-        if keys[route] == "<CR>" or keys[route] == "<CR><F3>" then
+        local later = keys[route] == "<CR>" or keys[route]:match("^<CR><F[36]>")
+        if later then
           -- Let the child drain this batch without another input or RPC.
           vim.wait(300)
           ui.input("j")
         end
         ui.eventually("prompt finished", "return {#results>0, h.phase}")
         local values = {
+          edit = "draftmore",
+          literal_edit = "draftmore",
+          normal_literal_edit = "draftmore",
+          literal_ignore = "draftmore",
+          normal_literal_ignore = "draftmore",
+          normal_empty = "draft",
+          normal_repeat = "draft",
+          normal_double = "draft",
+          repeat_enter = "draft",
+          double = "draft",
           single = "draft",
           all = "draft",
           burst = "draftmore",
@@ -1942,7 +1979,7 @@ function cases.prompt_commit_without_safe_state()
           ]]),
           route
         )
-        if keys[route] == "<CR>" or keys[route] == "<CR><F3>" then
+        if later then
           expect({ 2, "first" }, ui.exec("return {vim.fn.line('.'),vim.fn.getline(1)}"), route)
         end
         ui.exec([[vim.o.eventignore=""; api.nvim_exec_autocmds("SafeState",{})]])
@@ -1950,6 +1987,112 @@ function cases.prompt_commit_without_safe_state()
         expect(1, ui.exec("return #results"), "late SafeState cannot submit twice")
       end)
     end
+  end
+end
+
+function cases.modal_cancel_in_expression()
+  for _, route in ipairs({ "cancel", "revoke", "float", "pane" }) do
+    for _, ignored in ipairs({ "SafeState", "" }) do
+      attached(function(ui)
+        local is_prompt = route == "float" or route == "pane"
+        ui.exec(
+          [[
+          local route,is_prompt=...
+          api,d=vim.api,require("devon")
+          host=api.nvim_get_current_win()
+          api.nvim_buf_set_lines(0,0,-1,false,{"first","second"})
+          events,observers={},vim.on_key()
+          local function emit(kind)
+            api.nvim_put({}, "c", false, false)
+            table.insert(events,kind)
+          end
+          if route=="pane" then
+            form=d.layout.new({mode="float",panes={{name="entry"}}})
+            assert(form:open())
+            api.nvim_set_current_win(host)
+          end
+          local token={
+            is_cancelled=function() return revoked==true end,
+            on_cancel=function(_,fn)
+              notify=fn
+              return function() emit("unsub") end
+            end,
+          }
+          local function done(v) emit("done "..tostring(v)) end
+          if is_prompt then
+            h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},done)
+          else
+            h=d.confirm({client="draft",title="Check",cancel_on=token},done)
+          end
+          b=api.nvim_get_current_buf()
+          h:on("cancel",function() emit("cancel") end)
+          h:on("close",function(v) emit("close "..tostring(v)) end)
+          h:on(is_prompt and "submit" or "confirm",function() emit("unexpected") end)
+          vim.keymap.set(is_prompt and "i" or "n","<F3>",function()
+            if route=="cancel" then h:cancel()
+            elseif route=="revoke" then revoked=true;notify()
+            else d.close_all({client="draft"}) end
+            vim.wait(10)
+            deferred=not h:is_open() and #events==0 and api.nvim_buf_is_valid(b)
+            return ""
+          end,{expr=true,buffer=true})
+          ]],
+          route,
+          is_prompt
+        )
+        if is_prompt then
+          ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
+        end
+        ui.exec("vim.o.eventignore=...", ignored)
+        ui.input(is_prompt and "<F3>" or "l<F3>")
+        -- No RPC, explicit cleanup or second input to wake a stranded cancellation.
+        vim.wait(500)
+        local expected = is_prompt and { "cancel", "close nil", "done nil" }
+          or { "cancel", "close false", "done false", "unsub" }
+        expect(
+          { true, expected, "closed", false, true, true, ignored },
+          ui.exec([[
+            return {deferred,events,h.phase,api.nvim_buf_is_valid(b),
+              api.nvim_get_current_win()==host,vim.on_key()==observers,vim.o.eventignore}
+          ]]),
+          route
+        )
+        ui.input("j")
+        ui.eventually("host owns j", "return {vim.fn.line('.')==2}")
+        ui.exec([[
+          vim.o.eventignore=""
+          successor=d.confirm({client="draft",title="Next"},function() end)
+          h:cancel()
+          if notify then notify() end
+          api.nvim_exec_autocmds("SafeState",{})
+        ]])
+        vim.wait(20)
+        expect({ expected, true }, ui.exec("return {events,successor:is_open()}"), "late wake")
+        ui.exec([[d.close_all({client="draft"}); assert(not successor:is_open())]])
+      end)
+    end
+  end
+end
+
+function cases.modal_cleanup_can_retry_outside_lock()
+  for _, open in ipairs({ prompt, confirm }) do
+    local failure = {}
+    local calls = 0
+    local h = open({ title = "Retry", client = "retry" }, function()
+      calls = calls + 1
+      error("later failure")
+    end)
+    h:on("cancel", function()
+      error(failure, 0)
+    end)
+    during_textlock(function()
+      devon.close_all({ client = "retry" })
+      expect(0, calls, "cannot dispose under textlock")
+    end)
+    local ok, err = pcall(devon.close_all, { client = "retry" })
+    assert(not ok and rawequal(failure, err), "retry must deliver and preserve the first error")
+    devon.close_all({ client = "retry" })
+    expect(1, calls, "a retry must not duplicate the result")
   end
 end
 
@@ -1999,7 +2142,7 @@ end
 function cases.prompt_reentry_without_mode_change()
   for _, embedded in ipairs({ false, true }) do
     for _, redirect in ipairs({ false, true }) do
-      for _, ignored in ipairs({ "", "ModeChanged" }) do
+      for _, ignored in ipairs({ "", "ModeChanged", "ModeChanged,InsertLeave", "all" }) do
         attached(function(ui)
           ui.exec(
             [[
@@ -2011,7 +2154,7 @@ function cases.prompt_reentry_without_mode_change()
               assert(form:open())
               api.nvim_set_current_win(host)
             end
-            results={}
+            results,observers={},vim.on_key()
             h=d.prompt({client="draft",default="draft",pane=form and form:pane("entry")},
               function(v) results[#results+1]=tostring(v) end)
             b=api.nvim_get_current_buf()
@@ -2022,17 +2165,18 @@ function cases.prompt_reentry_without_mode_change()
           ui.eventually("prompt insert", "return {vim.fn.mode()=='i'}")
           ui.exec("vim.o.eventignore=...", ignored)
           ui.input(redirect and "<Esc>iX<F4>" or "<Esc>iX")
-          ui.eventually("cancel on first leave", "return {#results>0,h.phase,vim.fn.getline(1)}")
+          vim.wait(100)
           expect(
-            { { "nil" }, ignored, false, true, "i" },
+            { { "nil" }, ignored, false, true, "i", "closed", true },
             ui.exec(
               [[
               return {results,vim.o.eventignore,api.nvim_buf_is_valid(b),
-                api.nvim_get_current_win()==(... and other or host),vim.fn.mode()}
+                api.nvim_get_current_win()==(... and other or host),vim.fn.mode(),h.phase,
+                vim.on_key()==observers}
             ]],
               redirect
             ),
-            "settle despite immediate reentry"
+            "settle despite immediate reentry with eventignore=" .. ignored
           )
           ui.input("Z")
           ui.eventually("host owns input", "return {vim.fn.getline(1)=='Z'}")

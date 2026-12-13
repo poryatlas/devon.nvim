@@ -390,6 +390,11 @@ function Log:_claim(info)
     buf._reserve_display(self, info.bufnr)
   end
   local previous, previous_token = state.bufnr, self.writer
+  -- The first pane or raw mount can share an existing standalone grant.
+  -- Keep its identity across subsequent mounts, in either disposal order.
+  if self.standalone then
+    self.standalone_writer = rawequal(previous_token, token) and token or nil
+  end
   if previous ~= info.bufnr then
     self.projection, self.ready_views = nil, {}
   end
@@ -410,7 +415,8 @@ function Log:_scratch()
     local registered = self.registry_id
     self.creating_scratch = true
     self:_register()
-    local ok, created = pcall(buf.create_scratch, { role = "log", client = self.opts.client })
+    local ok, created =
+      pcall(buf.create_scratch, { role = "log", client = self.opts.client, _owner = self })
     self.creating_scratch = nil
     if not ok then
       if
@@ -427,7 +433,7 @@ function Log:_scratch()
       end
       error(created, 0)
     end
-    self.scratch = buf._hold_display(created, self, true)
+    self.scratch = created
     self:_register()
     if self.state.destroyed then
       -- Keep a failed wipeout reachable for a later cleanup retry.
@@ -880,12 +886,11 @@ function Log:_detach(ctx, restore)
     if entry.prior_writer and entry.prior_writer == token and not self.state.destroyed then
       self.standalone = true
     elseif
-      entry.raw
-      and not restore
+      not restore
+      and not ctx._replacing_widget
       and not self.state.destroyed
-      -- Explicit displays can already have a standalone writer without
-      -- transferring the caller's buffer lifetime to the log.
-      and (ctx.bufnr == self.scratch or rawequal(token, self.standalone_writer))
+      and token
+      and ((entry.raw and ctx.bufnr == self.scratch) or rawequal(token, self.standalone_writer))
       and has_reader(self, ctx.winid)
     then
       self.standalone = true
@@ -1054,9 +1059,6 @@ function Log:mount(target)
       mounting = true,
     }
     self:_claim(ctx)
-    if prior.standalone then
-      self.standalone_writer = prior.writer
-    end
     self.contexts[ctx], self.standalone = { raw = raw }, false
     local token = self.writer
     if previous ~= bufnr then

@@ -271,18 +271,45 @@ local function target_window(opts)
   end
 end
 
--- vim.fn.win_execute tail-calls vim.call with the function name as
--- its first argument. Check it rather than treating every Vim function
--- on the stack as a temporary switch of the current window.
-local function is_borrowed_call(frame, level, thread)
+-- The API command wrappers consume their arguments before running Lua.
+-- Check the bottom ordinary frame, including its winbar and status row,
+-- before trusting the foreground option in an otherwise opaque call.
+local function mismatched_height()
+  local frame = vim.fn.winlayout()
+  local status = vim.o.laststatus
+  local rows = (status >= 2 or (status == 1 and frame[1] ~= "leaf")) and 1 or 0
+  while frame[1] ~= "leaf" do
+    frame = frame[2][#frame[2]]
+  end
+  local bottom = vim.api.nvim_win_get_position(frame[2])[1] + vim.api.nvim_win_get_height(frame[2])
+  return bottom + rows + vim.o.cmdheight ~= vim.o.lines
+end
+
+local function is_borrowed_call(frame, level, thread, watch_commands)
   if frame.func == vim.call then
+    -- vim.fn.win_execute and vim.fn.call tail-call vim.call.
     local _, name
     if thread then
       _, name = debug.getlocal(thread, level, 1)
+      if name == "call" then
+        _, name = debug.getlocal(thread, level, 2)
+      end
     else
       _, name = debug.getlocal(level + 1, 1)
+      if name == "call" then
+        _, name = debug.getlocal(level + 1, 2)
+      end
     end
     return name == "win_execute"
+  end
+  local api = vim.api
+  if
+    frame.func == api.nvim_call_function
+    or frame.func == api.nvim_exec2
+    or frame.func == api.nvim_command
+    or frame.func == api.nvim_cmd
+  then
+    return watch_commands or mismatched_height()
   end
   return frame.func == vim.api.nvim_win_call
 end
@@ -290,7 +317,7 @@ end
 -- win_call runs its callback on the main Lua thread. A suspended caller
 -- can be reached through a chain of resume arguments or wrap upvalues.
 -- Only follow active C frames, never arbitrary suspended host coroutines.
-local function borrowed_caller(level, frame)
+local function borrowed_caller(level, frame, watch_commands)
   local thread
   while frame and frame.what == "C" do
     local _, next_thread
@@ -308,7 +335,7 @@ local function borrowed_caller(level, frame)
     end
     thread = next_thread
     frame = debug.getinfo(thread, 0, "Sf")
-    if frame and is_borrowed_call(frame, 0, thread) then
+    if frame and is_borrowed_call(frame, 0, thread, watch_commands) then
       return thread
     end
   end
@@ -318,7 +345,7 @@ end
 -- borrowed context. Even a correctly configured float can be clamped to
 -- the foreground height. Defer an unsampled open until outside that call.
 -- The resize helper's return hook passes skip to inspect only its own stack.
-function M._win_call_thread(skip)
+function M._win_call_thread(skip, watch_commands)
   if not skip and vim.fn.tabpagenr("$") == 1 then
     return false
   end
@@ -332,7 +359,7 @@ function M._win_call_thread(skip)
       if not skip and coroutine.running() then
         -- A new coroutine resumed inside the callback sees only its own stack.
         vim.fn.luaeval("_A()", function()
-          local outer, thread = M._win_call_thread()
+          local outer, thread = M._win_call_thread(nil, watch_commands)
           if outer then
             borrowed, caller = true, thread
           end
@@ -340,10 +367,10 @@ function M._win_call_thread(skip)
       end
       return borrowed, caller
     end
-    if is_borrowed_call(frame, level) then
+    if is_borrowed_call(frame, level, nil, skip or watch_commands) then
       borrowed, caller = true, coroutine.running()
     elseif not skip and frame.what == "C" then
-      local thread = borrowed_caller(level, frame)
+      local thread = borrowed_caller(level, frame, watch_commands)
       if thread then
         borrowed, caller = true, thread
       end
