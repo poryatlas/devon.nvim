@@ -8,7 +8,7 @@
 
 **阶段 B** 要求 Neovim `0.12.0` 或更高版本，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。对 `0.12.0`、`0.12.7` 和 `0.13.0` 逐版验证普通附着界面下的按键与缩放（`plain`），另测实际附着的 `ui2` 与 `cmdheight = 0`。`0.12.6` 仍在目标线内，退出固定抽样。
 
-[治理修订](../.specify/memory/constitution.md#governance)已授权实施 B。获授权维护者在 B 合并请求讨论区发布最终修订的通过记录前，正式支持以[阶段 A 的已验收提交](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)为准。`0.11` 用户可[固定到 A 或升级](../README.zh-CN.md#readme-platforms)。
+根据[治理修订](../.specify/memory/constitution.md#governance)，`v0.1.0` 沿用[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确认的支持范围。`0.11` 用户可[固定到阶段 A 的提交或升级](../README.zh-CN.md#readme-platforms)。
 
 仅退役已证实只服务于 `0.11` 的适配。保留 `0.12.0` 所需的分屏调整和目标标签页测量路径，继续恢复命名标记。缓冲区局部自动命令须使用 `buffer`（绝不使用 `buf`），不得同时传入 `pattern`。第 1 级进度在进程内按最近更新优先排序，返回独立快照，按完整业务键及代次过期。计划中的可选原生进度适配器须保留该存储。
 
@@ -54,7 +54,7 @@
 
 ## 4. 四层模块架构
 
-下图为本分支已实现的 `v0.1.0` Base UI（`api_level = 1`）。
+下图展示 `v0.1.0` Base UI（`api_level = 1`）的分层架构。
 
 ```mermaid
 flowchart TB
@@ -614,7 +614,7 @@ devon.nvim/
 ## 10. Layer 3 — 宿主接口、进度反馈、健康检查与测试辅助
 
 - **`ui.api_level`** 单调累加（`0` 为底座验证，`1` 为 `v0.1.0`，`2` 计划用于 `v0.2.0`）。**`ui.has(feature)`** 与 **`ui.require({ api = n, features = { ... } }) -> boolean, string?`** 无副作用。所需能力齐备时，等级 0 与等级 1 的检查均会通过。稳定特性移除前须至少提前一整个 API 等级通告废弃。实验特性在 `api_level` 之外演进。
-  - `ui.features.stable` 有 14 个键（`render`、`buf`、`guard`、`win`、`layout`、`chrome`、`actions`、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`health`）。`ui.features.experimental` 有 2 个（`testing`、`testing.grid`）。`confirm.preview`、`preview.follow` 与 `kv` 能力键预留给 `v0.2.0`。
+  - `ui.features.stable` 有 14 个键（`render`、`buf`、`guard`、`win`、`layout`、`chrome`、`actions`、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`health`）。`ui.features.experimental` 有 2 个（`testing`、`testing.grid`）。用 `actions` 检查 `ui.help.attach()`，用 `buf` 检查 `ui.yank()`。`confirm.preview`、`preview.follow` 与 `kv` 能力键预留给 `v0.2.0`。
 - **`ui.setup(opts?)`** 将提供的 `DevonSetupOpts` 字段合并到共享默认配置。省略的键保留原值。传入 `highlights` 或 `icons` 会替换对应的配置。宿主默认值在打开或渲染时解析。独立客户端可通过 `DevonStyle` 按实例定制，无需调用 `setup()`。
 - **`ui.notify(text, level?, opts?)`** 将无键消息委托给 `notify_sink` 或当前 `vim.notify`。进程内以非空完整 `key` 标识条目，不同客户端或 `source` 使用同一键会更新同一条目。发布时同步移到首位，`updated_at` 记录发布时单调时钟的整数毫秒值。同毫秒按发布先后排序。
   - `status_items()` 与主循环上的可选 `progress_sink(item)` 收到时间戳相同的独立快照。`percent` 缺省、`0` 和 `100` 分别保留。仅 `done = true` 或 `status` 为 `success`、`failed`、`cancel` 时任务结束。当前终态的 `WARN+` 还会送达通知接收方。

@@ -8,7 +8,7 @@
 
 ## 1. 产品范围与当前状态
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。`v0.1.0` 标签尚未发布。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[v0.1.0](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 已发布，标签指向[通过验收的提交](ROADMAP.zh-CN.md#v010-exit-criteria)。
 
 Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**（首批具名消费方为编辑器宿主 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的独立控制前端 `hoopa-ring.nvim`）：
 
@@ -23,7 +23,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、�
 
 **阶段 B 要求 Neovim >= 0.12.0**，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。[固定验证样本](#verification)为 `0.12.0`、`0.12.7` 和 `0.13.0`。`0.12.6` 退出固定抽样，仍在目标线内。
 
-[治理修订](../.specify/memory/constitution.md#governance)已生效，授权实施 B。获授权维护者在 B 合并请求讨论区发布最终提交的通过记录后，正式支持线才切换。此前，即使 B 已合入、检查失败、证据不全或修订不符，仍以[阶段 A 验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)为准，从 `0.11.0` 起支持 `0.11.x` 和 `0.12.x`。
+根据[治理修订](../.specify/memory/constitution.md#governance)，维护者发布[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)后，正式支持线已从[阶段 A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)的 `0.11.x` 和 `0.12.x` 切换至 `0.12.x` 和 `0.13.x`。
 
 `0.11` 用户可固定到 [A 的已验收提交](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)，或升级到目标线内的正式版后使用 B。第 1 级客户端沿用现有 API 和进度语义，包括最近更新优先、独立快照和按完整业务键与代次过期。按提交查询验收结果的方法见[迁移说明](../README.zh-CN.md#readme-platforms)。
 

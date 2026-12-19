@@ -8,7 +8,7 @@
 
 ## 1. Product Scope and Status
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn. The [icon depicts Devon Corporation Headquarters with a peeking Beldum](../assets/icon.png). The project uses the [MIT License](../LICENSE), Copyright 2026 Pory Atlas. [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) passed the original three-version hosted checks and merged `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` tag remains unpublished.
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn. The [icon depicts Devon Corporation Headquarters with a peeking Beldum](../assets/icon.png). The project uses the [MIT License](../LICENSE), Copyright 2026 Pory Atlas. [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) passed the original three-version hosted checks and merged `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The [v0.1.0](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) tag identifies the [qualified release commit](ROADMAP.md#v010-exit-criteria).
 
 Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools** (serving the editor host `poryatlas/azalea.nvim` and standalone tool consoles such as `poryatlas/Hoopa`'s `hoopa-ring.nvim`):
 
@@ -23,7 +23,7 @@ Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel fo
 
 **Stage B requires Neovim 0.12.0 or later** and targets stable releases on `0.12.x` and `0.13.x`. The [fixed samples](#verification) are `0.12.0`, `0.12.7` and `0.13.0`. Version `0.12.6` remains in range outside the fixed matrix.
 
-The [governance amendment](../.specify/memory/constitution.md#governance) is in effect and authorizes B development. Public support switches when an authorized maintainer publishes a passing record for B’s final commit in the B pull request discussion. Until then, including after a merge, failed checks, missing evidence or a revision mismatch, the [stage A record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) governs support for `0.11.x` and `0.12.x` from `0.11.0`.
+Under the [governance amendment](../.specify/memory/constitution.md#governance), publication of the [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) moved official support from [stage A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) (`0.11.x` and `0.12.x`) to `0.12.x` and `0.13.x`.
 
 Users on `0.11` can pin [A’s accepted commit](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) or upgrade to a target release before using B. Level-1 clients keep their existing API and progress semantics, including most-recent-first order, independent snapshots and expiry by full key and generation. See the [migration notes](../README.md#readme-platforms) to find results by revision.
 

@@ -129,9 +129,9 @@ fix(prompt): dispatch on_change outside textlock
 
 **治理与交付。** [阶段 A 通过记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)发布后，[独立治理修订](https://github.com/poryatlas/devon.nvim/pull/4)将[宪法](.specify/memory/constitution.md#governance)从 `1.0.2` 升至 `2.0.0`，重新定义原则 I 的平台要求并取消随上游发版自动退役 MRU 的规定。插件版本与 API 第 1 级保持不变。保留审批、正式版本、`main` 合入提交、两次 CI 事件及配套资料同步的证据。
 
-将 `GOVERNANCE_SHA` 设为上述合入提交。在独立的 B 分支基点执行 `git merge-base --is-ancestor "$GOVERNANCE_SHA" HEAD`。任一前提缺失或命令失败均须停止。B 只清退 `0.11` 专用适配，保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。获授权维护者在 B 合并请求发布最终修订的通过记录前，正式支持仍以 A 为准。`0.11` 用户可按[迁移说明](README.zh-CN.md#readme-platforms)固定到 A 或升级。
+将 `GOVERNANCE_SHA` 设为上述合入提交。在独立的 B 分支基点执行 `git merge-base --is-ancestor "$GOVERNANCE_SHA" HEAD`。任一前提缺失或命令失败均须停止。B 只清退 `0.11` 专用适配，保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。维护者已在合并请求中发布[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)，正式支持线已切换。`0.11` 用户可按[迁移说明](README.zh-CN.md#readme-platforms)固定到 A 或升级。
 
-见 [Base UI 本地验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与 [`:help devon`](doc/devon.txt)。
+将 `git rev-parse 'v0.1.0^{commit}'` 的结果与[发布验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)中的完整提交号核对。下游锁文件使用该提交号。发布后不得移动或删除标签。接口说明见 [`:help devon`](doc/devon.txt)。
 
 在同一变更中同步更新 `README`、`docs/PRD`、`docs/DESIGN`、`docs/ROADMAP`、`CONTRIBUTING` 及其 `.zh-CN.md` 对应文档。保持章节顺序、稳定锚点、数字、LuaCATS 定义、API 契约和里程碑一致。检查全部相对链接和片段。使用 UTF-8，保留末尾换行，避免多余空白。使用通用示例和占位路径。
 
