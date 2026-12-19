@@ -8,7 +8,7 @@ This document defines the architectural model, engineering patterns, forbidden a
 
 **Stage B** requires Neovim `0.12.0` or later and targets stable releases on `0.12.x` and `0.13.x`. Run ordinary attached input and resize checks (`plain`) and attached `ui2` with `cmdheight = 0` on `0.12.0`, `0.12.7` and `0.13.0`. The target range includes `0.12.6` outside the fixed matrix.
 
-The [governance amendment](../.specify/memory/constitution.md#governance) authorizes B development. The [accepted stage A commit](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) governs public support until an authorized maintainer publishes a passing record for B’s final revision in its pull request discussion. Users on `0.11` can [pin A or upgrade](../README.md#readme-platforms).
+Under the [governance amendment](../.specify/memory/constitution.md#governance), `v0.1.0` follows the support policy confirmed in the [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813). Users on `0.11` can [pin the stage A commit or upgrade](../README.md#readme-platforms).
 
 Retire only adaptations proven exclusive to `0.11`. Keep the split and target-tab measurement paths needed by `0.12.0` and restore named marks. Buffer-local autocmds must use `buffer` (never `buf`) and omit `pattern`. Level 1 keeps process-wide progress in most-recent-first order with independent snapshots and expiry by full key and generation. The planned optional native progress adapter must preserve this store.
 
@@ -54,7 +54,7 @@ Synthesizing proven native Neovim UI implementations—including [`esmuellert/co
 
 ## 4. Layered Architecture
 
-This diagram shows the implemented `v0.1.0` Base UI (`api_level = 1`).
+This diagram shows the layers of `v0.1.0` Base UI (`api_level = 1`).
 
 ```mermaid
 flowchart TB
@@ -614,7 +614,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ## 10. Layer 3 — Host Interface, Progress, Health, and Testing
 
 - **`ui.api_level`** is cumulative (`0` spike, `1` in `v0.1.0`, `2` planned for `v0.2.0`). **`ui.has(feature)`** and **`ui.require({ api = n, features = { ... } }) -> boolean, string?`** are side-effect free. Level-0 and level-1 requirements pass when their requested keys are present. Stable features require a full API-level deprecation window before removal. Experimental features evolve outside `api_level`.
-  - `ui.features.stable` has 14 keys (`render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`). `ui.features.experimental` has 2 (`testing`, `testing.grid`). The `confirm.preview`, `preview.follow`, and `kv` keys are reserved for `v0.2.0`.
+  - `ui.features.stable` has 14 keys (`render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`). `ui.features.experimental` has 2 (`testing`, `testing.grid`). Use `actions` to check for `ui.help.attach()` and `buf` for `ui.yank()`. The `confirm.preview`, `preview.follow`, and `kv` keys are reserved for `v0.2.0`.
 - **`ui.setup(opts?)`** merges the supplied `DevonSetupOpts` keys into shared defaults. Omitted keys keep their values. Supplying `highlights` or `icons` replaces that setting. Host defaults resolve at open/render time. Per-instance `DevonStyle` overrides let standalone clients customize without calling `setup()`.
 - **`ui.notify(text, level?, opts?)`** delegates keyless messages to `notify_sink` or the current `vim.notify`. A full, nonempty `key` identifies one process-wide entry across clients and `source` values. Publication synchronously moves it to the front. Each `updated_at` records monotonic integer milliseconds at publication. Ties follow publication order.
   - `status_items()` and the optional main-loop `progress_sink(item)` receive independent snapshots with the same timestamp. Keep missing `percent`, `0` and `100` distinct. Only `done = true` or `status` of `success`, `failed` or `cancel` ends the task. Current terminal `WARN+` also reaches the notification sink.

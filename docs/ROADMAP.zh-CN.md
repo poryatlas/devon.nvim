@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。`v0.1.0` 标签尚未发布。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。[v0.1.0](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 已发布，包含后续兼容性修复。
 
 本路线图遵循三条治理规则：
 
@@ -19,7 +19,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 | 版本 | 成果 | 下游里程碑对齐 |
 | --- | --- | --- |
 | [v0.0.x](#v00x) | 预发布底座验证（`api_level = 0`）：Layer 0 `render` 补丁器、三元缓冲所有权、`win`/双窗格 `layout`/`DevonWidget` 挂载、`chrome`/`actions` 及实验性无头 `testing.grid()` 验证。 | 面向写入 `lazy-lock.json` 前的 `azalea.nvim` 未锁定集成分支。 |
-| [v0.1.0](#v010) | **已合入，未发布。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | 发布后，`poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
+| [v0.1.0](#v010) | **已发布。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | `poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
 | [v0.2.0](#v020) | **后续承诺项。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）。** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 面向 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端。 |
 | [候选 Profile](#candidate-profile) | **评审 / 审批 Profile** 包含浮窗 + 嵌入式 `composer`（`on_persist`、`VimLeavePre`）、extmark `decor` 锚点 + `m'` 导航、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 以文档配方提供）。 | 仅在有具名评审/审批消费方提交议题并承诺接入时启动。 |
 | [v1.0.0](#v100) | 稳定 `v1` Lua/LuaCATS 契约、废弃策略、验证 `<= 20` 公共模块上限、校准 Linux 耗时基线（附报告 macOS 与 PTY SSH 字节指标）、真实 `azalea.nvim` 锁定与 `>= 2` 独立外部消费方验证。 | 对齐 `azalea.nvim` `v1.0` Base UI 契约冻结。 |
@@ -74,13 +74,15 @@ Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与
   - 默认取消的 `confirm`（`DevonConfirmHandle`、独立生效的 `cancel_on` 令牌与可选 `bind`）。两个模态句柄均在清理和恢复适用的焦点后派发终止事件，再调用 `done(...)`。`DevonConfirmHandle.mark_stale?` 延至 `v0.2.0`。[控件契约](DESIGN.zh-CN.md#layer-2-widgets)
 - 交付 **Layer 3**（`init`、`status`、`health`、实验性 `testing`）：
   - 带合并语义的 `setup()` + 渲染期默认解析 + `progress_sink` 钩子、`api_level = 1`、`features`（14 个稳定与 2 个实验性能力键）、`has()`、`require()`、按客户端隔离的 `close_all(opts?)`、纯只读 `status()`/`status_items()` + 与 0.12 对齐的 `DevonStatusItem` 字段 + `User DevonStatus` 及 `:checkhealth devon`（版本、隔离、缺失 `cterm*`、未知高亮键、`ambiwidth=double` 回落诊断）。
-- 发布步骤待完成。以洁净室 MIT 实现发布不可变的 `v0.1.0` 标签（发布后永不替换或删除），供 `poryatlas/azalea.nvim` 将解引用提交 SHA 写入 `lazy-lock.json`。
+- 以 MIT 许可证发布洁净室实现。保留不可变的 `v0.1.0` 标签，供下游锁定到同一提交。
 
 <a name="v010-exit-criteria"></a>
 
 ### 验收条件
 
-Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neovim `0.11.0`、`0.12.0` 与 `0.12.6`。
+**v0.1.0 发布验收。** 不可变标签指向 [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21)。[PR #6 合并前 CI](https://github.com/poryatlas/devon.nvim/actions/runs/49133528716) 与[合入后 CI](https://github.com/poryatlas/devon.nvim/actions/runs/49136789262) 均通过全部四项作业。[发布说明](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 单列标签对应提交的离线复验结果，包含为宿主接入补测的 `0.12.6`。
+
+**历史验收。** Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neovim `0.11.0`、`0.12.0` 与 `0.12.6`。
 
 | 本地检查 | 结果 |
 | --- | --- |
@@ -233,6 +235,6 @@ Devon.nvim 拒绝破坏 SSH 字节克制、16 色可读性或内核体积纪律�
 - **治理修订**通过 [PR #4](https://github.com/poryatlas/devon.nvim/pull/4) 合入 `main` 后生效，合入提交 [`13f2036deed0e46f2f28cc4a45df97d288326bbf`](https://github.com/poryatlas/devon.nvim/commit/13f2036deed0e46f2f28cc4a45df97d288326bbf) 已核实为 B 独立分支的基点。[宪法](../.specify/memory/constitution.md#governance)从 `1.0.2` 修订至 `2.0.0`，上游发版不再自动触发底线变更或第 1 级进度存储退役。
 - **阶段 B** 仅可退役已证实只服务于 `0.11` 的适配。保留 `0.12.0` 所需的 `buffer` 写法、分屏缩放、目标标签页测量和命名标记恢复。保留 `status.lua` 的第 1 级进度契约，包括最近更新优先、独立快照及按完整业务键和代次过期。
 - **验收**要求两个阶段分别提交[四层结果](../CONTRIBUTING.zh-CN.md#contributing-verification)。每个固定样本均须运行 Base UI 验收和新增回归，验证普通附着界面下的按键和缩放。每个适用版本还须在附着 `ui2` 下验证浮窗层级、提示框 `<CR>` 与几何尺寸。合并请求和合入后 CI 均须通过，逐次记录实际检出。本地干净检出的矩阵和合入后 CI 必须在同一个 `main` 最终提交上通过，修订变化时重跑本地验收。
-- **正式支持线**仅在获授权维护者于 B 合并请求讨论区发布最终提交的[验收通过记录](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)后切换。此前，即使 B 已合入、检查失败、证据不全或修订不符，均以 A 的已验收提交为准。`0.11` 用户可固定到 A，或升级到目标线内的正式版后使用 B。
+- **正式支持线**已按[交付契约](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效)切换。获授权维护者发布的[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)对应 `30edc95`。`v0.1.0` 沿用该支持范围，发布提交的验收结果单独记录。
 - 展示窗格默认使用 `q` 和 `g?`，借用代码窗格默认将两键留给编辑器。显式设置 `close_keys = { "q" }` 可恢复关闭快捷键，将 `close_keys` 设为 `false` 或 `{}` 可禁用关闭键。
 - 保持 `vim.o.winborder` 只读，非空时在宿主 `setup({ border })` 与 `"rounded"` 之间作为回落值。原生 UI 演进时，仍由 Layer 1 `chrome` 统一管理标题、底栏、焦点提示与溢出计数。[产品需求](PRD.zh-CN.md)

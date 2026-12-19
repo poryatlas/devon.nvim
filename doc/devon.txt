@@ -357,8 +357,8 @@ spaced at least 100 ms apart.
 
     Upgrade older versions to at least 0.12.0. To stay on 0.11, pin stage A
     at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f. API level 1 stays intact.
-    Check the delivery record in the pull request for the final commit.
-    Stage A governs public support until the stage B pass is published.
+    The stage B delivery record in PR #5 confirms the support policy for
+    v0.1.0. See the release notes for builds tested on the tagged commit.
 
 Experimental ui.testing.with_size(cols, lines, fn, opts?) controls a headless
 screen for tests. Real UI resizing can emit intermediate events. This helper

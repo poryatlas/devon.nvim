@@ -10,7 +10,9 @@
   <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
 </p>
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. This branch implements `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` release tag is pending.
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum.
+
+**[v0.1.0](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) is available** with Base UI (`api_level = 1`) for Neovim `0.12.x` and `0.13.x`.
 
 <a name="readme-design"></a>
 
@@ -23,6 +25,8 @@
 <a name="readme-usage"></a>
 
 ## Host and Standalone Integration
+
+To pin `v0.1.0` in `lazy-lock.json`, use branch `main` and commit [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21). Verify the commit with `git rev-parse 'v0.1.0^{commit}'` in a Devon checkout that has the tag.
 
 Editor host (check capabilities, then configure once):
 
@@ -90,15 +94,15 @@ See [visual polish, theming, and icons](docs/PRD.md#visual-appearance) and [Laye
 
 ## Neovim Support and Verification
 
-### Unreleased compatibility and migration
+### v0.1.0 compatibility and migration
 
-**This revision requires Neovim >= 0.12.0**. Stage B targets `0.12.x` and `0.13.x`. The [verification matrix](docs/PRD.md#verification) covers `0.12.0`, `0.12.7` and `0.13.0`, each with ordinary attached input and `ui2` with `cmdheight = 0`. Version `0.12.6` stays in range outside the fixed sample set. Buffer-local autocmds still use `buffer`.
+**v0.1.0 requires Neovim >= 0.12.0** and supports `0.12.x` and `0.13.x`. The [verification matrix](docs/PRD.md#verification) covers `0.12.0`, `0.12.7` and `0.13.0`, each with ordinary attached input and `ui2` with `cmdheight = 0`. Version `0.12.6` stays in range outside the fixed sample set. Buffer-local autocmds still use `buffer`.
 
-**On `0.11`**, pin [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) from the [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) or upgrade to a target release at or above `0.12.0` before using B. A covers `0.11.x` and `0.12.x`. The tip of `main` may no longer run on older versions.
+**On `0.11`**, upgrade to a supported version before installing `v0.1.0`. To stay on `0.11`, pin [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) from the [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863).
 
-Run `:checkhealth devon` for the installed revision’s requirements. To check formal support, find B’s pull request by the full merge commit on `main`. Support moves to B only when an authorized maintainer publishes that commit’s [passing record](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) in the discussion. The accepted A commit remains the reference until then, including after a merge, failed checks, missing evidence or a revision mismatch. [Base UI results](docs/ROADMAP.md#v010-exit-criteria) cover an earlier revision.
+Run `:checkhealth devon` for the installed version’s requirements. The [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) establishes the support policy. The [release results](docs/ROADMAP.md#v010-exit-criteria) list the builds tested for `v0.1.0` and the remaining gaps.
 
-**Client compatibility.** API level 1 keeps all 14 stable capabilities and the two experimental keys `testing` and `testing.grid`. Check individual features with `devon.has()`. Preview, zoom, and lazy tree expansion are planned for level 2.
+**Client compatibility.** API level 1 keeps all 14 stable capabilities and the two experimental keys `testing` and `testing.grid`. Check `devon.has("actions")` for `devon.help.attach()` and `devon.has("buf")` for `devon.yank()`. Preview, zoom, and lazy tree expansion are planned for level 2.
 
 **Closing a layout.** Display panes default to `q` for close and `g?` for help. Borrowed code panes leave both keys to the editor by default. To restore the previous close binding, set `close_keys = { "q" }` on the layout. This takes over the native `q` prefix, including macro recording, in the matching pane. Set `close_keys = false` or `close_keys = {}` to disable close bindings throughout the layout. Set `help_key = "g?"` or `help_key = false` on an individual pane. Native `?` search remains available.
 
@@ -128,7 +132,7 @@ See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 | Release | Focus |
 | --- | --- |
 | [v0.0.x](docs/ROADMAP.md#v00x) | Pre-release substrate spike (`api_level = 0`): `render`, 3-way ownership, `win`/2-pane `layout`/`DevonWidget`, `chrome`/`actions`, and experimental headless `testing.grid()` validation. |
-| [v0.1.0](docs/ROADMAP.md#v010) | **Implemented on this branch.** Frozen `api_level = 1` core substrate, 21 tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icons, `DevonStyle`/`DevonSize` clamps, L0–L5 chrome + focus cue, 2-pane `orientation`, core widgets (`table`, `tree`, `log`, `prompt`, `confirm`), 6-point resolution matrix, and deterministic render-cost and local PTY gates. Release and downstream pinning are pending. |
+| [v0.1.0](docs/ROADMAP.md#v010) | **Released.** Frozen `api_level = 1` core substrate, 21 tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icons, `DevonStyle`/`DevonSize` clamps, L0–L5 chrome + focus cue, 2-pane `orientation`, core widgets (`table`, `tree`, `log`, `prompt`, `confirm`), 6-point resolution matrix, and deterministic render-cost and local PTY gates. |
 | [v0.2.0](docs/ROADMAP.md#v020) | **Planned commitments for `azalea.nvim` and `hoopa-ring.nvim`.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node`/right-aligned columns/indent narrowing/lazy `on_expand`, `kv.format`, `log` pause/resume, `layout:toggle_zoom()`, nested `DevonBox`, and an opt-in, one-way `0.12+` native progress adapter via `progress_sink`. **Candidate Pool (pull-gated).** `tabs`, multi-select, `ctx.col_id`, `sticky_header`, sections, `match`, `select`. |
 | [Candidate Profile](docs/ROADMAP.md#candidate-profile) | Pull-driven **Review / Approval Profile**: float + embedded `composer`, extmark `decor` + `m'`, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split as recipe). |
 | [v1.0.0](docs/ROADMAP.md#v100) | Stable `v1` contracts, deprecation policy, `<= 20` module cap verified, Linux latency baselines (+ macOS & PTY SSH byte metrics), real `azalea.nvim` pin, and `>= 2` independent consumers. |
