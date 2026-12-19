@@ -4589,12 +4589,12 @@ end
 
 function cases.modal_option_validation()
   local wins, buffers = api.nvim_list_wins(), api.nvim_list_bufs()
-  expect(false, devon.has("confirm.preview"), "preview is deferred")
+  expect(true, devon.has("confirm.preview"), "preview capability")
   for _, reserved in ipairs({ "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }) do
     for _, value in ipairs({ false, 0 }) do
       fails(function()
         confirm({ title = "Approve?", [reserved] = value }, function() end)
-      end, "v0.2.0")
+      end, "preview")
     end
   end
   fails(function()
@@ -4609,16 +4609,24 @@ function cases.modal_option_validation()
   expect(wins, api.nvim_list_wins(), "invalid options open no windows")
   expect(buffers, api.nvim_list_bufs(), "invalid options allocate no buffers")
   local handle = confirm({ title = "Approve?" }, function() end)
-  expect(nil, handle.mark_stale, "level-one handle has no regeneration method")
+  expect(nil, handle:mark_stale(), "ordinary confirmations cannot regenerate")
+  expect(nil, handle:approved(), "no reviewed target")
   for _, reserved in ipairs({ "preview", "on_regenerate", "arm_delay_ms", "enabled", "reason" }) do
     for _, value in ipairs({ false, 0 }) do
       fails(function()
         handle:update({ [reserved] = value })
-      end, "v0.2.0")
+      end, "preview")
     end
   end
   handle:close()
 end
+
+dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/review.lua").register(
+  cases,
+  keys,
+  drain,
+  from_fast_event
+)
 
 vim.o.columns, vim.o.lines = 120, 40
 if arg[1] then

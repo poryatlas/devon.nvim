@@ -8,9 +8,9 @@ This document defines the architectural model, engineering patterns, forbidden a
 
 **Stage B** requires Neovim `0.12.0` or later and targets stable releases on `0.12.x` and `0.13.x`. Run ordinary attached input and resize checks (`plain`) and attached `ui2` with `cmdheight = 0` on `0.12.0`, `0.12.7` and `0.13.0`. The target range includes `0.12.6` outside the fixed matrix.
 
-The [governance amendment](../.specify/memory/constitution.md#governance) authorizes B development. The [accepted stage A commit](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) governs public support until an authorized maintainer publishes a passing record for B’s final revision in its pull request discussion. Users on `0.11` can [pin A or upgrade](../README.md#readme-platforms).
+The [governance amendment](../.specify/memory/constitution.md#governance) and [Stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) establish the supported versions. The record covers the tested Stage B revision. The Level 2 candidate requires separate qualification. Users on `0.11` can [pin A or upgrade](../README.md#readme-platforms).
 
-Retire only adaptations proven exclusive to `0.11`. Keep the split and target-tab measurement paths needed by `0.12.0` and restore named marks. Buffer-local autocmds must use `buffer` (never `buf`) and omit `pattern`. Level 1 keeps process-wide progress in most-recent-first order with independent snapshots and expiry by full key and generation. The planned optional native progress adapter must preserve this store.
+Retire only adaptations proven exclusive to `0.11`. Keep the split and target-tab measurement paths needed by `0.12.0` and restore named marks. Buffer-local autocmds must use `buffer` (never `buf`) and omit `pattern`. Level 1 keeps process-wide progress in most-recent-first order with independent snapshots and expiry by full key and generation. The optional native progress adapter preserves this store.
 
 <a name="motivation"></a>
 
@@ -54,29 +54,30 @@ Synthesizing proven native Neovim UI implementations—including [`esmuellert/co
 
 ## 4. Layered Architecture
 
-This diagram shows the implemented `v0.1.0` Base UI (`api_level = 1`).
+This diagram shows the `v0.2.0` candidate (`api_level = 2`). Architecture layers describe dependencies. API levels describe cumulative client capabilities.
 
 ```mermaid
 flowchart TB
   subgraph L3["Layer 3 · Host Setup, Feedback, Capabilities, and Experimental Testing"]
     SETUP["setup(opts?) · api_level · features · has() · require() · close_all(opts?) · :checkhealth devon"]
-    FEEDBACK["notify() / status() / status_items() / progress_sink · testing (experimental)"]
+    FEEDBACK["notify() / status() / status_items() / progress_sink · testing (experimental) · native progress"]
   end
 
   subgraph L2["Layer 2 · Interactive Widgets"]
-    DATA["Data views: table · tree (shared row engine) · log"]
-    INPUT["Controls: prompt · confirm (Cancel preselected)"]
+    DATA["Data views: table · tree (shared row engine) · log · tree.update_node · tree.columns · tree.on_expand · log.pause"]
+    INPUT["Controls: prompt · confirm (Cancel preselected) · confirm.preview"]
   end
 
   subgraph L1["Layer 1 · Windows, Multi-Resolution Layout, Chrome, and Actions"]
-    WIN["win (core + popup/split façades) · layout (DevonSize / orientation / DevonPane)"]
+    WIN["win (core + popup/split façades) · layout (DevonSize / orientation / DevonPane) · layout.root · layout.toggle_zoom"]
     CHROME["chrome (L0–L5 winbar/footer + focus cue) · actions (keymap + g? help)"]
+    PREVIEW["preview.follow · document or borrowed file"]
   end
 
   subgraph L0["Layer 0 · Rendering, Theming, Ownership, and Lifecycle Core"]
     THEME["theme · 21 Devon* tokens (cap 24), 3 hl forms, presets (ascii/unicode/nerd), ColorScheme"]
     STYLE["style · DevonStyle, DevonSize clamps, winborder read-only chain, role='code', zindex<100"]
-    TEXT["text · pure compile / fit · render · DevonDoc diff patcher + DevonSelectionSource"]
+    TEXT["text · pure compile / fit · render · DevonDoc diff patcher + DevonSelectionSource · kv.format"]
     BUF["buf · 3-way buffer ownership, namespaces, and yank()"]
     GUARD["guard · request tokens, cancel tokens, tick coalescing, fast-event scheduling"]
   end
@@ -93,31 +94,32 @@ Dependencies flow strictly downward (`L3 -> L0`, `L2 -> L1 -> L0`), with lazy La
 
 ## 5. Target Repository Layout (No `plugin/`, Budget <= 20 Public Modules)
 
-The `v0.1.0` Base UI implementation has **18 core modules**, alongside type-only `types.lua` and experimental `testing.lua`. The planned `v0.2.0` addition of `preview.lua` brings the core count to 19, within the **<= 20 public module cap at `v1.0.0`**. Compatibility entry points `devon.popup`, `devon.split`, and `devon.help.attach` are exposed by `init.lua`.
+The candidate has **19 core modules**, including `preview.lua`, plus type-only `types.lua` and experimental `testing.lua`. The public module budget remains **<= 20 at `v1.0.0`**. The entry point exposes `devon.popup`, `devon.split`, `devon.help.attach` and `devon.kv.format` without separate modules.
 
 ```text
 devon.nvim/
 ├── lua/devon/
 │   ├── init.lua          # L3: setup / api_level / features / has / require / close_all / lazy façades
 │   ├── health.lua        # L3: :checkhealth devon (version, isolation, cterm, ambiwidth, setup diagnostics)
-│   ├── status.lua        # L3: MRU progress store, host progress_sink hook, pure getters, User DevonStatus
+│   ├── status.lua        # L3: MRU progress store, host progress_sink hook, pure getters, User DevonStatus · native progress
 │   ├── testing.lua       # L3 (experimental): headless snapshots, grid(), extmark assertions, fast-event harness
 │   ├── types.lua         # Complete LuaCATS ---@class public type definitions
 │   ├── theme.lua         # L0: 21 Devon* tokens (cap 24), 3 hl forms, ascii/unicode/nerd presets, lazy ColorScheme
 │   ├── style.lua         # L0: DevonStyle, DevonSize clamps, read-only winborder chain, role="code", zindex<100
-│   ├── text.lua          # L0: pure normalization, strdisplaywidth/ambiwidth, text.compile, text.fit
-│   ├── render.lua        # L0: DevonDoc builder, incremental line/span diff patcher, column allocator, DevonSelectionSource
+│   ├── text.lua          # L0: pure normalization, strdisplaywidth/ambiwidth, text.compile, text.fit · kv.format
+│   ├── render.lua        # L0: DevonDoc builder, incremental line/span diff patcher, column allocator, DevonSelectionSource · DevonObservedSource
 │   ├── buf.lua           # L0: 3-way buffer ownership hygiene, namespace isolation, and yank()
 │   ├── guard.lua         # L0: request tokens, cancel tokens, tick coalescing, in_fast_event scheduling
 │   ├── win.lua           # L1: unified window engine (backs devon.popup & devon.split; winid stability, winfixbuf, focus stack)
-│   ├── layout.lua        # L1: responsive float/split layout, orientation+hysteresis, WinResized/VimResized, DevonPane
+│   ├── layout.lua        # L1: responsive float/split layout, orientation+hysteresis, WinResized/VimResized, DevonPane · root / toggle_zoom
 │   ├── chrome.lua        # L1: single winbar/footer/title composer (L0–L5 ladder, fit rescue, focus cue, %l/%L)
 │   ├── actions.lua       # L1: decoupled keymap registry, active-window dispatch, ownership-checked restore, g? help (devon.help)
+│   ├── preview.lua       # L1: selection tracking, document validation, file loans and remote scrolling
 │   ├── table.lua         # L2: multilingual stable-ID data table façade over shared row/column engine
-│   ├── tree.lua          # L2: stable-ID collapsible tree over the shared row engine
-│   ├── log.lua           # L2: multi-bounded streaming log buffer (max_lines + queue/partial byte caps, ANSI strip)
+│   ├── tree.lua          # L2: stable-ID collapsible tree over the shared row engine · update_node / columns / on_expand
+│   ├── log.lua           # L2: multi-bounded streaming log buffer (max_lines + queue/partial byte caps, ANSI strip) · pause / resume
 │   ├── prompt.lua        # L2: paste-safe, textlock-safe live filter prompt (float + embedded pane)
-│   └── confirm.lua       # L2: Cancel-default confirmation with cancel_on and bind
+│   └── confirm.lua       # L2: Cancel-default confirmation with cancel_on and bind · preview / mark_stale / approved
 ├── doc/devon.txt         # Neovim :help documentation (incl. have_nerd_font wiring, file-icon fragments, blend(), :tabnew)
 └── tests/run.sh          # Offline deterministic headless test runner (incl. 6-point resolution matrix)
 ```
@@ -128,7 +130,7 @@ Candidate modules (`tabs.lua`, `select.lua`, `composer.lua`, `decor.lua`) requir
 
 ## 6. Shared LuaCATS Public Types
 
-Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/types.lua) include future and candidate types. Level 1 has no `toggle_zoom`, `mark_stale` or lazy `on_expand` via `has_children`. Check capabilities before use. `DevonSpan` uses **zero-based UTF-8 byte offsets with an exclusive end** within its line. The candidate `ids_in_range(l1, l2)` uses **one-based inclusive** line numbers like Vim’s `line()`.
+Here `ui` denotes `require("devon")`. The [LuaCATS declarations](../lua/devon/types.lua) cover Level 2 and retain [candidate fields](#future-acceptance) such as `match`, `section`, `col_id` and `ids`. Check feature keys for availability. `DevonSpan` uses zero-based UTF-8 byte offsets with an exclusive end. The candidate `ids_in_range(l1, l2)` uses one-based inclusive lines.
 
 ```lua
 ---@alias DevonHl string | string[]
@@ -139,12 +141,13 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@alias DevonHlSpec string | vim.api.keyset.highlight -- string = link
 ---@alias DevonHighlights table<string, DevonHlSpec> | fun(ctx: DevonThemeCtx): table<string, DevonHlSpec>
 ---@alias DevonIconsSpec "ascii" | "unicode" | "nerd" | (table<string, string> & { preset?: "ascii" | "unicode" | "nerd" })
----@alias DevonCellSpec string | { text: string, hl?: DevonHl, align?: "left" | "right", match?: integer[] } -- match is a v0.2.0 candidate
+---@alias DevonCellSpec string | { text: string, hl?: DevonHl, align?: "left" | "right", match?: integer[] }
 ---@alias DevonStateKind "ready" | "loading" | "empty" | "error"
 ---@alias DevonAttachmentMode "owned_display" | "owned_editable" | "lent_display" | "borrowed_readonly"
 ---@alias DevonPaneRef { layout: DevonLayout, pane: string }
 ---@alias DevonAnchor integer | DevonPaneRef
 ---@alias DevonProgressSink fun(item: DevonStatusItem)
+---@alias DevonProgressReceiver DevonProgressSink | "native" | false
 
 ---@class DevonSetupOpts
 ---@field border? string | table
@@ -153,7 +156,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field icons? DevonIconsSpec
 ---@field highlights? DevonHighlights
 ---@field notify_sink? fun(text: string, level?: integer, opts?: table)
----@field progress_sink? DevonProgressSink
+---@field progress_sink? DevonProgressReceiver
 ---@field on_status_change? fun()
 
 ---@class DevonThemeCtx
@@ -195,6 +198,20 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field col_at? fun(row: integer, byte_col: integer): string | nil -- Candidate
 ---@field ids_in_range? fun(l1: integer, l2: integer): string[] -- Candidate, 1-based inclusive
 ---@field marked_ids? fun(): string[] -- Candidate
+
+---@class DevonSelectionSnapshot
+---@field id string
+---@field item any
+---@field binding table
+---@field content integer
+---@field selection integer
+---@field generation integer
+---@field winid? integer
+---@field bufnr integer
+
+---@class DevonObservedSource: DevonSelectionSource
+---@field snapshot fun(winid?: integer, prior?: DevonSelectionSnapshot): DevonSelectionSnapshot?
+---@field observe fun(fn: fun(event: "invalidate"|"read"|"destroy")): fun()
 
 ---@class DevonAttachmentContext
 ---@field pane string
@@ -242,8 +259,9 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 
 ---@class DevonConfirmHandle: DevonHandle
 ---@field on DevonConfirmOn
----@field update fun(self: DevonConfirmHandle, patch: DevonConfirmUpdatePatch)
----@field mark_stale? fun(self: DevonConfirmHandle, reason?: string) -- Deferred to v0.2.0
+---@field update fun(self: DevonConfirmHandle, patch: DevonConfirmUpdatePatch, token?: integer)
+---@field mark_stale fun(self: DevonConfirmHandle, reason?: string): integer?
+---@field approved fun(self: DevonConfirmHandle): DevonReview?
 
 ---@class DevonPromptAPI
 ---@overload fun(opts: DevonPromptOpts, done: fun(value: string | nil)): DevonHandle
@@ -258,6 +276,9 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field prompt? string
 
 ---@class DevonConfirmUpdatePatch
+---@field preview? DevonReviewPreview
+---@field enabled? boolean
+---@field reason? string
 ---@field title? DevonTitle
 ---@field message? string | DevonFragment[]
 ---@field confirm_label? string
@@ -282,6 +303,8 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
 
 ---@class DevonTreeOpts: DevonDisplayOpts
+---@field columns? DevonColumnSpec[]
+---@field on_expand? fun(id: string, done: fun(children: DevonTreeNode[]?, err?: any))
 ---@field indent? integer
 ---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
 ---@field format_node? fun(node: DevonTreeNode, ctx: {depth: integer, expanded: boolean, marked: boolean, width: integer, icons: table<string, string>}): string | DevonFragment[]
@@ -300,7 +323,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@class DevonRowWidget: DevonDisplayWidget
 ---@field current_id fun(self: DevonRowWidget, winid?: integer): string | nil
 ---@field select_by_id fun(self: DevonRowWidget, id: string, winid?: integer): boolean
----@field selection_source fun(self: DevonRowWidget): DevonSelectionSource
+---@field selection_source fun(self: DevonRowWidget): DevonObservedSource
 ---@field on fun(self: DevonRowWidget, event: "cursor", fn: fun(id: string | nil, ctx: DevonCursorCtx)): fun()
 ---@field batch fun(self: DevonRowWidget, work: fun())
 
@@ -310,13 +333,20 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field update_cell fun(self: DevonTable, id: string, col_id: string, cell: DevonCellSpec)
 
 ---@class DevonTree: DevonRowWidget
+---@field update_node fun(self: DevonTree, id: string, patch: DevonTreeNodePatch)
 ---@field render fun(self: DevonTree, nodes: DevonTreeNode[])
 ---@field get fun(self: DevonTree, id: string): DevonTreeNode | nil
 ---@field toggle fun(self: DevonTree, id?: string)
 ---@field expand fun(self: DevonTree, id?: string)
 ---@field collapse fun(self: DevonTree, id?: string)
 
+---@class DevonResumeResult
+---@field unread integer
+---@field truncated boolean
+
 ---@class DevonLog: DevonDisplayWidget
+---@field pause fun(self: DevonLog)
+---@field resume fun(self: DevonLog): DevonResumeResult
 ---@field append fun(self: DevonLog, chunks: string | string[])
 ---@field clear fun(self: DevonLog)
 ---@field set_follow fun(self: DevonLog, enabled: boolean)
@@ -328,9 +358,9 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field width? integer          -- Fixed display cells; auto-sized up to max_width when omitted
 ---@field max_width? integer      -- Upper bound for auto-sized display width
 ---@field min_width? integer      -- Default min(4, title width); numeric right-aligned columns typically 5–7
----@field priority? integer       -- Higher survives longer on narrow screens; first column is implicitly required
+---@field priority? integer       -- Higher survives longer. The first table column and the tree label are required.
 ---@field flex? number            -- Share of leftover width; default 0 (primary label column: 1)
----@field align? "left" | "right" -- Default "left"
+---@field align? "left" | "right" -- Defaults to "left" in tables and "right" for tree telemetry
 
 ---@class DevonRowSpec
 ---@field id string                        -- Unique stable row ID within table (duplicate errors)
@@ -343,13 +373,14 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field label string            -- Primary display text
 ---@field section? boolean        -- Renders as a collapsible section header (Candidate)
 ---@field children? DevonTreeNode[]
----@field has_children? boolean   -- Future level 2 lazy loading via on_expand
+---@field has_children? boolean
+---@field load_key? string
 ---@field expanded? boolean       -- Initial expansion state on first appearance (default false)
----@field columns? table<string, DevonCellSpec> -- Optional right-aligned real-text columns (v0.2.0 Committed)
+---@field columns? table<string, DevonCellSpec>
 ---@field hl? DevonHl
 ---@field data? any               -- Opaque caller payload exposed via ctx.item / widget:get(id)
 
----@class DevonTreeNodePatch -- v0.2.0 Committed
+---@class DevonTreeNodePatch
 ---@field label? string
 ---@field columns? table<string, DevonCellSpec>
 ---@field hl? DevonHl
@@ -427,6 +458,7 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field collapse_priority? integer
 ---@field bufnr? integer          -- Creates an owned scratch buffer when omitted
 ---@field attachment? DevonAttachmentMode
+---@field filetype? string        -- Applied to newly created scratch buffers only
 ---@field widget? DevonWidget     -- Optional widget auto-mounted into this pane
 ---@field actions? DevonActionSpec[]
 ---@field help_key? string | false -- Display defaults to g?, code requires an explicit key
@@ -440,17 +472,21 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field winid fun(self: DevonLayout, name: string): integer | nil
 ---@field focus fun(self: DevonLayout, name: string): boolean
 ---@field orientation fun(self: DevonLayout): "horizontal" | "vertical" | "single"
----@field switch_pane fun(self: DevonLayout, name: string)
----@field cycle_pane fun(self: DevonLayout, step?: integer)
----@field toggle_zoom? fun(self: DevonLayout, name?: string) -- v0.2.0 Committed
+---@field switch_pane fun(self: DevonLayout, name: string): boolean
+---@field cycle_pane fun(self: DevonLayout, step?: integer): boolean
+---@field toggle_zoom fun(self: DevonLayout, name?: string): boolean
 ---@field on fun(self: DevonLayout, event: string, fn: fun(...)): fun()
 
+---@class DevonLayoutBox
+---@field direction "horizontal" | "vertical"
+---@field children (DevonLayoutBox | DevonPaneSpec)[]
+
 ---@class DevonLayoutSpec: DevonStyle
----@field mode "float" | "split"  -- Dedicated tabpage uses documented :tabnew + split recipe
+---@field mode? "float" | "split" -- Defaults to "float". Dedicated tabpage uses documented :tabnew + split recipe
 ---@field position? "left" | "right" | "above" | "below"
 ---@field client? string          -- Client namespace for close_all({ client = ... })
----@field panes? DevonPaneSpec[]  -- 2-pane (v0.1.0) / 3-pane (v0.2.0) pane list
----@field root? table             -- Reserved key for nested boxes (errors cleanly in v0.1.0 until v0.2.0)
+---@field panes? DevonPaneSpec[]
+---@field root? DevonLayoutBox
 ---@field orientation? "auto" | "horizontal" | "vertical" | "single" -- Default "auto"
 ---@field breakpoints? { horizontal?: { cols?: integer, lines?: integer }, vertical?: { cols?: integer, lines?: integer } }
 ---@field hysteresis? integer     -- Default 4 cells (prevents drag-resize thrashing)
@@ -471,11 +507,36 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field join_newlines? string   -- Default " " (applied on commit without trimming whitespace)
 ---@field client? string
 
----@class DevonPreviewSpec -- v0.2.0 Committed
+---@class DevonFollowContext
+---@field item any
+---@field winid? integer
+---@field bufnr integer
+---@field token integer
+
+---@alias DevonPreviewRenderer fun(id: string, ctx: DevonFollowContext, done: fun(spec: DevonPreviewSpec?, err?: any)): DevonPreviewSpec?
+
+---@class DevonFollowOpts
+---@field debounce_ms? integer
+---@field scroll_keys? boolean
+
+---@class DevonPreviewController
+---@field scroll fun(self: DevonPreviewController, delta: integer)
+---@field destroy fun(self: DevonPreviewController)
+
+---@class DevonPreviewSpec
 ---@field lines? string[]
 ---@field doc? DevonDoc
 ---@field bufnr? integer          -- Borrowed read-only display; never mutates modifiable/filetype
 ---@field filetype? string        -- Applied only to Devon-owned scratch preview buffers
+
+---@class DevonReview
+---@field id string
+---@field name string
+---@field version string
+
+---@class DevonReviewPreview: DevonPreviewSpec
+---@field review DevonReview
+---@field changedtick? integer
 
 ---@class DevonConfirmOpts: DevonStyle
 ---@field title DevonTitle
@@ -487,9 +548,11 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field owner_win? integer      -- Alias for anchor
 ---@field cancel_on? DevonCancelToken
 ---@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Observe every loss synchronously, even before paint
----@field preview? DevonPreviewSpec -- Reserved for v0.2.0
----@field arm_delay_ms? integer   -- Reserved for v0.2.0
----@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer) -- Reserved for v0.2.0
+---@field preview? DevonReviewPreview
+---@field arm_delay_ms? integer
+---@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer)
+---@field enabled? boolean
+---@field reason? string
 ---@field client? string
 
 ---@class DevonNotifyOpts
@@ -516,12 +579,16 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 ---@field title? string
 ---@field source? string
 
----@class DevonKvItem -- v0.2.0 Committed
+---@class DevonKvOpts
+---@field width? integer
+---@field indent? integer
+
+---@class DevonKvItem
 ---@field label string
 ---@field value string | DevonFragment[]
 ---@field badge? { text: string, hl?: DevonHl } -- Dual-encoded badge, e.g., { text = "[stale]", hl = "DevonStale" }
 
----@class DevonSelectItem -- v0.2.0 Candidate
+---@class DevonSelectItem
 ---@field id string
 ---@field label string | DevonFragment[]
 ---@field desc? string
@@ -558,6 +625,8 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 - **`text` (pure) and `render` (public incremental patcher & responsive column allocator):**
   - `text.compile(fragments, opts?) -> DevonLine` and `text.fit(fragments, width, opts?) -> DevonFragment[]` are pure. Neither initializes highlights or autocmds.
   - `render.apply(bufnr, ns, doc, opts?)` validates IDs before writing. It computes changes to text, spans and the `id <-> row` mapping independently. No-op and highlight-only updates perform zero text writes. Horizontal `padding` adds leading spaces and reserves width on the right without trailing spaces or vertical filler rows. The renderer implements `DevonSelectionSource`.
+  - `ui.kv.format(items, opts?) -> DevonDoc` builds one line per item in input order. An empty list yields an empty document. The optional nonnegative integer `width` includes `indent` (default 0). Omit width for natural sizing. The formatter normalizes control characters, fits text in display cells and computes final UTF-8 spans without inspecting a window or registering highlights.
+  - Reserve the complete badge before fitting the label and value. At positive widths too narrow for `[stale]`, `[unknown]` or `[est]`, retain `S`, `?` or `E` with `DevonStale`, `DevonUnknown` or `DevonEstimated` respectively. A custom badge defaults to `DevonInfo` and shortens to `>`. Width 0 yields one empty line without spans for each input item.
   - When the line count changes, use `vim.text.diff` to identify separate changed runs and patch them from the bottom up. With the same line count, use `nvim_buf_set_text` on changed bytes at UTF-8 boundaries. Restore named marks on unchanged text, adjusting byte columns in the suffix and preserving the end-of-line sentinel `vim.v.maxcol`. Leave unrelated marks and folds intact.
   - The **pure O(columns) responsive column allocator** (1) drops lowest-`priority` columns while `sum(min_width) + separators > width` (contributing `+N cols` in `DevonDim` to chrome `right`), (2) assigns natural widths capped at `width`/`max_width`, (3) distributes leftover space by `flex`, and (4) shrinks lowest-`priority` columns down to `min_width` before truncating with `icons.truncate`.
 - **`buf` and `guard`:**
@@ -572,7 +641,10 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
   - For a split, move only the shared boundary with the actual adjacent frame. Keep the other axis, unrelated siblings and focus stable. Where available, `nvim_win_resize` anchors the outer edge and takes `-1` on the unchanged axis. When unavailable, as on `0.12.0`, resize the target or the preceding neighbor with `nvim_win_set_width` or `nvim_win_set_height`. Leave a fixed or ambiguous boundary alone.
   - Opening a split or layout is synchronous. During `DiffUpdated` on `0.13`, a rejected open must roll back without leaving new windows, bindings, maps, watchers or focus changes. Destroy failed handles. Use [the deferred opening recipe](../doc/devon.txt) to schedule one attempt with `vim.schedule` after refresh. Recheck client, request generation, tab, source window, buffer and attachment first. Drop stale requests. `guard.schedule` can run immediately.
 - **`layout` (`ui.layout.new(spec) -> DevonLayout`):**
-  - Use `mode = "float" | "split"` or `:tabnew` with split mode for a dedicated tab. Level 1 rejects `root`. With `orientation = "auto"`, try `horizontal` (default 96 columns), then `vertical` (60 columns and 20 usable rows), then `single`. Explicit pane minima account for borders or separators and chrome. `breakpoints` can override thresholds. `hysteresis` adds 4 cells by default when expanding again. Explicit orientations bypass auto selection. Subscribe with `layout:on("orientation", fn)`. In `single`, use `switch_pane` or `cycle_pane` to change the focused pane. Hidden panes report `winid = nil` and the left slot shows the pane position, such as `routes 1/2`.
+  - Use `mode = "float" | "split"` or open a dedicated tab with `:tabnew` and use splits. Supply either one to three `panes` or an ordered `root` of `DevonLayoutBox` nodes with `DevonPaneSpec` leaves. Reject duplicate names, shared subtrees, cycles, boxes with fewer than two children, invalid directions or more than three leaves before allocation. Depth-first order drives `switch_pane`, `cycle_pane` and labels such as `routes 1/3`. Hidden panes report `winid = nil`.
+  - Flat `orientation = "auto"` tries horizontal (96 columns), vertical (60 columns and 20 usable rows), then single. A box prefers its own `direction`. Try the full tree, then flatten on the opposite axis, then flatten a nested tree on the original axis. If none fits, show the active leaf. Combine minima, borders, separators and chrome from the leaves upward and allocate each axis from the root downward. Pane minima and `breakpoints` refine thresholds. A fixed orientation never flips and must leave positive interiors.
+  - `layout:toggle_zoom(name?)` enlarges the active or named pane with no default shortcut. A different name switches targets. The same name or no argument restores the original context. Unknown names return false. Resizing keeps explicit zoom separate from automatic collapse. Remeasure the owning tab on restore. Try the previous multi-pane arrangement without hysteresis, then choose afresh. Automatic expansion adds `hysteresis` (default 4 cells). With default thresholds, 96 columns suffice for explicit horizontal restoration and 100 for automatic expansion from vertical.
+  - Keep per-reader positions and stable selections, honoring later user changes. Restore focus only while the layout owns it. Emit `layout:on("orientation", fn)` only on a committed change of the actual root direction or `single`. On an internal reflow failure, restore surviving bindings and views and propagate the first error. External closure or explicit shutdown takes precedence over rollback.
   - Each console owns one disposable set of watchers. Standalone windows track their own geometry. Coalesce relevant `VimResized`, `WinResized`, option, tab and window changes. `update({})` also remeasures. Count actual command, status and tab rows on the owning tab once, ignoring overlays. Read `cmdheight` from the target tab when the option has tab scope. Otherwise, as on `0.12.0`, cache it before leaving the tab. If unknown, defer background writes until the tab returns. Never use the foreground tab’s height or steal focus. Recheck on return and after `CmdlineLeave`.
   - Expected window IDs and relayout generations distinguish internal changes from external closures. Stale callbacks cannot reopen a closed window. Guard `E444` with a blank replacement only when Devon closes the sole tab’s last ordinary window. Nested modals restore a valid `(tabpage, winid)` only while they still own focus.
   - Exposes `DevonPane` for mounting typed `DevonWidget` instances. The layout calls `detach(ctx)` with that attachment's context after its `on_dispose` hooks, so a widget can release the corresponding view when multiple windows detach out of order. Widgets can ignore the optional context.
@@ -585,7 +657,11 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
   - Display panes default to `q` and the host help key or `g?`. A live `role = "code"` or `borrowed_readonly` binding gets neither shortcut implicitly. Set layout `close_keys = { "q" }` to reclaim the `q` prefix for closing in subscribed windows. Use `close_keys = false` or `close_keys = {}` to disable close keys. Set pane `help_key` explicitly to enable help even without actions, or use `false` or `""` to disable it. Recheck the live role after rebinding or releasing a prompt.
   - Validate the batch before installing buffer-local maps. Default to `nowait = false`. Reject `<leader>`, `<SID>`, duplicate `(mode, key)` pairs and conflicting `nowait` settings. After expanding modes, `<LocalLeader>` and key codes, reserve every `?` prefix in Normal, Visual and operator-pending modes (`n`, `x`, `o`). `?x` fails the batch and leaves previous maps intact. `g?` is valid.
   - Dispatch to the active window first, then an explicit buffer subscription. Unmatched views keep native input and user maps, including counts, registers, `qa` recording and `q=` follow where available. On redirection or out-of-order detach, release only maps and `winbar` still owned by that attachment. User replacements survive.
-- See [future acceptance criteria](#future-acceptance) for `preview.follow`, zoom and nested layouts.
+- **`ui.preview.follow(source, target_pane, render_fn, opts?) -> DevonPreviewController`** subscribes to a table or tree’s `:selection_source()` and immediately reads the committed selection. Use a separate, unoccupied display pane. Reject a missing observation protocol, the source window itself or a conflicting writer. The active reader takes priority. Moving focus to the detail pane retains the last source. With several readers and no selection, wait for a participant.
+  - `source.snapshot(winid?, prior?)` returns a `DevonSelectionSnapshot` or nil. `source.observe(fn)` returns an idempotent unsubscribe function. The events are `invalidate` on acceptance, selection change or detach, `read` after a successful commit and viewport restoration or an active-reader change, and `destroy` at shutdown. A hidden source can verify only the same logical reader and unchanged committed selection against `prior`, with no window ID. Retain `id_at`, `item_at` and the existing cursor event contract.
+  - Return a `DevonPreviewSpec` from `render_fn(id, ctx, done)` or complete once with `done(spec)` or `done(nil, err)`. The read-only context carries `item`, `bufnr`, optional `winid` and a request `token`. Recheck both bindings, writer, token, content and selection generations outside textlock on the main loop. Withdraw invalid details. Re-read on remount and after successful recovery. A nonnegative integer `debounce_ms` defaults to 0. Unrelated updates leave the current selection’s one-shot deadline intact.
+  - Supply exactly one of `lines`, `doc` or a loaded file `bufnr`. Validate all IDs and nonempty UTF-8 spans before writing. A line with spans must already be normalized. Only owned scratch previews accept `filetype`. Borrowed files keep their original options, text, marks, folds, undo and other readers. If return is blocked, correct the obstruction and retry `:destroy()`.
+  - `<C-d>` and `<C-u>` in the source scroll half a detail page without changing focus. Set `scroll_keys = false` to disable them or use `:scroll(delta)`. Keep the top line across same-selection refreshes, clamp after shortening and start a new selection at line 1. `:destroy()` cancels replies, timers and subscriptions and releases only mappings and displays still owned by this controller.
 
 <a name="layer-2-widgets"></a>
 
@@ -595,13 +671,22 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
   - Coalesce updates per tick (`:batch(fn)`), expose `:mount(pane | winid)`, `:get(id)`, `:on("cursor", fn) -> unsubscribe`, `:set_state(state, msg?: string | DevonFragment[])`, and per-window `winsaveview()` restore. Callers own sorting/filtering and pass ordered arrays to `:render()`.
   - `:get(id)` reflects accepted data synchronously. The live `selection_source()` tracks committed screen rows, and cursor events carry a `DevonCursorCtx` for the active participating window. Shared views use the narrowest visible participating window's usable width.
   - **`v0.1.0` core:** `table` (`:render`, `:update_cell`, `:current_id`, `:select_by_id`, responsive column allocation via `min_width`/`priority`/`flex`, `+N cols` indicator); `tree` (`:render`, `:toggle`, `:expand`, `:collapse`, `:current_id`, `:select_by_id`, `format_node(node, { depth, expanded, marked, width, icons })`).
+  - `tree:update_node(id, patch)` accepts only `label`, `columns`, `hl` and opaque `data`. Merge cells by declared column ID, replacing each supplied cell as a whole. Reject invalid cells, unknown nodes or columns and structural edits before accepting any change. Use a full render to remove fields or change topology. Ancestor summaries and hidden nodes reflect accepted changes. Repaint only changed output.
+  - Declare ordered, unique `columns` on the tree. Keep the label, right-align auxiliary cells by default and report dropped columns through `+N cols`. Use real text for separators and alignment. When `depth × indent` exceeds 40% of the narrowest visible content width, use one space per level without guides on that row. Recompute on resize.
+  - With `on_expand(id, done)`, `has_children = true` and omitted `children`, load once per expanded branch. Accept the first `done(children)` or `done(nil, err)`. Explicit children, including an empty list, take precedence. Preserve loaded descendants through collapse, reordering and patches. Collapse cancels pending requests below it. Check the node, ancestor chain, request generation and current expansion on delivery. Reject duplicate IDs even in hidden branches. An error permits explicit retry.
+  - A full render can change the nonempty `load_key` to discard a branch’s requests and cached children. A branch with expanded ancestors reloads immediately if expanded, otherwise on next expansion. Reparenting, deletion and recreation also break continuity. Other branches retain their own generations.
 - **`ui.log.new({ bufnr?, attachment?, max_lines?, max_queue_bytes?, max_partial_bytes?, follow?, flush_ms?, ... })`**:
   - **`v0.1.0`** provides `:append(chunks)`, `:clear()`, `:set_follow(bool)`, `:set_state`, `:mount`, `:bufnr`, and `:destroy`. It sets local `undolevels = -1` on owned logs before first write, bounds displayed lines, queued bytes, and unterminated partial-line length, strips ANSI and handles `\r` overwrites, adjusts each reader's cursor and `topline` on top-trim, and drops late appends after destruction.
+  - `:pause()` freezes streaming text for every reader of this log. Repeated pauses retain the same interval. Parsing and all three bounds remain active. `:set_follow(false)` only changes tail tracking. `:resume()` merges once and returns `{ unread = n, truncated = boolean }`, also shown in available chrome. Count each completed logical line once, including empty and evicted lines. Exclude queued lines completed before pause.
+  - Report dropped or shortened data, including truncation inherited by a completed partial line. A carriage-return overwrite resets that line’s earlier truncation. Trimming only older, already read lines does not count. Restore each reader by record and offset, clamping to the oldest survivor. Only followers previously at the tail move to the end. Repeated resume returns `{ unread = 0, truncated = false }`. Clear resets the queue, parser and counts while preserving pause. An overlay remains until ready.
 - **`ui.prompt(opts, done) -> DevonHandle`** accepts `DevonStyle` and uses `filetype = "devon_prompt"` in a float or embedded layout pane (`opts.pane`). It coalesces `on_change` outside textlock (`E565`). A `<CR>` commit request waits for queued TUI input (including same-burst bracketed paste) before reading live lines and joining them with `join_newlines` (default `" "`, preserving whitespace). It invalidates pending `on_change`, closes, restores eligible focus, and invokes `done(val | nil)` once. It handles completion-menu `<CR>`, `i_<C-c>`, cancel-from-`on_change`, and chaining. `handle:update({ title?, prompt? })` changes presentation.
   - Reserve the prompt buffer for its float or pane lease before setting its name and filetype. When leaving Insert mode, wait for host autocommands to return so a nested `:normal` cannot release the draft early.
   - An embedded prompt takes over a visible managed display pane, suspending its widget, pane actions, and layout close keys. Hidden or closed panes and panes with `borrowed_readonly` or `role = "code"` are ineligible. The captured value is submitted only after successful pane restoration. If restoration loses the binding or writer grant, the successor is preserved and the prompt follows the cancellation path.
 - **`ui.confirm(opts, done) -> DevonConfirmHandle`** accepts `DevonStyle`, requires a title and preselects Cancel. `<CR>` submits a provisional choice. Only explicit confirmation of the current presentation can yield `done(true)`. The backend must revalidate the target and version before execution.
-  - `handle:update({ title?, message?, confirm_label?, cancel_label? })` changes presentation and resets the choice to Cancel when wording changes. Level 1 rejects `preview`, `on_regenerate`, `arm_delay_ms`, `enabled`, and `reason` in options and patches, even when a field is set to `false` or `0`. It reports `has("confirm.preview") == false`.
+  - Plain confirmation retains `handle:update({ title?, message?, confirm_label?, cancel_label? })`. Changing wording resets the choice to Cancel. Plain handles return nil from `:approved()` and `:mark_stale()`. A reviewed operation requires `confirm.preview`. If the capability is absent, disable that operation.
+  - Supply a `DevonReviewPreview` with exactly one preview source plus `review = { id = "A", name = "Route A", version = "v1" }` using nonempty strings. Match `bind.id` when present. A file also requires the caller’s original nonnegative integer `changedtick`. Verify it on display, arming, submission and settlement. A changed or lost file requires a new review. Keep the name, initial preview and choice visible together. Start `arm_delay_ms` (default 0) only after successful display. `<C-d>` and `<C-u>` scroll the preview while focus stays on the choice. Arming leaves Cancel selected.
+  - `handle:mark_stale(reason?)` disables confirmation, resets the choice and returns a fresh integer token while review is live. The optional construction callback `on_regenerate(handle, token)` can request a replacement. Call `handle:update({ preview = spec, enabled = true }, token)` for the same target or `handle:update({ enabled = false, reason = msg }, token)` on failure. A current invalid reply consumes the request. Ignore stale, duplicate, closed or cross-dialog replies. Untokened disabling cancels refresh and waiting. Enabling or replacing the preview requires a new authorized reply. Wording alone cannot lift a restriction.
+  - A positive outcome freezes the displayed `DevonReview` before the first event. Each `handle:approved()` returns an independent copy, including inside `done(true)` and after close. All other outcomes return nil. Use this exact ID and version for one backend validation and execution attempt. Changing the list selection cannot change the approved target.
   - `bind` tracks membership as soon as `:render()` accepts a dataset. Deletion or source destruction invalidates every affected request before any callback runs. Recreating the same ID cannot restore authorization. Collapse alone cancels only with `cancel_on_hidden = true`. To allow external filtering, supply just a backend `cancel_on` token and revoke it on deletion.
   - Observe `bind` and `cancel_on` independently from opening through UI cleanup, focus restoration and the last reentrant query. External sources must report each loss synchronously or revoke the token at that instant if coalescing changes. A membership query may revoke the token and a token query may remove the target. Either loss, an unverifiable answer, an invalid owner, stale or pending wording, or cancellation including client cleanup forces Cancel.
   - Recheck the captured window and buffer ownership, current presentation, owner and accumulated invalidations after the last query. Run no external code before entering the first outcome dispatch. That dispatch fixes the result even without listeners. Later cancellation or unsubscription cannot change it.
@@ -613,12 +698,15 @@ Here `ui` denotes `require("devon")`. These [LuaCATS declarations](../lua/devon/
 
 ## 10. Layer 3 — Host Interface, Progress, Health, and Testing
 
-- **`ui.api_level`** is cumulative (`0` spike, `1` in `v0.1.0`, `2` planned for `v0.2.0`). **`ui.has(feature)`** and **`ui.require({ api = n, features = { ... } }) -> boolean, string?`** are side-effect free. Level-0 and level-1 requirements pass when their requested keys are present. Stable features require a full API-level deprecation window before removal. Experimental features evolve outside `api_level`.
-  - `ui.features.stable` has 14 keys (`render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`). `ui.features.experimental` has 2 (`testing`, `testing.grid`). The `confirm.preview`, `preview.follow`, and `kv` keys are reserved for `v0.2.0`.
+- **`ui.api_level = 2`** is cumulative. Valid Level 0 and Level 1 requests still pass. `ui.has(feature)` and `ui.require({ api = n, features = { ... } })` are pure. Check the integer level first (default 0), then each nonempty string in a dense feature list. Return `true, nil` or `false, reason`. Check each subfeature explicitly. A stable key needs at least one full API level of deprecation notice before removal. Experimental keys evolve independently.
+  - `ui.features.stable` has 24 keys. The 14 inherited keys are `render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`. Level 2 adds 10 keys (`preview.follow`, `confirm.preview`, `tree.update_node`, `tree.columns`, `tree.on_expand`, `kv`, `log.pause`, `layout.toggle_zoom`, `layout.root`, `status.native_progress`). The 2 `ui.features.experimental` keys are `testing` and `testing.grid`.
 - **`ui.setup(opts?)`** merges the supplied `DevonSetupOpts` keys into shared defaults. Omitted keys keep their values. Supplying `highlights` or `icons` replaces that setting. Host defaults resolve at open/render time. Per-instance `DevonStyle` overrides let standalone clients customize without calling `setup()`.
 - **`ui.notify(text, level?, opts?)`** delegates keyless messages to `notify_sink` or the current `vim.notify`. A full, nonempty `key` identifies one process-wide entry across clients and `source` values. Publication synchronously moves it to the front. Each `updated_at` records monotonic integer milliseconds at publication. Ties follow publication order.
   - `status_items()` and the optional main-loop `progress_sink(item)` receive independent snapshots with the same timestamp. Keep missing `percent`, `0` and `100` distinct. Only `done = true` or `status` of `success`, `failed` or `cancel` ends the task. Current terminal `WARN+` also reaches the notification sink.
   - Terminal entries expire after `clear_after_ms` (default `3000`, `0` removes after delivery). Superseded callbacks cannot publish or expire replacements. Expiry calls neither sink. Both changes and expiry emit `User DevonStatus`. Calls to `on_status_change` are at least `100` ms apart. Closing views, unsubscribing or calling `close_all` preserves progress until expiry or process exit.
+  - `status.native_progress` reports availability. Only a host choosing `setup({ progress_sink = "native" })` enables the adapter. Omission preserves the current receiver, a function replaces it and `false` disables it. Changes affect future publications. The adapter sends keyed updates one way through `nvim_echo` with `kind = "progress"`, avoiding duplicate display. Leave global UI callbacks and the statusline option untouched.
+  - A missing, empty or reserved `"nvim"` source displays as `"devon"`. An active entry without status displays as `"running"`. Keep omitted percentages distinct from 0. A running task stays active at 100%. A native cancellation request never terminates a task. Only the owner reports outcomes. For `done = true` without an explicit terminal outcome, withdraw any existing display without inferring success. Display-only cancellation carries `data.devon.scope = "display"`.
+  - Reserve a private message ID per task and verify exact receipts. A restarted task gets a fresh ID. Serialize reentrant delivery, retire the previous display before showing a successor and retry uncertain receipts only on a subsequent publication or explicit receiver configuration. Failed display cleanup may outlive a status entry. It never reissues a notification or changes business expiry.
 - **`ui.status_items() -> DevonStatusItem[]`** returns newest first. **`ui.status(opts?) -> string`** flattens line breaks and fits the latest text and `(+N)` count to `max_width` (default 48 cells), without adding a percentage. Both getters are pure. Idle results are `{}` and `""` respectively.
 - **`:checkhealth devon`** reports the running version, minimum, target lines and fixed samples separately. Pre-release and development builds precede the matching release. A build below `0.12.0` gets an error with upgrade guidance, plus a commit to pin for `0.11` releases. Unknown builds, non-release builds meeting the minimum and releases above the target lines get warnings. Releases on either target line report OK, including `0.12.6` outside the matrix and `0.13.0` inside it. Read the full current report, including diagnostics after the host settings. Qualification depends on the delivery record.
 - **`ui.testing`** is experimental. `testing.grid()` captures screen cells. `testing.with_size` reports complete dimensions once on entry and once on restoration, or stays silent with `notify = false`. Real resizes may emit intermediate events. Restore the original tab’s pre-clamp `cmdheight` even on error unless an explicit write or a different effective value was observed. A suppressed same-value write is indistinguishable from no write. Never restore into a different tab.
@@ -639,6 +727,7 @@ if devon.require({ api = 1, features = { "status" } }) then
   devon.setup({
     border = "rounded",
     help_key = "g?",
+    progress_sink = devon.has("status.native_progress") and "native" or nil,
     icons = vim.g.have_nerd_font and "nerd" or "unicode", -- or "ascii" (default) / partial override table
     highlights = function(ctx)
       return {
@@ -661,6 +750,49 @@ if not ok then
   return
 end
 devon.notify("Probing endpoints...", vim.log.levels.INFO, { key = "tool:probe" })
+```
+
+The standalone example above intentionally uses the Level 1 subset. For a Level 2 client, require the features you use. This example displays a route summary and keeps its log in a separate pane. Closing the layout releases its views. Call `form:destroy()` when the client is finished.
+
+```lua
+local ui = require("devon")
+local ok, reason = ui.require({
+  api = 2,
+  features = { "tree.columns", "tree.update_node", "layout.root", "layout.toggle_zoom",
+               "preview.follow", "kv", "log.pause" },
+})
+if not ok then return nil, reason end
+
+local routes = ui.tree.new({ columns = { { id = "latency", title = "Latency" } } })
+routes:render({ { id = "A", label = "Route A", columns = { latency = "42ms" } } })
+local log = ui.log.new({ client = "routes" })
+local form = ui.layout.new({
+  client = "routes",
+  mode = "float",
+  root = {
+    direction = "horizontal",
+    children = {
+      { name = "routes", widget = routes },
+      { direction = "vertical", children = {
+        { name = "detail" }, { name = "log", widget = log },
+      } },
+    },
+  },
+})
+if not form:open() then
+  form:destroy()
+  return
+end
+local preview = ui.preview.follow(routes:selection_source(), form:pane("detail"), function(_, ctx)
+  return { doc = ui.kv.format({ { label = ctx.item.label, value = ctx.item.columns.latency } }) }
+end)
+routes:update_node("A", { columns = { latency = "51ms" } })
+log:pause()
+log:append("Route A updated\n")
+local counts = log:resume()
+form:toggle_zoom("detail")
+form:toggle_zoom()
+return form, preview, counts
 ```
 
 With two clients and no other tasks, both statusline forms below display `Build 50% (+1)`. An ordinary expression returns literal text. When composing a format string, escape once after fitting and rebuild the string on status changes. The host owns the statusline. Run this example separately from the probe above.
@@ -686,15 +818,16 @@ On restart, compare the user file and remaining layout with a session saved with
 
 <a name="future-acceptance"></a>
 
-### Acceptance for Future Integrations
+### Level 2 Acceptance and Future Integrations
 
-The [v0.2.0 commitments](ROADMAP.md#v020-exit-criteria) for `azalea.nvim` and `hoopa-ring.nvim` target API level 2. Advertise only implemented capabilities and rerun unchanged level 1 fixtures.
+Verify the [Level 2 candidate](ROADMAP.md#v020-exit-criteria) using the [004 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases). Run the unchanged [Level 1 client](../tests/fixture_level1_console.lua) and the [Level 2 client](../tests/fixture_level2_console.lua) standalone, with host setup first and with client loading first. Simulated integrations provide separate evidence from real host and external client tests.
 
-| Planned interface | Scenario and expected result |
+| Candidate interface | Scenario and expected result |
 | --- | --- |
 | Layer 1 `preview.follow(source, target_pane, render_fn, opts?)` | Read the selection on first subscription and pane remount. Invalidate old requests on model acceptance, even before paint and for same-ID edits. After successful paint, recheck content, request token and attachment generation to display the latest selection without another cursor move. A → B → A, failed redraws, deletion and recreation, focus redirection and late replies must never publish stale content. |
 | Preview scrolling | Debounce rendering of `DevonDoc`, `lines` or borrowed files. Scroll via `<C-d>/<C-u>` from the source pane without stealing focus or changing file text, `modifiable` or `filetype`. |
-| `confirm.preview` | Compose preview with `handle:mark_stale(reason?)`, `handle:update({ preview?, message?, enabled?, reason? })` and `on_regenerate(handle, token)`. Start refresh A, then B. Keep Confirm disabled throughout refresh, even if A succeeds late. Enable it only after B succeeds and any `arm_delay_ms` elapses. Preselect Cancel and keep backend validation at execution. |
+| `confirm.preview` | Compose preview with `handle:mark_stale(reason?)`, `handle:update({ preview = spec, enabled = true }, token)` and `on_regenerate(handle, token)`. Start refresh A, then B. Keep Confirm disabled throughout refresh, even if A succeeds late. Enable it only after B succeeds and any `arm_delay_ms` elapses. Preselect Cancel and keep backend validation at execution. |
+| Approval identity | Keep review A open while selecting B. Only a fresh `handle:approved()` copy of A may reach the backend. Reject an old file tick, invalid authorization or missing capability without execution. |
 | `tree` | Expand two nodes with `on_expand(id, done)`, tracking generations per node. Collapse one, then delete and recreate it. Drop late results for the collapsed or replaced node while still accepting the other node’s reply. Across both resize events and all six layout bands, `tree:update_node(id, patch)` preserves selection by ID and viewport. When `depth * indent` exceeds 40% of usable width, narrow indent to one cell and hide guides. Responsive right-aligned `columns` remain searchable and copyable as real text. |
 | Zoom and nesting | `layout:toggle_zoom(name?)` reuses `single` without a default key. Resize while zoomed and rotate a nested three-pane `root` to portrait. On restore, measure the owning tab again, use the prior orientation if it fits and recover focus, selected IDs and each viewport. |
 | `log` | Overflow each limit during `:pause()`. Displayed lines, queued bytes and unterminated fragments stay bounded. `:resume()` reports unread and truncated content. Mutable documents use `render` outside the strip-only log. |

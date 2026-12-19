@@ -1,3 +1,4 @@
+local console = dofile(vim.fn.fnamemodify(arg[0], ":p:h") .. "/fixture_level2_console.lua")
 local api = vim.api
 local devon = require("devon")
 local info, warn = vim.log.levels.INFO, vim.log.levels.WARN
@@ -79,8 +80,8 @@ do
     "ok Runtime dependencies: native Neovim and Lua",
     "ok Devon has no plugin/ directory",
     "info Custom cell width ranges: " .. #vim.fn.getcellwidths(),
-    "info api_level = 1",
-    "info stable (14): ",
+    "info api_level = " .. console.PUBLIC_LEVEL,
+    "info " .. console.stable_report(),
     "info experimental (2): testing, testing.grid",
     "info Host setup called: false",
     "info border=nil help_key=nil icons=nil",
@@ -95,17 +96,13 @@ do
 end
 
 do
-  assert(
-    vim.tbl_count(devon.features.stable) == 14 and vim.tbl_count(devon.features.experimental) == 2
-  )
-  for _, name in ipairs({ "layout.toggle_zoom", "tree.has_children", "confirm.preview", "preview" }) do
+  console.check_queries(devon, console.PUBLIC_LEVEL)
+  for _, name in ipairs({ "tree.has_children", "preview" }) do
     assert(not devon.has(name))
   end
   assert(not pcall(devon.layout.new, { mode = "float", root = {} }))
-  for _, key in ipairs({ "preview", "arm_delay_ms", "on_regenerate" }) do
-    local options = { title = "Reserved" }
-    options[key] = ({ preview = {}, arm_delay_ms = 500, on_regenerate = function() end })[key]
-    assert(not pcall(devon.confirm, options, function() end), key)
+  for key, value in pairs({ preview = {}, arm_delay_ms = -1, on_regenerate = "invalid" }) do
+    assert(not pcall(devon.confirm, { title = "Invalid", [key] = value }, function() end), key)
   end
   local real = health()
   expect_health(real, {
@@ -641,6 +638,8 @@ for _, tag in ipairs({
   "devon-icons",
   "devon-layout",
   "devon-widgets",
+  "devon-preview",
+  "devon-confirm-preview",
   "devon-status",
   "devon-health",
   "devon-recipes",
@@ -767,4 +766,240 @@ do
     return #devon.status_items() == 1
   end, 5))
   assert(clock() - started >= 3000 * 1e6 and devon.status_items()[1].key == "beta:build")
+end
+
+-- Setup callbacks can publish synchronously. As in Level 1, they must see
+-- the newly selected sink, including an explicit withdrawal.
+do
+  local received = {}
+  local function sink(name)
+    return function(item)
+      received[#received + 1] = name .. ":" .. item.text
+    end
+  end
+  devon.setup({ progress_sink = sink("old") })
+  for _, target in ipairs({ sink("new"), false }) do
+    devon.setup({
+      progress_sink = target,
+      highlights = function()
+        publish("during setup", "setup:test", { done = true, clear_after_ms = 0 })
+        return {}
+      end,
+    })
+  end
+  devon.setup({ highlights = {} })
+  assert(vim.deep_equal(received, { "new:during setup" }), vim.inspect(received))
+end
+
+-- Native progress must change only the display route. Intercept the transport
+-- here, then exercise actual Progress events and screen updates in the driver.
+do
+  local native = dofile(vim.fn.fnamemodify(arg[0], ":p:h") .. "/helpers/native_progress.lua")
+  publish("clear", "beta:build", { done = true, clear_after_ms = 0 })
+  local original, calls, fault, reenter = api.nvim_echo, {}
+  local depth, maximum = 0, 0
+  api.nvim_echo = function(_, history, opts)
+    main_loop()
+    assert(not history and opts.kind == "progress")
+    calls[#calls + 1] = vim.deepcopy(opts)
+    depth = depth + 1
+    maximum = math.max(maximum, depth)
+    if reenter then
+      local fn = reenter
+      reenter = nil
+      fn()
+    end
+    depth = depth - 1
+    if fault == "throw" then
+      error("injected")
+    end
+    if fault == "lost" then
+      return nil
+    end
+    return fault or opts.id
+  end
+  local function last()
+    return calls[#calls]
+  end
+  local function send(fields, level)
+    publish("50% ready", "native:build", fields, level)
+  end
+  native.configure("native")
+  local sources = { false, "", "nvim", "builder" }
+  for _, src in ipairs(sources) do
+    local source = src or nil
+    send({ source = source })
+    local id = last().id
+    assert(type(id) == "string" and not id:find("native:build", 1, true))
+    assert(last().source == (source == "builder" and source or "devon"))
+    assert(last().status == "running" and last().percent == nil)
+    local snapshot = devon.status_items()[1]
+    for _, pct in ipairs({ 0, 100 }) do
+      send({ source = source, percent = pct, status = "running" })
+      assert(last().id == id and last().percent == pct)
+      assert(not devon.status_items()[1].done)
+    end
+    assert(snapshot.source == source and snapshot.status == nil and snapshot.percent == nil)
+    send({ status = "success", clear_after_ms = 0 })
+    assert(last().id == id and last().status == "success" and #devon.status_items() == 0)
+  end
+
+  for _, failure in ipairs({ "throw", -1, "lost", "wrong", true }) do
+    send({ percent = 37 })
+    local id = last().id
+    fault = failure
+    send({ percent = 50 })
+    fault = nil
+    send({ percent = 51 })
+    assert(last().id == id)
+    fault = failure
+    local count, sent = #calls, #notifications
+    send({ status = "failed", clear_after_ms = 0 }, warn)
+    assert(#calls == count + 1 and #notifications == sent + 1 and #devon.status_items() == 0)
+    send({ percent = 17 })
+    assert(#calls == count + 2 and last().id == id and last().status == "failed")
+    fault = nil
+    send({ percent = 20 })
+    assert(calls[#calls - 1].id == id and last().id ~= id and last().percent == 20)
+    assert(#notifications == sent + 1)
+    id = last().id
+    native.configure(false)
+    assert(last().id == id and last().data.devon.reason == "disabled")
+    native.configure("native")
+    send()
+    assert(last().id == id)
+    local received
+    native.configure(function(item)
+      received = item
+    end)
+    assert(last().data.devon.reason == "replaced")
+    send({ source = "nvim", done = true, clear_after_ms = 0 })
+    assert(received.source == "nvim" and received.status == nil and received.done)
+    native.configure("native")
+  end
+
+  -- A reentrant setup happens before the failing receipt is known. Only
+  -- a later explicit setup may retry the terminal message after expiry.
+  send({ percent = 37 })
+  local before, prior_id, notified = #calls, last().id, #notifications
+  reenter = function()
+    native.configure("native")
+  end
+  fault = -1
+  send({ status = "failed", clear_after_ms = 0 }, warn)
+  assert(#calls == before + 1 and #devon.status_items() == 0)
+  fault = nil
+  native.configure("native")
+  assert(#calls == before + 2 and last().id == prior_id and last().status == "failed")
+  assert(#notifications == notified + 1 and #devon.status_items() == 0)
+
+  -- A setup callback can reach the main loop ahead of a newer publication
+  -- even though the business snapshot has already advanced in a fast event.
+  for _, next_fields in ipairs({
+    { done = true, clear_after_ms = 0 },
+    { status = "success", clear_after_ms = 0 },
+    { percent = 62 },
+  }) do
+    fault = -1
+    send({ percent = 37 })
+    local failed_id, attempts = last().id, #calls
+    fault = nil
+    devon.testing.run_fast_event(function()
+      vim.schedule(function()
+        native.configure("native")
+      end)
+      send(next_fields)
+    end)
+    assert(#calls == attempts + 1, "setup replayed an obsolete running update")
+    assert(last().id == failed_id and last().percent ~= 37)
+    if next_fields.percent then
+      send({ done = true, clear_after_ms = 0 })
+    end
+  end
+
+  fault = "lost"
+  send({ percent = 23 })
+  local pending_id, attempts = last().id, #calls
+  fault = nil
+  native.configure("native")
+  assert(#calls == attempts + 1 and last().id == pending_id and last().percent == 23)
+  send({ done = true, clear_after_ms = 0 })
+
+  local received = 0
+  local function replace()
+    received = received + 1
+  end
+  for _, replacement in ipairs({ false, replace }) do
+    send({ percent = 37 })
+    local old_id, old_count = last().id, #calls
+    fault = -1
+    devon.testing.run_fast_event(function()
+      vim.schedule(function()
+        native.configure(replacement)
+      end)
+      send({ percent = 45 })
+    end)
+    assert(#calls == old_count + 1, "old receiver dispatch retried a later failed withdrawal")
+    assert(received == 0, "replacement received earlier publications")
+    assert(devon.status_items()[1].percent == 45)
+    fault = nil
+    native.configure("native")
+    assert(#calls == old_count + 2 and last().id == old_id and last().status == "cancel")
+    send({ done = true, clear_after_ms = 0 })
+  end
+
+  reenter = function()
+    send({ status = "cancel" })
+    send({ percent = 43 })
+  end
+  send({ percent = 37 })
+  assert(maximum == 1 and last().percent == 43 and last().id ~= calls[#calls - 2].id)
+  local id = last().id
+  devon.testing.run_fast_event(function()
+    send({ status = "success" })
+    send({ percent = 80 })
+    assert(last().percent == 43)
+  end)
+  assert(calls[#calls - 1].id == id and calls[#calls - 1].data.devon.reason == "restarted")
+  assert(last().id ~= id and last().percent == 80)
+  send({ done = true, clear_after_ms = 0 })
+  assert(last().data.devon.reason == "unspecified")
+  local count = #calls
+  send({ done = true, status = "running", clear_after_ms = 0 })
+  assert(#calls == count)
+
+  -- Same-millisecond MRU and expiry with and without the adapter.
+  for _, mode in ipairs({ false, "native" }) do
+    native.configure(mode)
+    local clock = vim.uv.hrtime
+    local fixed = clock()
+    vim.uv.hrtime = function()
+      return fixed
+    end
+    send()
+    publish("same tick", "other:build")
+    vim.uv.hrtime = clock
+    local items = devon.status_items()
+    assert(items[1].key == "other:build" and items[2].key == "native:build")
+    assert(
+      items[1].updated_at == items[2].updated_at and items[1].updated_at == math.floor(fixed / 1e6)
+    )
+    devon.close_all()
+    assert(vim.deep_equal(items, devon.status_items()))
+    send({ status = "success", clear_after_ms = 20 })
+    send()
+    vim.wait(40, function()
+      return false
+    end)
+    assert(#devon.status_items() == 2)
+    publish("done", "other:build", { done = true, clear_after_ms = 0 })
+    send({ status = "failed" })
+    local started, deliveries = clock(), #calls
+    assert(vim.wait(4500, function()
+      return #devon.status_items() == 0
+    end, 5))
+    assert(clock() - started >= 2999 * 1e6 and #calls == deliveries)
+  end
+  native.configure(false)
+  api.nvim_echo = original
 end

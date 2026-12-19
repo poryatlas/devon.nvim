@@ -11,17 +11,27 @@ Standalone clients can use the API directly. There is no plugin/ entry script.
     local ok, reason = ui.require({ api = 1, features = { "table" } })
     assert(ok, reason)
 <
-ui.api_level is 1. ui.features.stable lists render, buf, guard, win, layout,
-chrome, actions, table, tree, log, prompt, confirm, status and health.
+ui.api_level is 2. ui.features.stable lists render, buf, guard, win, layout,
+chrome, actions, table, tree, log, prompt, confirm, status, health,
+preview.follow, confirm.preview, tree.update_node, tree.columns, tree.on_expand,
+kv, log.pause, layout.toggle_zoom, layout.root and status.native_progress.
 ui.features.experimental lists testing and testing.grid.
 ui.has(name) -> boolean tests for a feature in either tier.
 ui.require(spec) -> boolean, string? checks spec.api (minimum API level) and
 spec.features (a list of keys). The second result explains a failed check.
-Level 0 clients remain supported. Level 1 rejects layout.root and the confirm
-options preview, arm_delay_ms, on_regenerate, enabled and reason. The preview
-controller, layout:toggle_zoom() and lazy loading via has_children are planned
-for level 2.
-Always check for optional methods before calling them.
+Level 0 and 1 clients remain supported. Stable keys get at least one full API
+level of notice before removal. Check both the level and specific keys. Keep
+your own details view if preview.follow is missing. Disable actions requiring
+a preview if confirm.preview is missing. A plain confirmation cannot authorize
+those actions.
+>lua
+    if ui.require({ api = 2, features = { "preview.follow", "kv" } }) then
+      local data = ui.kv.format({ { label = "Latency", value = "42ms" } })
+      local follow = ui.preview.follow(tree:selection_source(), detail,
+        function() return { doc = data } end)
+      -- Call follow:destroy() when the client releases the detail pane.
+    end
+<
 
 HOST SETUP                                                       *devon-setup*
 
@@ -41,6 +51,17 @@ highlights, notify_sink, progress_sink and on_status_change. Example: >lua
 <
 progress_sink(item: DevonStatusItem) receives a fresh snapshot after a keyed
 publication. Hosts can mutate the snapshot. Expiry is silent to both sinks.
+A host can opt into one-way native display instead of a function, after
+checking ui.has("status.native_progress"). The adapter starts off.
+>lua
+    ui.setup({ progress_sink = "native" })
+    ui.setup({ progress_sink = false })  -- remove the current receiver
+<
+Omitting progress_sink preserves it. Native output uses private message IDs.
+Missing, empty and "nvim" sources display as "devon". Original snapshots keep
+the input source. A Progress event with data.devon.scope = "display" and
+status = "cancel" withdraws only that display. Never forward it as a request to
+cancel a task. Changes of receiver leave the business status store intact.
 ui.close_all() releases registered instances with Devon-owned scratch buffers.
 ui.close_all({ client = "build" }) releases all instances registered to that
 client, including views of borrowed files.
@@ -115,11 +136,30 @@ and have .new(opts?) aliases. The handle supports :open(), :hide(), :show(),
 :focus(), :update(cfg), :close() and :destroy(). :open() returns the window
 ID on success or nil if the window cannot open.
 
-ui.layout.new(spec) -> DevonLayout uses a DevonLayoutSpec with mode, panes
-and optional orientation and appearance settings. layout:open() returns a
+ui.layout.new(spec) -> DevonLayout takes panes or root. The mode defaults
+to "float". Set mode = "split" for splits. layout:open() returns a
 boolean. Use layout:pane(name) to mount a widget or access its buffer, window,
 focus, chrome or scroll position. layout:close() keeps the layout reusable.
 layout:destroy() releases it. The layout manages action mappings and chrome.
+
+Supply one to three named leaves in panes, or use root for a nested layout.
+Boxes have a direction and two or three children. The whole tree is limited to
+three unique leaves. Example for a route list with a stacked detail and log:
+>lua
+    local layout = ui.layout.new({
+      mode = "float",
+      root = { direction = "horizontal", children = {
+        { name = "routes" },
+        { direction = "vertical", children = {
+          { name = "detail" }, { name = "log" },
+        } },
+      } },
+    })
+<
+layout:toggle_zoom(name?) -> boolean enlarges a leaf. Omit the name to use
+the active leaf. Repeat to restore at the current size. A different name
+switches the zoom target. Hidden panes have no window ID. Automatic single
+pane fallback is independent of zoom. Clients choose their own shortcut.
 
 Both openings are synchronous. Neovim 0.13 rejects layout changes during
 |DiffUpdated|. Queue one opening per request with |vim.schedule()|. For
@@ -271,11 +311,41 @@ ui.tree.new(opts?)
     unique across the entire tree. children and expanded describe a branch.
     format_node(node, ctx) can return text or fragments. ctx includes depth,
     expanded, marked, width and the resolved icons.
+    An optional columns list describes auxiliary columns, right aligned by
+    default. Supply node.columns keyed by column id. Read hidden values with
+    get(id). update_node(id, patch) merges label, hl, data and individual
+    column cells. Use render(nodes) for changes to topology.
+    With on_expand(id, done), set has_children = true and omit children to
+    load a branch lazily. Complete once with done(children) or done(nil, err).
+    Empty lists are successful. Collapse discards pending replies and keeps
+    loaded children. Change node.load_key (a nonempty string) in render() to
+    invalidate a branch. An expanded visible branch reloads automatically.
 Both widgets provide current_id(winid?), select_by_id(id, winid?), batch(fn),
 on("cursor", fn), selection_source(), set_state(kind, msg?) and destroy().
 The selection source describes committed screen rows. Model lookup describes
 the latest accepted data. A narrow shared window sets the width for all views.
 The states ready, loading, empty and error preserve the underlying data.
+
+                                                          *devon-preview*
+ui.preview.follow(source, pane, render_fn, opts?) -> DevonPreviewController
+    Use a table or tree :selection_source() and a dedicated display pane.
+    source.snapshot(winid?, prior?) reads a committed selection or nil.
+    source.observe(fn) returns an unsubscribe function. Events are invalidate,
+    read and destroy. A hidden original reader may have no winid.
+    render_fn(id, ctx, done) sees item, bufnr, optional winid and request
+    token. Return a preview or complete once with done(spec) or done(nil, err).
+    Supply exactly one of lines (string list), doc (DevonDoc with UTF-8 byte
+    spans) or bufnr (loaded file). filetype is for owned displays only.
+    Stale replies are ignored. debounce_ms defaults to 0. In the source,
+    CTRL-D and CTRL-U scroll the detail by half a page unless scroll_keys is
+    false. Use :scroll(delta) for lines. :destroy() unsubscribes and returns
+    a borrowed file. If a window blocks its return, resolve it and retry.
+
+ui.kv.format(items, opts?) -> DevonDoc
+    Each item has label, value (text or fragments) and optional badge with
+    text and hl. Width and indent count display cells. Set opts.width to cap
+    the whole line including opts.indent. Badges take priority on narrow rows.
+    The formatter has no editor side effects.
 
 ui.log.new(opts?)
     append(string_or_chunks), clear(), set_follow(bool), set_state(kind, msg),
@@ -285,6 +355,13 @@ ui.log.new(opts?)
     flush_ms 50 and follow true. Each complete queued line costs its bytes
     plus one delimiter. Overflow drops oldest complete lines. Each reader's
     scroll position is preserved unless following from the tail.
+    :pause() freezes the shared display while parsing continues within the
+    same bounds. :resume() merges once and returns a DevonResumeResult.
+    unread counts completed lines during the pause, including discarded
+    ones. truncated reports lost input. A second resume returns the table
+    { unread = 0, truncated = false }.
+    clear() resets the interval and preserves pause mode. Each reader keeps
+    its own position. set_follow(false) only changes tail following.
 
 ui.prompt(opts, done) and ui.confirm(opts, done)
     Both return a handle synchronously and support .open(opts, done).
@@ -307,7 +384,28 @@ ui.prompt(opts, done) and ui.confirm(opts, done)
     cancel_label resets changed wording to Cancel. Events are select(choice),
     confirm(), cancel() and close(boolean). Both modal handles finish cleanup,
     dispatch the outcome and close in order, then call done once.
-    DevonConfirmHandle.mark_stale is optional and deferred until v0.2.0.
+
+                                                         *devon-confirm-preview*
+    Supply preview with three nonempty strings in a named review table.
+    For example, review = { id = "A", name = "Route A", version = "v1" }.
+    The id must match bind.id when set. A borrowed preview also needs
+    changedtick from the time the backend version was bound to the file.
+    Changes to the file invalidate approval. The original target stays fixed
+    even if a list selects another row. CTRL-D and CTRL-U scroll the detail.
+    arm_delay_ms defaults to zero and starts when the name, first page and
+    choices are visible. There is no need to scroll to the end. Selection
+    stays on Cancel until the user actively selects Confirm.
+
+    Call handle:mark_stale(reason?) to disable approval and obtain a fresh
+    token. on_regenerate(handle, token) can request a replacement. Reply with
+    handle:update({preview = next_spec, enabled = true}, token) or with
+    handle:update({enabled = false, reason = message}, token). Stale or
+    duplicate replies are ignored. To disable immediately, omit the token
+    from a failure update. Re-enable only with a new successful refresh.
+    Only a positive result makes handle:approved() return an independent
+    copy of the reviewed id, name and version. Recheck the original instance,
+    version and permissions on the backend before executing. Cancel on loss
+    of identity or authorization.
 
     bind = { widget = rows, id = id, cancel_on_hidden = false } cancels when
     the accepted dataset loses id. Set cancel_on_hidden to include collapsed
@@ -356,9 +454,9 @@ spaced at least 100 ms apart.
     release. Unknown builds cannot establish the minimum.
 
     Upgrade older versions to at least 0.12.0. To stay on 0.11, pin stage A
-    at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f. API level 1 stays intact.
-    Check the delivery record in the pull request for the final commit.
-    Stage A governs public support until the stage B pass is published.
+    at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f. The stage B support policy
+    applies to this candidate. Check the delivery record for the tested
+    revision and results.
 
 Experimental ui.testing.with_size(cols, lines, fn, opts?) controls a headless
 screen for tests. Real UI resizing can emit intermediate events. This helper
