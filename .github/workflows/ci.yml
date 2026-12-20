@@ -641,7 +641,14 @@ jobs:
 
           local devon = require("devon")
           assert(type(devon) == "table", "require('devon') must return a module table")
-          assert(devon.api_level == 1 and devon.require({ api = 0 }), "expected level 1 and backward compatibility")
+          assert(devon.api_level == 2 and devon.require({ api = 0 }) and devon.require({ api = 1 }))
+          assert(vim.tbl_count(devon.features.stable) == 24 and vim.tbl_count(devon.features.experimental) == 2)
+          assert(devon.require({ api = 2, features = {
+            "preview.follow", "confirm.preview", "tree.update_node", "tree.columns",
+            "tree.on_expand", "kv", "log.pause", "layout.toggle_zoom", "layout.root",
+            "status.native_progress",
+          } }))
+          assert(not devon.require({ api = 3 }))
           assert(type(devon.has) == "function", "devon.has must be a function")
           assert(devon.has("__nonexistent_feature__") == false, "devon.has(unknown) must return false")
           assert(vim.o.winborder == orig_winborder, "require('devon') must not mutate winborder")
@@ -661,6 +668,8 @@ jobs:
             "devon.text.fit must be exported as a pure Layer 0 formatter"
           )
           local compiled = devon.text.compile({ { "ok", "DevonOk" } })
+          local summary = devon.kv.format({ { label = "CI", value = "ok" } })
+          assert(summary.lines[1].text == "CI: ok")
           local function handle_count()
             local count = 0
             vim.uv.walk(function() count = count + 1 end)
@@ -723,3 +732,5 @@ jobs:
           run_offline 45 env "NVIM_BIN=$nvim_bin" "$nvim_bin" --headless -u NONE -i NONE \
             --noplugin -l tests/test_ui2_driver.lua
           run_offline 120 python3 tests/run_pty.py --nvim "$nvim_bin"
+          run_offline 60 env "NVIM_BIN=$nvim_bin" sh tests/run.sh tests/test_testing_grid_preview.lua
+          run_offline 60 env "NVIM_BIN=$nvim_bin" sh tests/run.sh tests/test_matrix_host.lua

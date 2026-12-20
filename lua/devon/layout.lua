@@ -120,9 +120,40 @@ local function validate_widget(widget)
   end
 end
 
+-- Normalize boxes without copying widget instances or retaining caller-owned lists.
+local function normalize_root(root)
+  local panes, seen = {}, {}
+  local function visit(node, depth)
+    assert(type(node) == "table" and not seen[node], "invalid or repeated layout node")
+    seen[node] = true
+    if depth > 0 and node.children == nil and node.direction == nil then
+      assert(type(node.name) == "string", "missing layout pane name")
+      panes[#panes + 1] = node
+      return node.name
+    end
+    assert(depth < 2 and node.name == nil, "invalid layout box")
+    assert(node.direction == "vertical" or node.direction == "horizontal", "invalid box direction")
+    assert(
+      vim.islist(node.children) and #node.children >= 2 and #node.children <= 3,
+      "invalid box children"
+    )
+    local box = { direction = node.direction, children = {} }
+    for i, child in ipairs(node.children) do
+      box.children[i] = visit(child, depth + 1)
+    end
+    return box
+  end
+  local box = visit(root, 0)
+  return box, panes
+end
+
 local function validate_spec(spec)
   vim.validate("layout spec", spec, "table")
-  assert(spec.root == nil, "nested root boxes are reserved for v0.2.0")
+  local root, panes = nil, spec.panes
+  if spec.root ~= nil then
+    assert(panes == nil, "supply either root or panes")
+    root, panes = normalize_root(spec.root)
+  end
   assert(spec.mode == nil or spec.mode == "float" or spec.mode == "split", "invalid layout mode")
   assert(
     spec.orientation == nil or spec.orientation == "auto" or orientations[spec.orientation],
@@ -161,8 +192,7 @@ local function validate_spec(spec)
     end
   end
 
-  local panes = spec.panes
-  assert(vim.islist(panes) and (#panes == 1 or #panes == 2), "layout requires one or two panes")
+  assert(vim.islist(panes) and #panes >= 1 and #panes <= 3, "layout requires one to three panes")
   local names = {}
   for _, pane in ipairs(panes) do
     assert(
@@ -191,6 +221,7 @@ local function validate_spec(spec)
       )
     end
   end
+  return panes, root
 end
 
 local function pane_role(pane)
@@ -274,7 +305,7 @@ local function split_chrome_rows(pane)
   return next(pane.slots) and 1 or 0
 end
 
-local function resolve_orientation(self, rect)
+local function resolve_orientation(self, rect, restore)
   if #self.pane_order == 1 then
     return "single"
   end
@@ -302,7 +333,8 @@ local function resolve_orientation(self, rect)
 
   local function fits(orientation, cols, lines)
     local overrides = self.breakpoints[orientation] or {}
-    local wider = self.orientation_actual
+    local wider = not restore
+      and self.orientation_actual
       and orientations[orientation] < orientations[self.orientation_actual]
     local margin = wider and self.hysteresis or 0
     local min_lines = overrides.lines or lines
@@ -310,6 +342,9 @@ local function resolve_orientation(self, rect)
       and (min_lines == nil or usable_lines >= min_lines + margin)
   end
 
+  if restore and restore.orientation == "vertical" and fits("vertical", 60, vert_lines) then
+    return "vertical"
+  end
   if fits("horizontal", horiz_cols) then
     return "horizontal"
   end
@@ -363,9 +398,13 @@ local function popup_plan(self, rect, panes, orientation)
     }
     -- Discard old pair allocations on rotation or collapse. A single-pane
     -- layout never receives one and can have an independent prompt width.
-    if #self.pane_order == 2 then
+    if #self.pane_order > 1 then
       opts.width = pane.opts.width or "auto"
       opts.height = pane.opts.height or "auto"
+    end
+    if self.zoom then
+      -- A zoomed leaf uses the full box budget, including the cross axis.
+      opts.width, opts.height = math.min(rect.width, 180), math.min(rect.height, 60)
     end
     if budgets[i] then
       opts["avail_" .. axis] = budgets[i]
@@ -403,7 +442,14 @@ end
 local function split_plan(self, rect, panes, orientation)
   local axis = orientation == "horizontal" and "width" or "height"
   if orientation == "single" then
-    axis = panes[1].split_axis or positions[self.position] or "height"
+    -- Once the siblings close the remaining split borders the host on
+    -- the root axis, even for a leaf in a perpendicular nested box.
+    local root = self.zoom and self.zoom.orientation
+    axis = (root == "horizontal" and "width")
+      or (root == "vertical" and "height")
+      or panes[1].split_axis
+      or positions[self.position]
+      or "height"
   end
   local after = axis == "width" and "right" or "below"
   local position = positions[self.position] == axis and self.position or after
@@ -421,7 +467,7 @@ local function split_plan(self, rect, panes, orientation)
       avail_height = rect.height,
       position = i == 1 and position or after,
       win = rect.anchor,
-      [axis] = pane.size or pane.opts[axis],
+      [axis] = self.zoom and { ratio = 0.75 } or pane.size or pane.opts[axis],
     }
     local geo = resolve(pane, opts)
     if not geo.fits then
@@ -458,6 +504,265 @@ local function preflight(self, orientation, rect, active)
     or { self.panes[self.pane_order[1]], self.panes[self.pane_order[2]] }
   local resolve = self.mode == "float" and popup_plan or split_plan
   return resolve(self, rect, panes, orientation)
+end
+
+local function box_axis(box)
+  return box.direction == "horizontal" and "width" or "height"
+end
+
+-- Minima are outer dimensions. A leaf's size belongs to the axis of its
+-- immediate parent, while a box shares the cross axis among all children.
+local function measure_box(self, node, parent_axis, strict)
+  if type(node) == "string" then
+    local pane = self.panes[node]
+    local minimum = strict and explicit_min(pane.size)
+    local width, height, x, y = 1, 1, 0, 0
+    if self.mode == "float" then
+      if strict then
+        local edge = border_edges(self, pane)
+        x, y = edge.left + edge.right, edge.top + edge.bottom
+      end
+    else
+      width, height = math.max(1, vim.o.winminwidth), math.max(1, vim.o.winminheight)
+      y = split_chrome_rows(pane)
+    end
+    local leaf = { pane = pane, width = width, height = height, explicit = minimum ~= nil }
+    leaf[parent_axis] = math.max(leaf[parent_axis], math.ceil(minimum or 1))
+    leaf.width, leaf.height = leaf.width + x, leaf.height + y
+    leaf.overhead = parent_axis == "width" and x or y
+    return leaf
+  end
+  local axis = box_axis(node)
+  local other = axis == "width" and "height" or "width"
+  local gap = self.mode == "split" and 1 or 0
+  local box = { axis = axis, children = {}, width = 0, height = 0, explicit = true, gap = gap }
+  for i, child in ipairs(node.children) do
+    local branch = measure_box(self, child, axis, strict)
+    box.children[i] = branch
+    box.explicit = box.explicit and branch.explicit
+    box[axis] = box[axis] + branch[axis] + (i > 1 and gap or 0)
+    box[other] = math.max(box[other], branch[other])
+    -- Expand the surviving split in place. Opening another full group
+    -- beside it first can steal the host's entire frame with noequalalways.
+    if not box.pane or (self.last_plan and self.last_plan[1].pane == branch.pane) then
+      box.pane = branch.pane
+    end
+  end
+  return box
+end
+
+-- Give explicit sizes their requested allocation where possible, distributing
+-- the rest between automatic children. Under pressure only shrink the portion
+-- above each child's minimum.
+local function allocate_box(box, rect)
+  local axis = box.axis
+  local coord = axis == "width" and "col" or "row"
+  local extra, requested, flexible = rect[axis] - box[axis], 0, 0
+  for _, child in ipairs(box.children) do
+    local size = not child.children and (child.pane.size or child.pane.opts[axis])
+    if
+      size
+      and size ~= "auto"
+      and (type(size) == "number" or size.cells or size.ratio or size.max)
+    then
+      local amount = style.resolve_size(
+        size,
+        rect[axis] - child.overhead,
+        math.floor(rect[axis] / #box.children) - child.overhead
+      )
+      child.request = math.max(0, amount + child.overhead - child[axis])
+      requested = requested + child.request
+    else
+      flexible = flexible + 1
+    end
+  end
+  local surplus = math.max(0, extra - requested)
+  local available = extra - surplus
+  local offset = rect[coord]
+  local count = flexible > 0 and flexible or #box.children
+  for _, branch in ipairs(box.children) do
+    local span = branch[axis]
+    if branch.request and requested > 0 then
+      local grant = math.floor(available * branch.request / requested)
+      span = span + grant
+      available, requested = available - grant, requested - branch.request
+    end
+    if not branch.request or flexible == 0 then
+      local grant = math.floor(surplus / count)
+      span = span + grant
+      surplus, count = surplus - grant, count - 1
+    end
+    branch.rect = vim.tbl_extend("force", rect, { [coord] = offset, [axis] = span })
+    if branch.children then
+      allocate_box(branch, branch.rect)
+    end
+    offset = offset + span + box.gap
+  end
+end
+
+local function popup_box(plan, box, self)
+  for _, child in ipairs(box.children) do
+    if child.children then
+      popup_box(plan, child, self)
+    else
+      local pane, r = child.pane, child.rect
+      local opts = {
+        tabpage = self.tabpage,
+        enter = false,
+        avail_width = r.width,
+        avail_height = r.height,
+        avail_row = r.row,
+        avail_col = r.col,
+        row = r.row,
+        col = r.col,
+        width = r.width,
+        height = r.height,
+      }
+      local geo = style.popup_opts(
+        vim.tbl_extend("force", pane.opts, opts, { role = pane_role(pane) }),
+        self.setup_opts
+      )
+      plan[#plan + 1] = { pane = pane, opts = opts, config = geo.config }
+    end
+  end
+end
+
+-- Open a representative leaf for each sibling first. Splitting that leaf on
+-- the second axis afterwards keeps the nested pair inside its own frame.
+local function split_box(plan, box, rect, host, position)
+  local axis = box.axis
+  local after = axis == "width" and "right" or "below"
+  local before = axis == "width" and "left" or "above"
+  local function add(child, direction, relative_to)
+    local opts = {
+      win = host,
+      position = direction,
+      avail_width = rect.width,
+      avail_height = rect.height,
+      [axis] = relative_to and child.rect[axis] or rect[axis],
+    }
+    plan[#plan + 1] = {
+      pane = child.pane,
+      opts = opts,
+      axis = axis,
+      relative_to = relative_to,
+      span = child.rect[axis],
+    }
+  end
+  local pivot
+  for i, child in ipairs(box.children) do
+    if child.pane == box.pane then
+      pivot = i
+      if host then
+        add(child, position)
+      end
+      break
+    end
+  end
+  for i = 1, pivot - 1 do
+    add(box.children[i], before, box.pane)
+  end
+  for i = #box.children, pivot + 1, -1 do
+    add(box.children[i], after, box.pane)
+  end
+  for _, child in ipairs(box.children) do
+    if child.children then
+      split_box(plan, child, child.rect)
+    end
+  end
+end
+
+local function box_plan(self, rect, root, fixed, expanding)
+  local axis = box_axis(root)
+  local size = { row = rect.row or 0, col = 0, width = rect.width, height = rect.height }
+  local position = positions[self.position] == axis and self.position
+    or (axis == "width" and "right" or "below")
+  if self.mode == "split" then
+    local geo = style.split_opts({
+      win = rect.anchor,
+      position = position,
+      avail_width = rect.width,
+      avail_height = rect.height,
+      [axis] = rect[axis],
+    })
+    if not geo.fits then
+      return
+    end
+    size[axis] = geo[axis]
+    if axis == "width" and vim.o.laststatus == 1 and #ordinary_windows(self.tabpage) == 1 then
+      size.height = size.height - 1
+    end
+  end
+  local box = measure_box(self, root, nil, true)
+  local function fits()
+    return size.width >= box.width and size.height >= box.height
+  end
+  if fixed and not fits() then
+    box = measure_box(self, root, nil, false)
+  end
+  if not fits() then
+    return
+  end
+  if not fixed then
+    local overrides = self.breakpoints[root.direction] or {}
+    local margin = expanding and self.hysteresis or 0
+    local cols = overrides.cols or (axis == "height" and 60 or box.explicit and box.width or 96)
+    local lines = overrides.lines or (axis == "height" and (box.explicit and box.height or 20))
+    if rect.width < cols + margin or (lines and rect.height < lines + margin) then
+      return
+    end
+  end
+  local plan = {}
+  if self.mode == "float" then
+    for _, key in ipairs({ "width", "height" }) do
+      local coord = key == "width" and "col" or "row"
+      local span = math.min(size[key], math.max(box[key], key == "width" and 180 or 60))
+      size[coord] = size[coord] + math.floor((size[key] - span) / 2)
+      size[key] = span
+    end
+    allocate_box(box, size)
+    popup_box(plan, box, self)
+  else
+    size[axis] = math.max(box[axis], math.floor(size[axis] * 0.75))
+    allocate_box(box, size)
+    split_box(plan, box, size, rect.anchor, position)
+    plan[1].opts["avail_" .. axis] = rect[axis]
+  end
+  return plan
+end
+
+local function choose_plan(self, rect, active, restore)
+  local requested = self.orientation_req
+  if self.zoom or requested == "single" or (not self.root and #self.pane_order < 3) then
+    local orientation = self.zoom and "single" or resolve_orientation(self, rect, restore)
+    return orientation, preflight(self, orientation, rect, active)
+  end
+  local function flat(direction)
+    return { direction = direction, children = self.pane_order }
+  end
+  local root = self.root or flat("horizontal")
+  if requested ~= "auto" then
+    local fixed = requested == root.direction and root or flat(requested)
+    return requested, box_plan(self, rect, fixed, true), fixed
+  end
+  local alternatives = { root, flat(root.direction == "horizontal" and "vertical" or "horizontal") }
+  if #root.children < #self.pane_order then
+    alternatives[3] = flat(root.direction)
+  end
+  if restore and restore.topology then
+    table.insert(alternatives, 1, restore.topology)
+  end
+  local expanding = not restore and self.orientation_actual ~= nil
+  for _, shape in ipairs(alternatives) do
+    if vim.deep_equal(shape, self.topology) then
+      expanding = false
+    end
+    local plan = box_plan(self, rect, shape, false, expanding)
+    if plan then
+      return shape.direction, plan, shape
+    end
+  end
+  return "single", preflight(self, "single", rect, active)
 end
 
 local function save_view(pane, resizing)
@@ -772,7 +1077,9 @@ local function attach(self, pane, lease, retained_writer)
   local widget = pane.widget
   local binding = { dispose = dispose, lease = lease }
 
+  pane.selection_binding = pane.selection_binding or {}
   local ctx = {
+    _selection_binding = pane.selection_binding,
     pane = pane.name,
     bufnr = pane.bufnr,
     winid = pane.winid,
@@ -982,15 +1289,15 @@ local function rebind(self, pane, resized)
   end
 end
 
-local function make_window(self, pane)
+local function make_window(self, pane, replacement, attachment)
   if pane.win then
     return pane.win
   end
   local handle = win.new(
     self.mode,
     vim.tbl_extend("force", pane.opts, {
-      bufnr = pane.bufnr,
-      attachment = pane.attachment,
+      bufnr = replacement or pane.bufnr,
+      attachment = attachment or pane.attachment,
       setup_opts = self.setup_opts,
       client = self.client,
       enter = false,
@@ -1038,7 +1345,7 @@ end
 
 local function left_chrome(self, pane, orientation)
   local left = pane.slots.left
-  if orientation == "single" and #self.pane_order == 2 and pane_role(pane) ~= "code" then
+  if orientation == "single" and #self.pane_order > 1 and pane_role(pane) ~= "code" then
     local title = type(left) == "string" and { left } or vim.list_extend({}, left or { pane.name })
     title[#title + 1] = { (" %d/%d"):format(pane.index, #self.pane_order), "DevonDim" }
     return title
@@ -1082,7 +1389,91 @@ local function close_lease(lease, keep, errors, pending)
   settle_lease(lease, false, errors, pending, keep)
 end
 
-local function close_native(self, pane, errors, pending)
+-- The 0.12 setters move the right/bottom edge first. To move a left/top
+-- edge instead, adjust the frame that touches it on the other side.
+local function resize_neighbor(tab, id, axis, target, after)
+  local side = axis == 2
+  if api.nvim_win_resize then
+    local edge = side and (after and "right" or "left") or (after and "bottom" or "top")
+    return api.nvim_win_resize(id, side and target or -1, side and -1 or target, { anchor = edge })
+  end
+  local set = side and api.nvim_win_set_width or api.nvim_win_set_height
+  if not after then
+    return set(id, target)
+  end
+  local size = side and api.nvim_win_get_width or api.nvim_win_get_height
+  local corner = api.nvim_win_get_position(id)
+  local cross = 3 - axis
+  for _, prior in ipairs(ordinary_windows(tab)) do
+    local start = api.nvim_win_get_position(prior)
+    local span = side and api.nvim_win_get_height(prior) or api.nvim_win_get_width(prior)
+    if
+      start[axis] + size(prior) + 1 == corner[axis]
+      and start[cross] <= corner[cross]
+      and start[cross] + span > corner[cross]
+    then
+      -- A width/height setter clamps at the adjacent window's minimum.
+      -- Move the divider itself so the next frame can contribute too.
+      -- These functions operate on the current tab only.
+      local move = side and fn.win_move_separator or fn.win_move_statusline
+      local delta = size(id) - target
+      return api.nvim_win_call(prior, function()
+        return move(prior, delta)
+      end)
+    end
+  end
+end
+
+-- Closing a split can donate cells to a neighbor, or equalize the whole
+-- row/column. Restore dividers from the outside in so each correction
+-- transfers cells toward the layout and never past another restored edge.
+local function restore_axis(tab, saved, pos, axis)
+  local size = axis == 2 and api.nvim_win_get_width or api.nvim_win_get_height
+  table.sort(saved, function(a, b)
+    return math.abs(a.pos[axis] - pos[axis]) > math.abs(b.pos[axis] - pos[axis])
+  end)
+  for _, old in ipairs(saved) do
+    if size(old.id) ~= old.size[axis] then
+      resize_neighbor(tab, old.id, axis, old.size[axis], old.pos[axis] > pos[axis])
+    end
+  end
+end
+
+local function preserve_neighbors(self, id)
+  if self.mode ~= "split" or not valid_win(id) or not valid_win(self.origin.anchor) then
+    return
+  end
+  local saved, remaining = {}, {}
+  for _, other in ipairs(ordinary_windows(self.tabpage)) do
+    if other ~= id then
+      remaining[#remaining + 1] = other
+    end
+    if other ~= self.origin.anchor and not member(self, other) then
+      saved[#saved + 1] = {
+        id = other,
+        pos = api.nvim_win_get_position(other),
+        size = { api.nvim_win_get_height(other), api.nvim_win_get_width(other) },
+      }
+    end
+  end
+  if #saved == 0 then
+    return
+  end
+  local pos = api.nvim_win_get_position(id)
+  return function()
+    -- A host callback may have changed the topology during close.
+    if
+      not api.nvim_tabpage_is_valid(self.tabpage)
+      or not vim.deep_equal(remaining, ordinary_windows(self.tabpage))
+    then
+      return
+    end
+    restore_axis(self.tabpage, saved, pos, 2)
+    restore_axis(self.tabpage, saved, pos, 1)
+  end
+end
+
+local function close_native(self, pane, errors, pending, restore)
   local handle = pane.win
   local generation = self.relayout_gen
   local lease, keep = take_close_snapshot(pane)
@@ -1091,7 +1482,11 @@ local function close_native(self, pane, errors, pending)
     if id then
       self.expected_winids[id] = true
     end
+    restore = restore or preserve_neighbors(self, id)
     attempt(errors, handle.close, handle)
+    if restore and self.relayout_gen == generation and not valid_win(id) then
+      attempt(errors, restore)
+    end
     if id then
       self.expected_winids[id] = nil
     end
@@ -1107,10 +1502,10 @@ local function close_native(self, pane, errors, pending)
   close_lease(lease, keep, errors, pending)
 end
 
-local function apply_plan(self, plan, orientation, rebuild, losses)
+local function apply_plan(self, plan, orientation, rebuild, losses, rollback)
   local errors = {}
   local generation = self.relayout_gen
-  local function retire_pane(pane)
+  local function retire_pane(pane, restore)
     local handle, id = pane.win, pane.winid
     detach(pane, errors)
     -- A widget can transfer its window to the host during detach. Abort
@@ -1124,17 +1519,40 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     then
       return false
     end
-    close_native(self, pane, errors, losses)
+    close_native(self, pane, errors, losses, restore)
     return true
   end
   local wanted = {}
   for _, entry in ipairs(plan) do
     wanted[entry.pane.name] = true
   end
+  if not rollback then
+    for _, name in ipairs(self.pane_order) do
+      save_view(self.panes[name], true)
+    end
+  end
+  -- Expanding an existing single split can reuse it as the anchor for
+  -- either half of a legacy pair, including after a change of axis.
+  local expanding_pair = rebuild
+    and plan[1].group_size
+    and self.orientation_actual == "single"
+    and self.last_plan[1].pane
+  if expanding_pair and expanding_pair.winid and expanding_pair.split_axis ~= plan[1].axis then
+    api.nvim_win_set_config(expanding_pair.winid, {
+      win = plan[1].opts.win,
+      split = plan[1].opts.position,
+      [plan[1].axis] = plan[1].group_size,
+    })
+  end
   for i = #self.pane_order, 1, -1 do
     local pane = self.panes[self.pane_order[i]]
-    save_view(pane, true)
-    if pane.winid and rebuild and pane.winid ~= plan[1].opts.win then
+    if
+      pane.winid
+      and rebuild
+      and not expanding_pair
+      and not plan[1].span
+      and pane.winid ~= plan[1].opts.win
+    then
       if not retire_pane(pane) then
         return false
       end
@@ -1150,13 +1568,43 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
   local lead = plan[1]
   local anchor_pane = member(self, lead.opts.win)
   local pair = lead.group_size and not anchor_pane
+  anchor_pane = anchor_pane or expanding_pair
   for i, entry in ipairs(plan) do
     local pane, opts = entry.pane, entry.opts
     local handle = make_window(self, pane)
     local opening = not handle:is_open()
+    if entry.relative_to then
+      opts = vim.tbl_extend("force", opts, { win = entry.relative_to.winid })
+    end
+    if entry.span and not opening then
+      -- A surviving split already facing its host only needs a resize.
+      local in_place = self.orientation_actual == "single" and pane.split_axis == entry.axis
+      if rebuild and not in_place and pane.winid ~= opts.win then
+        api.nvim_win_set_config(
+          pane.winid,
+          { split = opts.position, win = opts.win, [entry.axis] = opts[entry.axis] }
+        )
+      elseif not rebuild then
+        opts = vim.tbl_extend("force", opts, { [entry.axis] = entry.span })
+      end
+    end
+    if
+      opening
+      and self.mode == "split"
+      and orientation == "single"
+      and self.orientation_actual == "single"
+    then
+      -- The old leaf still occupies most of the host frame. Open the
+      -- replacement at minimum size until the old leaf has retired.
+      opts = vim.tbl_extend("force", opts, { [entry.axis] = 1 })
+    end
     if entry.group_size and anchor_pane and pane ~= anchor_pane then
       local before = entry.axis == "width" and "left" or "above"
-      opts = vim.tbl_extend("force", opts, { position = i == 1 and before or opts.position })
+      opts = vim.tbl_extend(
+        "force",
+        opts,
+        { win = anchor_pane.winid, position = i == 1 and before or opts.position }
+      )
       if not opening and pane.split_axis ~= entry.axis then
         api.nvim_win_set_config(pane.winid, {
           win = anchor_pane.winid,
@@ -1176,7 +1624,21 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
       end
     end
     local id
-    if opening then
+    if opening and self.state == "open" then
+      -- BufWinEnter may close a provisional window before nvim_open_win
+      -- returns its ID. A non-nested callback also suppresses WinClosed.
+      local pending = { handle = handle }
+      self.pending_open = pending
+      local ok, result = pcall(handle.open, handle, opts)
+      self.pending_open = nil
+      if not ok then
+        if pending.id and not valid_win(pending.id) and self.relayout_gen == generation then
+          self.plan_closed = true
+        end
+        error(result, 0)
+      end
+      id = result
+    elseif opening then
       id = handle:open(opts)
     else
       -- On returning to a tab the configured height can be correct while
@@ -1216,7 +1678,7 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
       return false
     end
     set_pane_buffer(pane, handle:bufnr(), handle.attachment)
-    pane.geometry = entry.opts
+    pane.geometry = entry.span and opts or entry.opts
     if opening then
       handle:set_chrome("left", left_chrome(self, pane, orientation))
     elseif orientation ~= self.orientation_actual then
@@ -1246,17 +1708,46 @@ local function apply_plan(self, plan, orientation, rebuild, losses)
     )
   end
 
+  -- Transfer focus before retiring a focused leaf. Once its window is gone
+  -- we cannot distinguish native fallback focus from a host redirection.
+  local focused = member(self, api.nvim_get_current_win())
+  local restore_neighbors
+  if orientation == "single" and focused and not wanted[focused.name] then
+    -- Entering the new split can claim 'winwidth' or 'winheight' from
+    -- beyond the host before the outgoing split gives its space back.
+    if self.orientation_actual == "single" then
+      restore_neighbors = preserve_neighbors(self, focused.winid)
+    end
+    self:focus(lead.pane.name)
+    if self.relayout_gen ~= generation or self.plan_closed or self.destroy_requested then
+      return false
+    end
+  end
   -- Keep the old single pane alive until its replacement fits and opens.
   for _, name in ipairs(self.pane_order) do
     local pane = self.panes[name]
     if pane.winid and not wanted[name] then
-      if not retire_pane(pane) then
+      if not retire_pane(pane, pane == focused and restore_neighbors or nil) then
         return false
       end
     end
     if self.relayout_gen ~= generation or self.plan_closed or self.destroy_requested then
       return false
     end
+  end
+  -- Closing siblings can donate their entire frame to the remaining split.
+  -- Return the excess to the host before the next expansion or pane switch.
+  if orientation == "single" and self.mode == "split" and not anchor_pane then
+    if rollback then
+      -- A failed expansion can leave the surviving leaf on a different
+      -- axis even if it failed before updating the pane metadata.
+      api.nvim_win_set_config(lead.pane.winid, {
+        win = lead.opts.win,
+        split = lead.opts.position,
+        [lead.axis] = lead.opts[lead.axis],
+      })
+    end
+    lead.pane.win:_resize(lead.opts)
   end
   if errors[1] then
     error(errors[1], 0)
@@ -1346,7 +1837,40 @@ local function needs_resize(self, rect, measure)
   return false
 end
 
-local function relayout(self, active, resized, rect)
+local function recover_plan(self, snapshot, rebuild, losses)
+  for pane, prior in pairs(snapshot.panes) do
+    -- A callback may have closed or moved the old window, or replaced its
+    -- binding. Never resurrect it or write a stale view into its successor.
+    if
+      pane.winid and (not live_window(pane) or api.nvim_win_get_buf(pane.winid) ~= prior.bufnr)
+    then
+      return false
+    end
+    if pane.bufnr ~= prior.bufnr or pane.selection_binding ~= prior.binding then
+      return false
+    end
+    pane.views[prior.bufnr] = prior.view
+  end
+  local reposition = rebuild and snapshot.orientation ~= "single"
+  if not apply_plan(self, self.last_plan, snapshot.orientation, reposition, losses, true) then
+    return false
+  end
+  self.orientation_actual, self.focused_pane = snapshot.orientation, snapshot.focus
+  update_bindings(self, false)
+  for _, entry in ipairs(self.last_plan) do
+    restore_view(entry.pane)
+  end
+  if
+    snapshot.window
+    and not valid_win(snapshot.window)
+    and api.nvim_get_current_tabpage() == self.tabpage
+  then
+    self:focus(snapshot.focus)
+  end
+  return plan_is_live(self, self.last_plan)
+end
+
+local function relayout(self, active, resized, rect, restore)
   if self.plan_closed ~= nil then
     return false
   end
@@ -1358,8 +1882,7 @@ local function relayout(self, active, resized, rect)
   if not rect.height then
     return false
   end
-  local orientation = resolve_orientation(self, rect)
-  local plan = preflight(self, orientation, rect, active)
+  local orientation, plan, topology = choose_plan(self, rect, active, restore)
   if not plan then
     return false
   end
@@ -1368,9 +1891,21 @@ local function relayout(self, active, resized, rect)
   local was_focused = member(self, current) ~= nil
   local generation = self.relayout_gen
   local previous = self.orientation_actual
+  local snapshot = {
+    orientation = previous,
+    focus = self.focused_pane,
+    window = was_focused and current or nil,
+    panes = {},
+  }
+  for _, entry in ipairs(self.last_plan) do
+    local pane = entry.pane
+    save_view(pane, true)
+    snapshot.panes[pane] =
+      { bufnr = pane.bufnr, binding = pane.selection_binding, view = pane.views[pane.bufnr] }
+  end
   local rebuild = self.mode == "split"
     and orientation ~= "single"
-    and orientation ~= self.orientation_actual
+    and (orientation ~= self.orientation_actual or not vim.deep_equal(topology, self.topology))
     and not member(self, rect.anchor)
   self.plan_closed = false
   local losses, errors = {}, {}
@@ -1384,7 +1919,12 @@ local function relayout(self, active, resized, rect)
     if self.state ~= "open" or self.destroy_requested or not plan_is_live(self, plan) then
       return false
     end
-    if was_focused and not member(self, current) then
+    if
+      was_focused
+      and (not member(self, current) or restore)
+      and ((orientation ~= "single" and not valid_win(current)) or api.nvim_get_current_win() == current)
+      and api.nvim_get_current_tabpage() == self.tabpage
+    then
       self:focus(active)
       update_bindings(self, false)
     end
@@ -1394,10 +1934,24 @@ local function relayout(self, active, resized, rect)
   if self.state == "open" and self.relayout_gen == generation then
     if committed then
       self.plan_closed = nil
+      self.topology, self.last_plan = topology, plan
       remember_geometry(self, rect)
     else
+      local restored = false
+      if not ok and not self.plan_closed and not self.destroy_requested then
+        errors[1] = applied
+        -- Restore only a live generation. Reapply the last complete plan to
+        -- undo partial native resizes and retire any newly opened windows.
+        self.orientation_actual = orientation
+        local rolled_back, live = pcall(recover_plan, self, snapshot, rebuild, losses)
+        restored = rolled_back and live
+      end
       self.orientation_actual = previous
-      attempt(errors, self.close, self)
+      if restored then
+        self.plan_closed = nil
+      elseif self.relayout_gen == generation then
+        attempt(errors, self.close, self)
+      end
     end
   end
   finish_losses(losses, errors)
@@ -1554,6 +2108,7 @@ local function external_close(self, closed)
   end
   self.expected_winids = {}
   self.state = "closed"
+  self.zoom = nil
   if self.on_close then
     attempt(errors, self.on_close)
   end
@@ -1637,6 +2192,15 @@ local function watch_layout(self)
       end
     end
   end)
+  api.nvim_create_autocmd("WinNew", {
+    group = group,
+    callback = function()
+      local pending = self.pending_open
+      if pending and not pending.id and pending.handle.opening then
+        pending.id = api.nvim_get_current_win()
+      end
+    end,
+  })
   api.nvim_create_autocmd("WinEnter", {
     group = group,
     callback = function()
@@ -1675,7 +2239,14 @@ local function watch_layout(self)
     group = group,
     nested = true, -- Keep OptionSet observable during caller teardown hooks.
     callback = function(ev)
-      external_close(self, tonumber(ev.match))
+      local id = tonumber(ev.match)
+      local pending = self.pending_open
+      if pending and pending.id == id and not pending.handle.opening then
+        -- The window engine closed a successfully created window while
+        -- unwinding an internal initialization error. Keep it recoverable.
+        pending.id = nil
+      end
+      external_close(self, id)
     end,
   })
 end
@@ -1718,6 +2289,7 @@ local function close_layout(self, notify)
   end
   self.expected_winids = {}
   self.state = "closed"
+  self.zoom = nil
   finish_losses(losses, errors)
   if notify and self.on_close then
     attempt(errors, self.on_close)
@@ -1748,8 +2320,7 @@ function Layout:open()
   if not rect.height then
     return false
   end
-  local orientation = resolve_orientation(self, rect)
-  local plan = preflight(self, orientation, rect, self.focused_pane)
+  local orientation, plan, topology = choose_plan(self, rect, self.focused_pane)
   if not plan then
     return false
   end
@@ -1790,6 +2361,7 @@ function Layout:open()
   end
   self.plan_closed = nil
   self.state = "open"
+  self.topology, self.last_plan = topology, plan
   remember_geometry(self, rect)
   emit_orientation(self, previous)
   return self.state == "open"
@@ -1909,6 +2481,44 @@ function Layout:orientation()
     or (
       self.orientation_req ~= "auto" and #self.pane_order > 1 and self.orientation_req or "single"
     )
+end
+
+local function toggle_zoom(self, name)
+  if
+    self.state ~= "open"
+    or self.plan_closed ~= nil
+    or reconcile_close(self)
+    or (name ~= nil and not self.panes[name])
+  then
+    return false
+  end
+  local previous, active = self.zoom, name or self.focused_pane
+  local plan, generation = self.last_plan, self.relayout_gen
+  local restore
+  if previous and (name == nil or name == self.focused_pane) then
+    restore, active, self.zoom = previous, previous.active, nil
+  elseif not previous then
+    self.zoom = {
+      active = self.focused_pane,
+      orientation = self.orientation_actual,
+      topology = self.topology,
+    }
+  end
+  local ok, result = pcall(relayout, self, active, true, nil, restore)
+  -- Listeners run after commit and may throw or close and reopen the layout.
+  -- Revert only an uncommitted transition in this generation.
+  if
+    (not ok or not result)
+    and self.state == "open"
+    and self.last_plan == plan
+    and self.relayout_gen == generation
+  then
+    self.zoom = previous
+  end
+  if not ok then
+    error(result, 0)
+  end
+  return result
 end
 
 function Layout:switch_pane(name)
@@ -2188,7 +2798,11 @@ local function set_pane_display(self, bufnr, opts)
     "invalid pane attachment"
   )
   save_view(pane)
-  local handle = make_window(layout, pane)
+  -- A wiped loan can leave a closed pane without a native window handle.
+  -- Validate its replacement directly instead of reopening the dead buffer.
+  local replacing = not pane.win and not api.nvim_buf_is_valid(pane.bufnr)
+  local handle =
+    make_window(layout, pane, replacing and bufnr, replacing and opts and opts.attachment)
   local old_bufnr, old_attachment, old_role = pane.bufnr, pane.attachment, pane_role(pane)
   local lease = pane.lease
   local ok, swapped = pcall(handle.set_buf, handle, bufnr, opts)
@@ -2272,6 +2886,7 @@ function Pane:mount(widget)
   if not pane.lease then
     pane.binding_suspended = nil
   end
+  pane.selection_binding = nil
   pane.widget = widget
   if layout.state == "open" or (layout.state == "opening" and pane.binding) then
     rebind(layout, pane, false)
@@ -2308,7 +2923,7 @@ end
 ---@param spec DevonLayoutSpec
 ---@return DevonLayout
 function M.new(spec)
-  validate_spec(spec)
+  local panes, root = validate_spec(spec)
   local self = setmetatable({
     state = "closed",
     mode = spec.mode or "float",
@@ -2320,7 +2935,9 @@ function M.new(spec)
     hysteresis = spec.hysteresis or 4,
     panes = {},
     pane_order = {},
-    focused_pane = spec.panes[1].name,
+    focused_pane = panes[1].name,
+    root = root,
+    toggle_zoom = toggle_zoom,
     relayout_gen = 0,
     expected_winids = {},
     retiring_winids = {},
@@ -2351,7 +2968,7 @@ function M.new(spec)
   end
 
   win._construct(self, function(scratch)
-    for index, pane_spec in ipairs(spec.panes) do
+    for index, pane_spec in ipairs(panes) do
       local opts = { role = pane_spec.role or "panel" }
       for _, key in ipairs(style_fields) do
         opts[key] = pane_spec[key]

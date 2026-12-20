@@ -1,6 +1,6 @@
 ---@meta
 
--- API level 1 on Neovim >= 0.12.0. This revision targets 0.12.x and 0.13.x.
+-- API level 2 on Neovim >= 0.12.0. This revision targets 0.12.x and 0.13.x.
 -- Fixed samples: 0.12.0, 0.12.7 and 0.13.0. See the delivery record for results.
 -- On 0.11, upgrade Neovim or pin the accepted stage A commit in the README.
 
@@ -18,6 +18,7 @@
 ---@alias DevonPaneRef { layout: DevonLayout, pane: string }
 ---@alias DevonAnchor integer | DevonPaneRef
 ---@alias DevonProgressSink fun(item: DevonStatusItem)
+---@alias DevonProgressReceiver DevonProgressSink | "native" | false
 
 ---@class DevonSetupOpts
 ---@field border? string | table
@@ -26,7 +27,7 @@
 ---@field icons? DevonIconsSpec
 ---@field highlights? DevonHighlights
 ---@field notify_sink? fun(text: string, level?: integer, opts?: table)
----@field progress_sink? DevonProgressSink
+---@field progress_sink? DevonProgressReceiver
 ---@field on_status_change? fun()
 
 ---@class DevonThemeCtx
@@ -68,6 +69,20 @@
 ---@field col_at? fun(row: integer, byte_col: integer): string | nil
 ---@field ids_in_range? fun(l1: integer, l2: integer): string[] -- 1-based inclusive
 ---@field marked_ids? fun(): string[]
+
+---@class DevonSelectionSnapshot
+---@field id string
+---@field item any
+---@field binding table
+---@field content integer
+---@field selection integer
+---@field generation integer
+---@field winid? integer
+---@field bufnr integer
+
+---@class DevonObservedSource: DevonSelectionSource
+---@field snapshot fun(winid?: integer, prior?: DevonSelectionSnapshot): DevonSelectionSnapshot?
+---@field observe fun(fn: fun(event: "invalidate"|"read"|"destroy")): fun()
 
 ---@class DevonAttachmentContext
 ---@field pane string
@@ -117,8 +132,9 @@
 
 ---@class DevonConfirmHandle: DevonHandle
 ---@field on DevonConfirmOn
----@field update fun(self: DevonConfirmHandle, patch: DevonConfirmUpdatePatch)
----@field mark_stale? fun(self: DevonConfirmHandle, reason?: string) -- v0.2.0
+---@field update fun(self: DevonConfirmHandle, patch: DevonConfirmUpdatePatch, token?: integer)
+---@field mark_stale fun(self: DevonConfirmHandle, reason?: string): integer?
+---@field approved fun(self: DevonConfirmHandle): DevonReview?
 
 ---@class DevonPromptAPI
 ---@overload fun(opts: DevonPromptOpts, done: fun(value: string | nil)): DevonHandle
@@ -133,6 +149,9 @@
 ---@field prompt? string
 
 ---@class DevonConfirmUpdatePatch
+---@field preview? DevonReviewPreview -- Refresh reply only
+---@field enabled? boolean
+---@field reason? string
 ---@field title? DevonTitle
 ---@field message? string | DevonFragment[]
 ---@field confirm_label? string
@@ -157,6 +176,8 @@
 ---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
 
 ---@class DevonTreeOpts: DevonDisplayOpts
+---@field columns? DevonColumnSpec[]
+---@field on_expand? fun(id: string, done: fun(children: DevonTreeNode[]?, err?: any))
 ---@field indent? integer
 ---@field on_cursor? fun(id: string | nil, ctx: DevonCursorCtx)
 ---@field format_node? fun(node: DevonTreeNode, ctx: {depth: integer, expanded: boolean, marked: boolean, width: integer, icons: table<string, string>}): string | DevonFragment[]
@@ -175,7 +196,7 @@
 ---@class DevonRowWidget: DevonDisplayWidget
 ---@field current_id fun(self: DevonRowWidget, winid?: integer): string | nil
 ---@field select_by_id fun(self: DevonRowWidget, id: string, winid?: integer): boolean
----@field selection_source fun(self: DevonRowWidget): DevonSelectionSource
+---@field selection_source fun(self: DevonRowWidget): DevonObservedSource
 ---@field on fun(self: DevonRowWidget, event: "cursor", fn: fun(id: string | nil, ctx: DevonCursorCtx)): fun()
 ---@field batch fun(self: DevonRowWidget, work: fun())
 
@@ -185,13 +206,20 @@
 ---@field update_cell fun(self: DevonTable, id: string, col_id: string, cell: DevonCellSpec)
 
 ---@class DevonTree: DevonRowWidget
+---@field update_node fun(self: DevonTree, id: string, patch: DevonTreeNodePatch)
 ---@field render fun(self: DevonTree, nodes: DevonTreeNode[])
 ---@field get fun(self: DevonTree, id: string): DevonTreeNode | nil
 ---@field toggle fun(self: DevonTree, id?: string)
 ---@field expand fun(self: DevonTree, id?: string)
 ---@field collapse fun(self: DevonTree, id?: string)
 
+---@class DevonResumeResult
+---@field unread integer
+---@field truncated boolean
+
 ---@class DevonLog: DevonDisplayWidget
+---@field pause fun(self: DevonLog)
+---@field resume fun(self: DevonLog): DevonResumeResult
 ---@field append fun(self: DevonLog, chunks: string | string[])
 ---@field clear fun(self: DevonLog)
 ---@field set_follow fun(self: DevonLog, enabled: boolean)
@@ -203,9 +231,9 @@
 ---@field width? integer          -- Fixed display cells; auto-sized up to max_width when omitted
 ---@field max_width? integer      -- Upper bound for auto-sized display width
 ---@field min_width? integer      -- Default min(4, title width); numeric right-aligned columns typically 5–7
----@field priority? integer       -- Higher survives longer on narrow screens; first column is implicitly required
+---@field priority? integer       -- Higher survives longer. The first table column and the tree label are required.
 ---@field flex? number            -- Share of leftover width; default 0 (primary label column: 1)
----@field align? "left" | "right" -- Default "left"
+---@field align? "left" | "right" -- Defaults to "left" in tables and "right" for tree telemetry
 
 ---@class DevonRowSpec
 ---@field id string                        -- Unique stable row ID within table (duplicate errors)
@@ -218,9 +246,10 @@
 ---@field label string            -- Primary display text
 ---@field section? boolean        -- Renders as a collapsible section header (Candidate)
 ---@field children? DevonTreeNode[]
----@field has_children? boolean   -- Future level 2 lazy loading via on_expand
+---@field has_children? boolean   -- Lazy branch when children is absent
+---@field load_key? string        -- Changing this key invalidates loaded descendants
 ---@field expanded? boolean       -- Initial expansion state on first appearance (default false)
----@field columns? table<string, DevonCellSpec> -- Optional right-aligned real-text columns (v0.2.0 Committed)
+---@field columns? table<string, DevonCellSpec> -- Real text cells by declared column ID
 ---@field hl? DevonHl
 ---@field data? any               -- Opaque caller payload exposed via ctx.item / widget:get(id)
 
@@ -275,7 +304,7 @@
 ---@field relative? "editor" | "win" | "cursor"
 ---@field bufnr? integer          -- Creates an owned scratch buffer when omitted
 ---@field attachment? DevonAttachmentMode
----@field filetype? string        -- Optional filetype override (b:devon_role / b:devon_client always set)
+---@field filetype? string        -- Applied to newly created scratch buffers only
 ---@field client? string          -- Client namespace for close_all({ client = ... })
 ---@field enter? boolean          -- Focus on open (default true)
 ---@field win_opts? table | "inherit" -- "inherit" applies no baseline UI win_opts or winfixbuf (default for role="code")
@@ -302,6 +331,7 @@
 ---@field collapse_priority? integer
 ---@field bufnr? integer          -- Creates an owned scratch buffer when omitted
 ---@field attachment? DevonAttachmentMode
+---@field filetype? string        -- Applied to newly created scratch buffers only
 ---@field widget? DevonWidget     -- Optional widget auto-mounted into this pane
 ---@field actions? DevonActionSpec[]
 ---@field help_key? string | false -- Display defaults to g?, code requires an explicit key
@@ -315,17 +345,21 @@
 ---@field winid fun(self: DevonLayout, name: string): integer | nil
 ---@field focus fun(self: DevonLayout, name: string): boolean
 ---@field orientation fun(self: DevonLayout): "horizontal" | "vertical" | "single"
----@field switch_pane fun(self: DevonLayout, name: string)
----@field cycle_pane fun(self: DevonLayout, step?: integer)
----@field toggle_zoom? fun(self: DevonLayout, name?: string) -- v0.2.0 Committed
+---@field switch_pane fun(self: DevonLayout, name: string): boolean
+---@field cycle_pane fun(self: DevonLayout, step?: integer): boolean
+---@field toggle_zoom fun(self: DevonLayout, name?: string): boolean
 ---@field on fun(self: DevonLayout, event: string, fn: fun(...)): fun()
 
+---@class DevonLayoutBox
+---@field direction "horizontal" | "vertical"
+---@field children (DevonLayoutBox | DevonPaneSpec)[]
+
 ---@class DevonLayoutSpec: DevonStyle
----@field mode "float" | "split"  -- Dedicated tabpage uses documented :tabnew + split recipe
+---@field mode? "float" | "split" -- Defaults to "float". Dedicated tabpage uses documented :tabnew + split recipe
 ---@field position? "left" | "right" | "above" | "below"
 ---@field client? string          -- Client namespace for close_all({ client = ... })
----@field panes? DevonPaneSpec[]  -- 2-pane (v0.1.0) / 3-pane (v0.2.0) pane list
----@field root? table             -- Reserved key for nested boxes (errors cleanly in v0.1.0 until v0.2.0)
+---@field panes? DevonPaneSpec[]  -- Flat layout, mutually exclusive with root
+---@field root? DevonLayoutBox
 ---@field orientation? "auto" | "horizontal" | "vertical" | "single" -- Default "auto"
 ---@field breakpoints? { horizontal?: { cols?: integer, lines?: integer }, vertical?: { cols?: integer, lines?: integer } }
 ---@field hysteresis? integer     -- Default 4 cells (prevents drag-resize thrashing)
@@ -346,11 +380,36 @@
 ---@field join_newlines? string   -- Default " " (applied on commit without trimming whitespace)
 ---@field client? string
 
+---@class DevonFollowContext
+---@field item any
+---@field winid? integer
+---@field bufnr integer
+---@field token integer
+
+---@alias DevonPreviewRenderer fun(id: string, ctx: DevonFollowContext, done: fun(spec: DevonPreviewSpec?, err?: any)): DevonPreviewSpec?
+
+---@class DevonFollowOpts
+---@field debounce_ms? integer
+---@field scroll_keys? boolean
+
+---@class DevonPreviewController
+---@field scroll fun(self: DevonPreviewController, delta: integer)
+---@field destroy fun(self: DevonPreviewController)
+
 ---@class DevonPreviewSpec
 ---@field lines? string[]
 ---@field doc? DevonDoc
 ---@field bufnr? integer          -- Borrowed read-only display; never mutates modifiable/filetype
 ---@field filetype? string        -- Applied only to Devon-owned scratch preview buffers
+
+---@class DevonReview
+---@field id string
+---@field name string
+---@field version string
+
+---@class DevonReviewPreview: DevonPreviewSpec
+---@field review DevonReview
+---@field changedtick? integer -- Required for borrowed files
 
 ---@class DevonConfirmOpts: DevonStyle
 ---@field title DevonTitle
@@ -362,9 +421,11 @@
 ---@field owner_win? integer      -- Alias for anchor
 ---@field cancel_on? DevonCancelToken
 ---@field bind? { widget: table, id: string, cancel_on_hidden?: boolean } -- Track each loss synchronously, even before paint
----@field preview? DevonPreviewSpec    -- Reserved for v0.2.0
----@field arm_delay_ms? integer   -- Reserved for v0.2.0
----@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer) -- Reserved for v0.2.0
+---@field preview? DevonReviewPreview
+---@field arm_delay_ms? integer
+---@field on_regenerate? fun(handle: DevonConfirmHandle, token: integer)
+---@field enabled? boolean
+---@field reason? string
 ---@field client? string
 
 ---@class DevonNotifyOpts
@@ -390,6 +451,10 @@
 ---@field percent? integer        -- 0..100 when determinate
 ---@field title? string
 ---@field source? string
+
+---@class DevonKvOpts
+---@field width? integer
+---@field indent? integer
 
 ---@class DevonKvItem
 ---@field label string

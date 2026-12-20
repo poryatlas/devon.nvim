@@ -3054,11 +3054,11 @@ function cases.layout_attach_closing_a_pane_rolls_back_open()
   end
 end
 
-function cases.layout_reserved_root()
-  local diagnostic = expect_error("reserved layout root", function()
+function cases.layout_conflicting_root()
+  local diagnostic = expect_error("conflicting layout root", function()
     console("float", { root = {} })
   end, "root")
-  contains(diagnostic, "reserved", "root validation identifies the reserved field")
+  contains(diagnostic, "panes", "root and panes are mutually exclusive")
 end
 
 -- T020, Scenario B: fit preflight and rollback.
@@ -3422,12 +3422,29 @@ function cases.float_pair_resize_roundtrip()
           [[return { tables[1]:current_id(ids[1]) ~= nil
           and tables[2]:current_id(ids[2]) ~= nil }]]
         )
+        -- Establish both displayed views before resizing. Back-to-back RPCs
+        -- can otherwise clamp the old windows before the first WinScrolled.
         ui.exec([[
+          scrolled = {}
+          vim.api.nvim_create_autocmd("WinScrolled", {
+            callback = function()
+              for i, id in ipairs(ids) do
+                if vim.v.event[tostring(id)] then
+                  scrolled[i] = vim.api.nvim_win_call(id, vim.fn.winsaveview).topline
+                end
+              end
+              return scrolled[1] == 32 and scrolled[2] == 67
+            end,
+          })
           for i, id in ipairs(ids) do
             assert(tables[i]:select_by_id(tostring(i*35), id))
             vim.api.nvim_win_call(id, function() vim.fn.winrestview({lnum=i*35, topline=i*35-3}) end)
           end
         ]])
+        ui.eventually(
+          "both float views displayed",
+          "return {scrolled[1] == 32 and scrolled[2] == 67}"
+        )
         for _, cols in ipairs({ first, 200 - first, first, 200 - first, first }) do
           ui.resize(cols, cols == 120 and 40 or 24)
           ui.eventually(
@@ -8612,6 +8629,38 @@ function cases.layout_takeover_partial_restore_preserves_successor_on_error()
   devon.buf.detach(successor, writer)
 end
 
+function cases.follow_mapping_conflict()
+  local ui = require("devon")
+  local rows = ui.tree.new()
+  rows:render({ { id = "x", label = "X" } })
+  local pair = ui.layout.new({
+    orientation = "horizontal",
+    panes = { { name = "items", widget = rows }, { name = "detail" } },
+  })
+  assert(pair:open())
+  local source = rows:selection_source()
+  assert(vim.wait(500, function()
+    return source.snapshot()
+  end))
+  local follow = ui.preview.follow
+  local blocker = ui.actions.attach(
+    rows.bound_bufnr,
+    { { key = "<C-u>", run = function() end } },
+    { winid = pair:winid("items"), help_key = false }
+  )
+  local target = pair:pane("detail")
+  assert(not pcall(follow, source, target, function() end))
+  assert(vim.fn.maparg("<C-d>", "n") == "")
+  blocker.detach()
+  local controller = follow(source, target, function()
+    return { lines = { "ok" } }
+  end)
+  vim.keymap.set("n", "<C-u>", "gg", { buffer = rows.bound_bufnr })
+  controller:destroy()
+  assert(vim.fn.maparg("<C-u>", "n") == "gg")
+  pair:destroy()
+end
+
 function cases.external_winclosed_restores_focus_before_callback()
   for _, mode in ipairs(modes) do
     for _, route in ipairs({ "restore", "background", "winclosed", "winenter" }) do
@@ -8670,6 +8719,13 @@ function cases.external_winclosed_restores_focus_before_callback()
   end
 end
 
+dofile(vim.fs.dirname(fn.fnamemodify(arg[0], ":p")) .. "/helpers/zoom.lua").cases(
+  cases,
+  new_grid,
+  vim_resized,
+  expect
+)
+
 if arg[1] then
   vim.o.runtimepath = assert(arg[2], "child runtimepath required")
   vim.o.laststatus, vim.o.showtabline, vim.o.cmdheight = 0, 0, 1
@@ -8687,34 +8743,43 @@ table.sort(names)
 local failures = {}
 -- Each contract already owns its editor, topology and mappings. Overlap
 -- attached-input waits without changing any timeout or the reporting order.
-local running = {}
-local function launch(name)
-  if name then
-    running[name] = vim.system({
-      vim.v.progpath,
-      "--headless",
-      "-u",
-      "NONE",
-      "-i",
-      "NONE",
-      "-n",
-      "--noplugin",
-      "-l",
-      script,
-      name,
-      vim.o.runtimepath,
-    }, { text = true, timeout = 10000 })
+-- Reuse any free slot. Waiting in launch order leaves two slots idle
+-- whenever the first child is still waiting for attached input.
+local running, results = 0, {}
+local function wait_below(limit)
+  assert(
+    vim.wait(11000, function()
+      return running < limit
+    end, 5),
+    "layout child did not exit after its deadline"
+  )
+end
+for _, name in ipairs(names) do
+  if running == 3 then
+    wait_below(3)
   end
+  running = running + 1
+  vim.system({
+    vim.v.progpath,
+    "--headless",
+    "-u",
+    "NONE",
+    "-i",
+    "NONE",
+    "-n",
+    "--noplugin",
+    "-l",
+    script,
+    name,
+    vim.o.runtimepath,
+  }, { text = true, timeout = 10000 }, function(result)
+    results[name] = result
+    running = running - 1
+  end)
 end
--- Keep the expanded input matrix inside the offline suite deadline.
-local concurrency = 3
-for i = 1, concurrency do
-  launch(names[i])
-end
-for i, name in ipairs(names) do
-  local result = running[name]:wait()
-  running[name] = nil
-  launch(names[i + concurrency])
+wait_below(1)
+for _, name in ipairs(names) do
+  local result = assert(results[name], name)
   if result.code ~= 0 or result.signal ~= 0 then
     failures[#failures + 1] = ("%s (exit %d, signal %d)\n%s%s"):format(
       name,

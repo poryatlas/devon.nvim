@@ -8,11 +8,11 @@
 
 ## 1. 产品范围与当前状态
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[v0.1.0](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 已发布，标签指向[通过验收的提交](ROADMAP.zh-CN.md#v010-exit-criteria)。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 `v0.2.0` 新增第 2 级 API，19 个核心模块中包括 `preview.lua`。仅提供类型的 `types.lua` 和实验性 `testing.lua` 单列。
 
 Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**（首批具名消费方为编辑器宿主 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的独立控制前端 `hoopa-ring.nvim`）：
 
-1. **小而克制的高质感内核。** 提供共享多行文档渲染器、多分辨率自适应窗口与布局引擎、单一装饰栏与解耦动作分发、稳定 ID 表格与树、防粘贴竞态与防文本锁的过滤框、默认取消的确认弹窗，以及克制的借入代码缓冲支持——将 `v1.0.0` 公共模块体量严格控制在 **<= 20 个模块**以内。确认弹窗的组合预览计划在 `v0.2.0` 提供。
+1. **小而克制的高质感内核。** 提供共享多行文档渲染器、多分辨率自适应窗口与布局引擎、单一装饰栏与解耦动作分发、稳定 ID 表格与树、防粘贴竞态与防文本锁的过滤框、默认取消的确认弹窗，以及克制的借入代码缓冲支持——将 `v1.0.0` 公共模块体量严格控制在 **<= 20 个模块**以内。第 2 级增加确认预演。
 2. **作为版本化依赖的宿主无关复用。** 由于 Devon 采用进程级单例（唯一高亮注册表与唯一进度存储），定位为插件依赖而非内联拷贝代码。独立工具客户端直接 `require("devon")`，通过 `DevonStyle` 按实例定制外观，在宿主调用一次 `devon.setup()` 后自动继承全局主题链接、颜色、图标、边框与状态栏进度集成。
 
 <a name="core-boundaries"></a>
@@ -38,7 +38,7 @@ Devon.nvim 必须严守洁净室、零依赖、体量上限与显式停止线边
 | 边界项 | 约定 |
 | --- | --- |
 | 零运行时依赖 | 仅依赖 Neovim 内置 Lua 与 Vim API；不依赖任何第三方库（`nui.nvim`、`plenary.nvim`、图标包）或特定插件管理器。 |
-| 零副作用加载与纯格式化器 | 不提供顶层 `plugin/` 目录。`require("devon")`、`devon.has()`、`devon.require()`、格式化器 `text.compile` 与 `text.fit` 以及状态读取接口均不修改全局选项、不注册高亮或自动命令、不启动定时器且无任何 I/O。 |
+| 零副作用加载与纯格式化器 | 不提供顶层 `plugin/` 目录。`require("devon")`、`devon.has()`、`devon.require()`、格式化器 `text.compile`、`text.fit` 与 `kv.format` 以及状态读取接口均不修改全局选项、不注册高亮或自动命令、不启动定时器且无任何 I/O。 |
 | 惰性高亮初始化 | 若宿主尚未调用 `setup()`，则在首次执行产生高亮的缓冲写入或窗口打开操作时惰性注册 `default = true` 的 `Devon*` 高亮组与唯一 `ColorScheme` augroup。迟到的 `setup({ highlights = ... })` 可替换 Devon 内置默认链接，同时保留用户或配色方案已定义的高亮。 |
 | 洁净室 MIT 与体量预算 | 全部模块按 [MIT 许可证](../LICENSE) 洁净室实现，并将 `v1.0.0` 公共模块严格控制在 **<= 20 个**以内。[docs/DESIGN.zh-CN.md](DESIGN.zh-CN.md) 中引用的开源项目仅作行为参考。 |
 | 显式非目标与停止线 | 不替代全局 `vim.ui.input`、`vim.ui.select`、`vim.notify` 或命令行/消息 UI；不构建通用选择器框架、通知弹窗 UI、终端管理器、`oil.nvim` 风格可编辑缓冲变更计划引擎、AI 对话框框架、CSS/Flexbox/响应式 DSL、响应式虚拟 DOM/信号存储、动画或旋转加载定时器、全屏遮罩窗/`winblend`、滚动条浮窗、每次重绘求值的 Lua 状态栏/状态列回调（`%{%v:lua...%}`）、子进程执行器、HTTP/RPC 客户端、鉴权层、配置合并引擎、自定义 diff 算法或业务领域状态持久化。 |
@@ -90,12 +90,12 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 
 ### REQ-USE-01
 
-[后续验收条件](#future-acceptance)区分了对具名消费方的承诺与候选功能。每个候选项（含评审工作台）都须由具名消费方提交议题并承诺接入。
+[验收条件](#future-acceptance)区分了对具名消费方的承诺与候选功能。每个候选项（含评审工作台）都须由具名消费方提交议题并承诺接入。
 
 | 消费方 / 场景原型 | 拉动状态 | 核心需求 | 所需工具包能力 |
 | --- | --- | --- | --- |
 | **A. `poryatlas/azalea.nvim`**（编辑器宿主基础 UI） | **具名消费方（`v0.1.0`）** | 纯键盘 SSH 交互；自有与出借多语言表格/树；防粘贴竞态与防文本锁的局部过滤框；默认取消确认弹窗；并发 MRU 单行状态栏进度与一次性通知委托；聚焦过滤框期间响应缩放与实时日志追加；显式 `yank()`。 | `theme`、`style`、`text`、`render`、`buf`、`guard`、`win`（`popup`/`split`）、`layout`、`chrome`、`actions`（`help`）、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`require()`、`:checkhealth devon` |
-| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`**（守护进程与多路由/遥测控制台） | **具名消费方（`v0.2.0` 已承诺）** | SSH/tmux 多视图控制台（可折叠分组/节点树、连接表、健康/配额摘要、实时日志），可取消探测配合单节点 `tree:update_node` 与右对齐延迟列，主从 `preview.follow`，带漂移刷新令牌的预演差异确认框 `confirm`，窗格临时最大化，双编码 `kv.format` 摘要，日志 `pause()`/`resume()`。 | `preview.follow`、`confirm.preview` + 刷新令牌 + `handle:update()`、`tree:update_node` + 右对齐附加列 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、多分辨率方向切换与自适应列 |
+| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`**（守护进程与多路由/遥测控制台） | **具名消费方（`v0.2.0`）** | SSH/tmux 多视图控制台（可折叠分组/节点树、连接表、健康/配额摘要、实时日志），可取消探测配合单节点 `tree:update_node` 与右对齐延迟列，主从 `preview.follow`，带漂移刷新令牌的预演差异确认框 `confirm`，窗格临时最大化，双编码 `kv.format` 摘要，日志 `pause()`/`resume()`。 | `preview.follow`、`confirm.preview` + 刷新令牌 + `handle:update()`、`tree:update_node` + 右对齐附加列 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、多分辨率方向切换与自适应列 |
 | **C. 分层配置与资源控制平面** | **需求拉动候选（`v0.2.0` 候选池）** | 单元格级开关矩阵（`ctx.col_id`）、多选批量动作（`ctx.ids`）、可折叠区块、匹配高亮、控制台局部 `select`、绑定窗格的 `tabs`。 | 须有具名消费方提交议题并承诺接入。 |
 | **D. 评审 / 审批工作台** | **需求拉动候选（评审/审批扩展包）** | 借入多窗口 `role = "code"` 差异窗格（采用 `:tabnew` + split 配方）、基于 extmark 的 `decor` 锚点 + `m'` 导航、浮窗与嵌入式 `composer`（`on_persist`、`VimLeavePre`）、运行期 `layout:set_root()`。 | 须有具名评审或审批消费方提交议题并承诺接入。 |
 
@@ -113,14 +113,15 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 
 ### REQ-LAY-02 — 多分辨率方向切换、装饰栏降级梯、挂载与预览
 
-- 第 1 级支持 `mode = "float" | "split"` 双窗格布局（独立标签页用 `:tabnew` 配合分屏），拒绝保留参数 `root`。可选 `orientation = "auto" | "horizontal" | "vertical" | "single"`，并可设置 `breakpoints` 和 `hysteresis`（默认重新展开需额外 `4` 格空间）。`"auto"` 先尝试按各窗格 `size.min` 宽度与边框横排，再看高度与装饰栏能否容纳竖排（如 `70×55`）。否则仅显示聚焦窗格，隐藏窗格的 `winid = nil`。通过 `switch_pane` 或 `cycle_pane` 切换，以 `layout:on("orientation", fn)` 监听变化。窗格缩放计划在 `v0.2.0` 提供。
+- 在 `mode = "float" | "split"` 下，使用一至三个平铺的 `panes`，或单独传入 `DevonLayoutBox` 类型的嵌套 `root`。叶名必须唯一，最多三叶。第 1 级仅支持一至两个平铺窗格。`orientation = "auto"` 优先尝试原拓扑，再沿另一轴平铺，有嵌套时还可沿原轴平铺。多窗排列均放不下时仅显示一窗。固定的 `"horizontal"`、`"vertical"` 和 `"single"` 不自动翻转。遵守最小尺寸、边框、`breakpoints` 和 `hysteresis`（默认 `4` 格）。
+- `layout:toggle_zoom(name?)` 复用单窗格模式，无默认按键。换名切换放大对象，再传同名或省略名称则按最新空间还原。隐藏窗格报告 `winid = nil`。保留 `switch_pane`、`cycle_pane` 和 `layout:on("orientation", fn)`。
 - 每个已挂载控制台仅持有一组可销毁的监听器，含 `VimResized` 和 `WinResized`。布局、独立浮窗和分屏均按所属标签页计算可用空间。命令行、状态栏或标签栏占行持续变化时无需手动缩放即可生效。只扣除实际占用的行，覆盖式命令行不额外占行。后台页最迟在重新显示时完成复核，不抢焦点。仅修改标题时，后台 23 行浮窗仍为 23 行。
 - 空间恢复后保留选择、视口和焦点。单轴调整分屏须保持另一轴与无关窗口稳定，不调用已弃用的缩放接口。Neovim `0.13` 在 `DiffUpdated` 期间可能拒绝同步调整布局。打开失败时保留原错误或拒绝返回值，不残留局部布局。调用方可用 `vim.schedule()` 在事件结束后复查客户端、请求、标签页、窗口、缓冲和挂载权属，仍有效时仅打开一次，过期即丢弃。
 - **窗口稳定性与关闭分离：** 缩放与隐藏优先保持既有 `winid` 不变（`nvim_win_set_config`、`hide = true`、分屏原地调宽/高），仅在拓扑结构变化时重建窗口。通过预期窗口 ID 与重排代次分离内部拓扑变更与外部关闭（`q`、`:close`、`:only`、`:tabclose`）。仅在 Devon 主动关闭将导致**唯一标签页最后一个普通窗口**触发 `E444` 时补一个空白替代窗口，保留有意的 `:tabclose`、`:only` 与退出。按嵌套模态交互（`help -> confirm -> prompt`）记录来源 `(tabpage, winid)`，仅在仍持有焦点且来源有效时恢复焦点。
 - 由单一 Layer 1 `chrome` 组合器独占 `winbar` 和浮窗 `footer`。纯函数 `chrome.fit(slots, W)` 依次降级，涵盖 **L0**（`left + center + right`）、**L1**（省去 `center`）、**L2**（`right` 收缩为 `g? help`）、**L3**（截断标题与计数）、**L4**（仅截断标题）和 **L5**（单行无边框浮窗省略 `winbar`，防止 `E36`）。只有去掉边框才能保留正内径时，才将配置的边框降级为 `"none"`，高度允许时将装饰栏移入 `winbar`。
 - 类型化的 **`DevonWidget` 挂载协议**定义了 `attach(ctx)`、`detach(ctx?)`、`on_resize?(ctx)`、`selection_source?()` 与 `destroy()`。`DevonAttachmentContext` 提供 `pane`、`bufnr`、`winid?`、`generation`、`attachment?`、`role?` 与 `on_dispose`。解除挂载时，布局先执行清理钩子，再传入同一个上下文，控件可按窗口释放挂载，即使解除顺序与挂载顺序不同。内置控件与调用方自定义窗格在隐藏/显示、缩放、方向切换与窗口重绑时保留状态。
 - 缓冲局部动作通过 Layer 0 `DevonSelectionSource` 解析，Layer 1 不导入 Layer 2。拒绝重复的 `(mode, key)`。共享缓冲优先匹配当前窗口订阅，再查显式缓冲订阅。未命中的视图保留原生按键、映射、计数和寄存器行为。换绑或乱序卸载时保留用户新映射，仅还原 Devon 仍持有的映射和 `winbar` 值。
-- `v0.2.0` 计划提供 Layer 1 `preview.follow`，支持渲染文档、无修改地展示借入文件缓冲和远程 `<C-d>/<C-u>` 滚动。确认预览将复用该控制器。
+- `devon.preview.follow(source, target_pane, render_fn, opts?)` 在专用详情窗格中跟随表格或树的当前选择。订阅和重挂时立即读取已提交的选择，模型变化即作废旧请求。`render_fn(id, ctx, done)` 返回一份 `DevonPreviewSpec`，从 `lines`、`doc` 和已加载的 `bufnr` 中选一项，也可稍后调用 `done(spec)`。只接受首次完成。`debounce_ms` 默认 0，`scroll_keys = false` 关闭来源窗的 `<C-d>` 和 `<C-u>`。控制器提供 `:scroll(delta)` 与 `:destroy()`，保留借入文件及其他读者的视图。
 
 <a name="widgets"></a>
 
@@ -131,13 +132,15 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 - 多行视图（`table`、`tree`、`help` 速查、`confirm` 主体与自定义窗格）统一构建于共享 Layer 0 `render` 内核之上，产出强类型 `DevonSpan` / `DevonLine` / `DevonDoc` 快照并独立计算文本差异、区间差异与身份差异。无变更渲染必须执行 **0** 次文本写入。单行或仅高亮变更不得触碰无关行、extmark 与命名标记。高频更新按事件循环 tick 至多合并渲染一次（支持 `batch(fn)`）。
 - 返回句柄的构造函数在主循环同步执行并立即校验参数；异步数据投递统一经显式请求令牌（`guard:next()` / `is_current(token)`）与 `vim.in_fast_event()` 调度。
 - `table`、`tree` 与 `log` 以非破坏性状态覆盖实现 `:set_state("ready" | "loading" | "empty" | "error", msg?: string | DevonFragment[])`，渲染真实文本与语义高亮且不绑定任何项目 ID。
-- `table` 与 `tree` 合并去重派发含 `winid` 的 `on_cursor(id | nil, ctx)`，经 `winsaveview()` 保持各窗口光标 ID 与相对滚动偏移，提供 `:get(id)` 和 `:on("cursor", fn) -> unsubscribe`。多选（`toggle_mark`、`marked_ids`、从 1 开始的闭区间 `ids_in_range`、按实时可视选择 `line("v")`/`line(".")` 取得 `ctx.ids`）仍属 `v0.2.0` 候选池。
+- `table` 与 `tree` 合并去重派发含 `winid` 的 `on_cursor(id | nil, ctx)`，经 `winsaveview()` 保持各窗口光标 ID 与相对滚动偏移，提供 `:get(id)` 和 `:on("cursor", fn) -> unsubscribe`。多选（`toggle_mark`、`marked_ids`、从 1 开始的闭区间 `ids_in_range`、按实时可视选择 `line("v")`/`line(".")` 取得 `ctx.ids`）仍属 `v0.2.0` 候选池。第 2 级的选择来源增加 `source.snapshot(winid?, prior?)` 和支持幂等退订的 `source.observe(fn)`。原动作仍可使用 `id_at` 与 `item_at`。
 
 ### REQ-WID-02 — 数据视图（`table`、`tree`、`log`、`kv`）
 
-- **`table` 与 `tree`**共享行与文档引擎，触碰缓冲前拒绝重复 ID。调用方负责排序与过滤，并向 `:render()` 传入有序行或节点。`:get(id)` 读取最新已接受的数据，动作依据已渲染的屏幕行解析。每个窗口保留光标 ID 与视口偏移，同缓冲的视图按最窄可见参与窗口的宽度渲染。表格按 `min_width`、`priority` 与 `flex` 分配列宽。当 `sum(min_width) + separators` 超出可用宽度时，优先隐藏优先级最低的列，并向右侧装饰栏槽位提供 `DevonDim` 高亮的 `+N cols` 提示，空间允许时显示。完整数据仍可经 `:get(id)` 读取。自然列宽受 `width`/`max_width` 限制，盈余按 `flex` 分配，不足时压缩至 `min_width` 后以 `icons.truncate` 截断。树向 `format_node` 传入 `width` 与 `icons`。`v0.2.0` 计划承诺项包括 `tree:update_node(id, patch)`、右对齐真实文本 `columns`、`depth * indent` 超过宽度 40% 时将缩进收至 `1` 格，以及按节点代次守卫的懒加载 `on_expand(id, done)`。单元格 `match?: integer[]` 与 `ctx.col_id` 仍在候选池内。
-- **`log`** 在自有日志首次写入前设局部 `undolevels = -1`，保留调用方出借展示缓冲的撤销历史。跨块拼接半行，经 `flush_ms` 批量刷写，剥离 ANSI 转义码并处理 `\r` 覆盖，同时限制**显示行数（`max_lines`）**、**待刷字节数**与**未换行半行长度**。顶部裁剪按窗口修正读者光标与 `topline`，仅开启 `follow` 且处于末尾时自动滚底，销毁后忽略迟到追加。`v0.2.0` 计划新增带未读与截断指示的 `pause()`/`resume()`。可修改或流式富文档使用 `render`。
-- **`kv.format`（`v0.2.0` 已承诺）：** Layer 0 `text` 中的纯格式化器（重导出为 `devon.kv.format`），将结构化键值与徽标（支持 `width`、`indent`）编译为强类型 `DevonDoc`，强制文本 + 颜色双编码徽标（`[stale]`、`[unknown]`、`[est]`）。
+- **`table` 与 `tree`**共享行与文档引擎，触碰缓冲前拒绝重复 ID。调用方负责排序与过滤，并向 `:render()` 传入有序行或节点。`:get(id)` 读取最新已接受的数据，动作依据已渲染的屏幕行解析。每个窗口保留光标 ID 与视口偏移，同缓冲的视图按最窄可见参与窗口的宽度渲染。表格按 `min_width`、`priority` 与 `flex` 分配列宽。当 `sum(min_width) + separators` 超出可用宽度时，优先隐藏优先级最低的列，并向右侧装饰栏槽位提供 `DevonDim` 高亮的 `+N cols` 提示，空间允许时显示。完整数据仍可经 `:get(id)` 读取。自然列宽受 `width`/`max_width` 限制，盈余按 `flex` 分配，不足时压缩至 `min_width` 后以 `icons.truncate` 截断。树向 `format_node` 传入 `width` 与 `icons`。单元格匹配与 `ctx.col_id` 仍在候选池。
+- `tree:update_node(id, patch)` 仅接纳 `label`、`hl`、`columns` 与不透明的 `data`，按已声明的列 ID 整格替换。非法补丁整份拒绝，更新后重算相关祖先汇总。辅助列默认以真实文本右对齐。`depth * indent` 超过净宽 40% 时，每层改用一个空格并隐藏引导线。
+- 配置 `on_expand(id, done)` 后，标有 `has_children = true` 且缺少有效列表的节点在有效展开时请求一次。用 `done(children)` 或 `done(nil, err)` 完成。折叠撤销待办，成功数据（含空列表）继续有效。需要使某分支失效时，在完整 `:render()` 中更换该节点的 `load_key`。未提供显式子列表且路径仍展开时立即补取。重排和遥测更新保留其他请求。
+- **`log`** 在自有日志首次写入前设局部 `undolevels = -1`，保留调用方出借展示缓冲的撤销历史。跨块拼接半行，经 `flush_ms` 批量刷写，剥离 ANSI 转义码并处理 `\r` 覆盖，同时限制**显示行数（`max_lines`）**、**待刷字节数**与**未换行半行长度**。顶部裁剪按窗口修正读者光标与 `topline`，仅开启 `follow` 且处于末尾时自动滚底，销毁后忽略迟到追加。`:pause()` 暂停同一日志所有读者的流式写入，三项上限继续生效。`:resume()` 一次合并并恢复各读者的位置，返回 `{ unread = n, truncated = boolean }`。未读数包括暂停期间完成但已丢弃的行。重复恢复返回 `{ unread = 0, truncated = false }`。可变文档使用 `render`。
+- **`devon.kv.format(items, opts?)`** 纯函数按每项一行返回 `DevonDoc`。`width` 含 `indent`，先为徽标文字和颜色留位再裁剪正文。放不下完整徽标时，`[stale]`、`[unknown]`、`[est]` 分别显示 `S`、`?`、`E`，其他徽标显示 `>`。零宽时每项保留一个空行。
 
 ### REQ-WID-03 — 交互控件（`prompt`、`confirm`、`select`、`composer`）
 
@@ -147,7 +150,8 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
   - 将 `<CR>` 视为提交请求。保持缓冲、焦点与插入态直至待处理输入（含同批括号粘贴）应用完毕。期间忽略重复 `<CR>` 并响应取消或所属窗口销毁，随后读取实时行。按 `join_newlines`（默认 `" "`）拼接且保留空白，作废待发 `on_change`，关闭并恢复有效焦点，再调用一次 `done(val | nil)`。
   - 浮动和嵌入提示框独占各自的临时草稿。Devon 在接纳绑定前拒绝其他窗口使用该草稿。清理某个客户端时，须保留其他客户端已接纳的普通可编辑草稿及其编辑权。
   - 补全菜单打开时，`<CR>` 只接受或关闭补全，提交须另按一次。嵌入模式只可接管可见的受管展示窗格，暂停其控件、动作和关闭键，成功归还窗格后才能提交。权属变化时保留接替者并取消提交。
-- **`confirm`** 必须指定标题，打开或变更措辞后预选取消。第 1 级允许更新 `title`、`message`、`confirm_label` 和 `cancel_label`，在选项和更新参数中拒绝 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 和 `reason`，即使传入 `false` 或 `0` 也拒绝。组合预览、扩展更新、可选 `mark_stale`、重新生成和延时启用均属 `v0.2.0` 计划。
+- **`confirm`** 必须指定标题，打开、更改措辞或更换预演时预选取消。保留第 1 级对 `title`、`message`、`confirm_label` 和 `cancel_label` 的更新。第 2 级的 `preview` 使用 `DevonReviewPreview`，含 `review = { id = "A", name = "Route A", version = "v1" }`，借入文件还须提供原 `changedtick`。只有名称、当前预演与选项同时可见且 `arm_delay_ms` 到期后才允许批准。
+  - 漂移时调用 `handle:mark_stale(reason?)`，可选的 `on_regenerate(handle, token)` 接收刷新令牌。只有当前的 `handle:update({ preview = spec, enabled = true }, token)` 通过校验才能恢复批准。`handle:update({ enabled = false, reason = message })` 撤销待办。肯定结果冻结 `DevonReview`，在 `done(true)` 内及关闭后可经 `handle:approved()` 读取副本。即使列表已改选其他项，后端也须复核原目标、版本和权限。
   - `cancel_on` 与 `bind` 独立生效。成员以 `:render()` 已接受的数据为准，画面尚未更新时也一样。移除 ID 会使所有绑定原目标的请求永久失效，即使随即重建同一 ID。持续在籍的同 ID 更新仍有效。因祖先折叠而隐藏的节点仅在 `cancel_on_hidden = true` 时触发取消。若外部过滤时需要保留弹窗，仅传后端控制的 `cancel_on`。外部来源须同步报告每次失效，合并通知时须在失效当刻撤销本次请求的令牌。
   - `<CR>` 提交候选选择。清理界面、恢复焦点直至最后一次可重入查询返回期间，持续观察成员和令牌。交付前如遇撤销、来源或所属窗口失效、措辞变更或待更新、无法确认授权，均按取消处理。最终判定与首个结果事件之间不执行外部代码。首个结果事件开始时决定生效。仅持续有效的主动确认得到 `confirm() → close(true) → done(true)`，其余退出均为 `cancel() → close(false) → done(false)`。随后逐项退订外部观察者，各一次。报错时仍完成交付和清理，再传播首错。短语确认可组合 `prompt`。后端必须在执行时重新校验。
 - **`select`** 属于 `v0.2.0` 候选池，提供纯键盘操作的控制台局部浮窗选择器（`j`/`k`/`<CR>`/`<Esc>`/`q`）。跳过 `disabled` 项，恰好回调一次 `done(item | nil, idx | nil)` 并恢复有效焦点。
@@ -160,7 +164,19 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 ### REQ-INT-01
 
 - `devon.api_level` 单调累加。`devon.has(feature: string) -> boolean` 与 `devon.require({ api = n, features = { ... } }) -> boolean, string?` 均为纯查询，后者解释失败原因。第 1 级兼容第 0 级，`devon.features.stable` 列出 14 项稳定能力（`render`、`buf`、`guard`、`win`、`layout`、`chrome`、`actions`、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`health`）。移除稳定能力至少提前一个完整 API 等级通告废弃。2 项实验能力（`testing`、`testing.grid`）允许跨次版本演进。
-- [LuaCATS 类型](../lua/devon/types.lua)也描述了后续计划。第 1 级的 `has()` 对 `preview.follow`、`confirm.preview` 和 `kv` 返回假。即使有 `layout` 和 `tree`，也不能假定支持 `toggle_zoom` 和 `has_children` 按需展开。调用可选方法前须确认其存在。
+- 第 2 级保留原有 14 项稳定能力，新增 10 项，共 24 项。新增项为 `preview.follow`、`confirm.preview`、`tree.update_node`、`tree.columns`、`tree.on_expand`、`kv`、`log.pause`、`layout.toggle_zoom`、`layout.root`、`status.native_progress`。2 项实验能力仍单列。[LuaCATS 类型](../lua/devon/types.lua)须与可用方法同步。兼容多个版本时先查等级，再查具体键。缺少跟随能力可沿用自定义详情窗格，缺少确认预演时停用对应操作。
+
+```lua
+local ui = require("devon")
+local ok, reason = ui.require({ api = 2, features = { "confirm.preview", "kv" } })
+if not ok then
+  return nil, reason
+end
+local doc = ui.kv.format({
+  { label = "Latency", value = "85ms", badge = { text = "[est]" } },
+}, { width = 28, indent = 2 })
+```
+
 - 宿主通过幂等的 `devon.setup(opts?)` 设置 `border`、`help_key`、`icons`、`highlights`、`zindex_base`、`notify_sink`、`progress_sink` 和 `on_status_change`。未传的配置沿用原值，传入 `icons` 或 `highlights` 时整项替换。两种加载顺序均在打开或渲染时解析默认值。独立客户端无需 `setup()` 即可按实例覆写 `DevonStyle`。
 - 注册全部 21 个语义 `Devon*` 高亮组（至 `v1.0.0` 硬上限 24 个），默认以 `default = true` 链接至标准 Neovim 组并在惰性 `ColorScheme` augroup 内自动重连，支持全部三种 `highlights` 定制形式（链接字符串、属性表、`DevonThemeCtx` 函数）。
 - `:checkhealth devon` 分列运行版本、本修订最低要求、目标支持线和固定样本。预发布版和开发版低于同号正式版。低于底线时报错并建议升级，对 `0.11` 正式版另提示可固定的 A 提交。未知构建、达到底线的非正式版及高于目标线的正式版给出警告。两条目标线内的正式版均报告正常，包括矩阵外的 `0.12.6` 和矩阵内的 `0.13.0`。列入矩阵本身不能证明实测通过。
@@ -170,7 +186,8 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 
 - **`notify(text, level?, opts?)`** 无键时委托 `notify_sink` 或当前 `vim.notify`。有键时同步更新进程内共享进度，最近更新的排在最前。用 `alpha:build` 和 `beta:build` 等不同键区分客户端。完整键相同会替换当前条目，即使 `source` 不同。关闭窗格、退订和 `close_all()` 均不清除进度。进程退出后不恢复进度。
 - 宿主回调在主循环投递。每次仍有效的发布向可选的 `progress_sink(item)` 和 `status_items()` 提供独立快照，两者的 `updated_at` 一致（发布时的单调时钟整数毫秒），同毫秒按发布先后排序。保留可选的 `title`、`source`、`status` 与 `percent`。运行中须区分未知（`nil`）、`0` 和 `100`。仅 `done = true` 或状态 `success`、`failed`、`cancel` 表示完成。
-- 当前 `WARN+` 终态项仍转发给通知接收方。仅终态项按 `clear_after_ms` 过期（默认 `3000` 毫秒，`0` 表示投递后移除）。延迟回调和过期均按键与代次校验。过期不调用任何接收方。变更或过期触发 `User DevonStatus`，`on_status_change` 回调间隔至少 `100` 毫秒。内置原生进度适配器计划在 `v0.2.0` 提供。
+- 当前 `WARN+` 终态项仍转发给通知接收方。仅终态项按 `clear_after_ms` 过期（默认 `3000` 毫秒，`0` 表示投递后移除）。延迟回调和过期均按键与代次校验。过期不调用任何接收方。变更或过期触发 `User DevonStatus`，`on_status_change` 回调间隔至少 `100` 毫秒。
+- 宿主用 `setup({ progress_sink = "native" })` 显式启用单向原生进度，传函数替换适配器，传 `false` 清除接收方。健康报告以 `progress_sink: native` 表示已启用。仅在原生显示端，缺省、空串或保留值 `"nvim"` 的来源映射为 `"devon"`，未完成任务默认 `"running"`。仅有 `done = true` 时撤下旧显示，不推断成功。显示撤销不决定业务结果。同一任务复用私有消息 ID。清理未获确认时，下次相关发布或显式配置先重试清理，再创建新显示。
 - **`status(opts?) -> string`** 与 **`status_items() -> DevonStatusItem[]`** 均为纯读取。后者按 MRU 顺序返回独立快照（空闲时为 `{}`）。`status()` 将换行替换为空格，将最新文本与 `(+N)` 计数裁剪至 `max_width` 显示格（默认 `48`），不自动追加 `percent`。空闲或宽度非正时返回 `""`。状态栏表达式直接返回原串。拼接格式串时，设 `escape_statusline = true`，在裁剪后将 `%` 转义为 `%%` 一次。两种用法均原样显示 `50%`。状态栏由宿主控制。
 
 <a name="verification"></a>
@@ -185,8 +202,8 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 | --- | --- |
 | 离线无头 | 运行原有 9 套及新增回归，检查 Lua 语法、加载与能力查询、格式化和状态读取的纯度、高亮与 ColorScheme 单次惰性初始化、后调用 `setup()` 的优先级、双窗口同缓冲的独立视图、乱序 `detach(ctx)`、`WinResized` 与 `VimResized`、提示框文本锁安全、确认默认取消与事件顺序、日志上限、状态栏 `%` 及 `:checkhealth devon`。 |
 | 实验性网格快照 | 原五组画面与新增 `devon.testing.grid()` 检查分列，覆盖宽字、组合字、控件、装饰栏与恢复。可用区域 `3×3 → 1×1 → 3×3` 往返时同一格正文始终可见，只有首尾显示原边框。区分画面偏差、助手故障和资源清理失败。 |
-| 本地 PTY 与 SSH | 保留全部 22 项原有本地 PTY 场景，新增 5 项另列。覆盖 `mouse = ""` 下的纯键盘操作、同批括号粘贴与 `<CR>`、补全、`i_<C-c>` 与 `<Esc>`、折叠与恢复、宏录制、反向搜索、适用版本的跟随，以及无隐式剪贴板查询的 `yank()`。真实 SSH 会话、终端设置及双向字节数单列。 |
-| 宿主与独立客户端集成 | [第 1 级原样例](../tests/fixture_level1_console.lua)保持不变，分别独立运行、在客户端加载前和加载后模拟 `azalea.nvim` 配置。检查配置合并、主题链接、进度、帮助和会话清理。最多等待 2 秒读取本次完整健康报告（含末尾警告），替换、关闭、旧内容或超时均判失败。真实宿主和外部客户端单列。 |
+| 本地 PTY 与 SSH | 本地 PTY 分列原有 22 项、兼容补充 5 项与第 2 级 12 项。覆盖 `mouse = ""` 下的纯键盘操作、同批括号粘贴与 `<CR>`、补全、`i_<C-c>` 与 `<Esc>`、折叠与恢复、宏录制、反向搜索、适用版本的跟随，以及无隐式剪贴板查询的 `yank()`。真实 SSH 会话、终端设置及双向字节数单列。 |
+| 宿主与独立客户端集成 | [第 1 级原样例](../tests/fixture_level1_console.lua)逐字保留，与[第 2 级样例](../tests/fixture_level2_console.lua)分别验证独立运行及模拟 `azalea.nvim` 宿主在客户端前、后初始化。每版每套须通过 3/3。验证帮助、主题切换、收日志时输入、清理重试、两种退出顺序和进度独立到期。须在 2 秒内读取本次完整健康报告（含末尾诊断）。真实客户端与宿主联调结果单列。 |
 
 执行**六档分辨率矩阵**，覆盖 `40×12`、`60×20`、`80×24`、`70×55`、`120×40` 和超宽档的两个尺寸（`220×65`、`320×80`），叠加 16 色 `notermguicolors`、`ambiwidth=double`、`"unicode"` 回退与 `"nerd"` 对齐。500 行无变更时文本写入为零。单行和仅高亮更新须保留无关行、标记、extmark 与视图。
 
@@ -198,16 +215,16 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 
 <a name="future-acceptance"></a>
 
-## 10. 后续里程碑与验收条件
+## 10. 里程碑与验收条件
 
-### REQ-NEXT-01 — `v0.2.0` 计划承诺
+### REQ-NEXT-01 — `v0.2.0` 第 2 级 API
 
-[第 2 级计划](ROADMAP.zh-CN.md#v020)面向 `azalea.nvim` 与 `hoopa-ring.nvim`。保留第 1 级原样例，能力交付后方可列入清单。以下条件用于后续验收。
+[第 2 级 API](ROADMAP.zh-CN.md#v020)面向 `azalea.nvim` 与 `hoopa-ring.nvim`。用同一修订的公开入口验证全部 [35 组场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)。本地、合并请求、合入后及外部联调结果分别记录。
 
 | 能力与触发条件 | 可观察结果 |
 | --- | --- |
 | `preview.follow` 首次订阅、选择变化或窗格重挂 | 立即读取当前选择。模型变化后即使画面尚未提交也须作废旧请求。画面提交时核对内容、请求与挂载代次。同 ID 更新、A → B → A、重绘失败、折叠、删除重建均不得交付旧内容。无需再次移动光标即可显示最新有效选择。远程滚动与焦点重定向须保留借入缓冲，作用于当前视图。 |
-| `confirm.preview` 输入发生漂移 | 重新生成期间禁用确认。发生漂移 A、发起请求 A、再发生漂移 B 后，迟到的 A 成功结果不得重新启用确认。仅当前请求 B 成功后才可启用，执行时仍由后端复核。 |
+| `confirm.preview` 输入发生漂移 | 拒绝过期或误投的回复。当前展示可读并且等待结束前保持预选取消。列表改选 B 后，仍仅将获批的 A 送至后端一次。 |
 | `tree:update_node` 与 `has_children` 按需展开 | 各节点独立跟踪 `on_expand(id, done)`，迟到响应不得重新打开已折叠分支或写入接替节点。缩进超过可用宽度 40% 时收窄至 1 格并关闭引导线。六档布局下右对齐真实文本列均可搜索复制，选择保持稳定。 |
 | 宿主在 `0.12+` 显式启用从 `progress_sink` 到 `nvim_echo` 的单向原生进度适配器 | 定义 `source`、`status` 的显示默认值。对照省略字段与显式传入约定默认值的结果，覆盖 `done = true`，不改写快照。区分未知、零与运行中的 100%，区分取消请求与已取消。任务内复用原生消息 ID，重建任务须换 ID。未启用、显示失败或 ID 无效时仍按原顺序与保留期查询进度。默认状态栏进度与终态告警各自不重复展示。 |
 | `layout:toggle_zoom(name?)` 或嵌套三窗格 `root` 变化 | 复用单窗格模式，不预设缩放键。恢复或竖屏重排时按所属页最新空间布局，恢复焦点、按 ID 选中的项目和视口。 |

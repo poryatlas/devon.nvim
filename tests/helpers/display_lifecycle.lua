@@ -563,4 +563,45 @@ function M.raw_matrix()
   end
 end
 
+-- Record every transition, including writes overwritten before the final frame.
+function M.probe()
+  local probe = { writes = {}, requests = {} }
+  function probe.request(id, ctx, done)
+    local item = { id = id, ctx = ctx, calls = 0 }
+    function item.reply(...)
+      item.calls = item.calls + 1
+      return done(...)
+    end
+    table.insert(probe.requests, item)
+  end
+  function probe.capture(work)
+    local lines, text = api.nvim_buf_set_lines, api.nvim_buf_set_text
+    local function track(fn)
+      return function(b, first, ...)
+        table.insert(
+          probe.writes,
+          { buffer = b, row = first, writer = (ui.buf.record(b) or {}).writer_token }
+        )
+        return fn(b, first, ...)
+      end
+    end
+    api.nvim_buf_set_lines, api.nvim_buf_set_text = track(lines), track(text)
+    local ok, err = xpcall(work, debug.traceback)
+    api.nvim_buf_set_lines, api.nvim_buf_set_text = lines, text
+    assert(ok, err)
+  end
+  function probe.snapshot(b)
+    local record = ui.buf.record(b) or {}
+    return {
+      writer = record.writer_token,
+      attachment = record.mode,
+      windows = api.nvim_list_wins(),
+      buffers = api.nvim_list_bufs(),
+      autocmds = #api.nvim_get_autocmds({}),
+      mappings = api.nvim_buf_get_keymap(b, "n"),
+    }
+  end
+  return probe
+end
+
 return M
