@@ -33,6 +33,7 @@ local M = {}
 ---@field ring_lines string[]
 ---@field record_numbers integer[] Original stream ordinals of retained lines.
 ---@field last_record integer
+---@field interval? { start: integer, truncated: boolean }
 ---@field destroyed boolean
 
 ---@class DevonLogImpl: DevonLog
@@ -82,9 +83,16 @@ end
 
 local function enqueue(state, line)
   state.last_record = state.last_record + 1
+  local interval = state.interval
+  if interval and (state.parser.clamped or #line >= state.max_queue_bytes) then
+    interval.truncated = true
+  end
   line = clamp_bytes(line, state.max_queue_bytes - 1)
   local charge = #line + 1
   while state.queued_bytes + charge > state.max_queue_bytes do
+    if interval then
+      interval.truncated = true
+    end
     local head = state.queue_head
     state.queued_bytes = state.queued_bytes - (#state.queue[head] + 1)
     state.queue[head] = nil
@@ -166,14 +174,19 @@ local function parse(state, chunks)
   local parser = state.parser
   local parts, bytes = { parser.partial }, #parser.partial
 
+  local function truncate()
+    parser.clamped = true
+    if state.interval then
+      state.interval.truncated = true
+    end
+  end
+
   local function retain(value)
-    if not parser.clamped then
-      if bytes + #value <= state.max_partial_bytes then
-        parts[#parts + 1] = value
-        bytes = bytes + #value
-      else
-        parser.clamped = true
-      end
+    if parser.clamped or bytes + #value > state.max_partial_bytes then
+      truncate()
+    else
+      parts[#parts + 1] = value
+      bytes = bytes + #value
     end
   end
 
@@ -189,7 +202,9 @@ local function parse(state, chunks)
         if utf8_continues(parser.utf8, byte) then
           parser.utf8 = parser.utf8 .. string.char(byte)
           if #parser.utf8 == parser.utf8_width then
-            if not parser.clamped then
+            if parser.clamped then
+              truncate()
+            else
               retain(text.normalize(parser.utf8, keep_tabs))
             end
             parser.utf8 = nil
@@ -224,12 +239,16 @@ local function parse(state, chunks)
         elseif byte ~= 13 then
           -- Normalize ASCII runs without copying bytes beyond the partial cap.
           local stop = chunk:find("[\n\r\27\128-\255]", index) or #chunk + 1
-          if not parser.clamped then
+          if parser.clamped then
+            truncate()
+          else
             local length = math.min(stop - index, state.max_partial_bytes - bytes)
             if length > 0 then
               retain(text.normalize(chunk:sub(index, index + length - 1), keep_tabs))
             end
-            parser.clamped = length < stop - index
+            if length < stop - index then
+              truncate()
+            end
           end
           index = stop - 1
         end
@@ -665,8 +684,7 @@ function Log:_paint()
   if state.destroyed or not self.has_content or self.creating_scratch then
     return
   end
-  -- Fast ready transitions merge the queue immediately. Only allocate
-  -- after textlock, and let BufNew updates feed this same paint.
+  -- Only allocate after textlock, and let BufNew updates feed this same paint.
   if self.standalone and #state.ring_lines > 0 then
     self:_standalone_buffer()
   end
@@ -689,6 +707,15 @@ function Log:_paint()
   end
 end
 
+local function set_notice(self, notice)
+  if notice == self.notice then
+    return
+  end
+  self.notice = notice
+  self.notice_record = notice and self.state.last_record
+  self.notice_delivery.run()
+end
+
 function Log:_merge_queue()
   local state = self.state
   if state.queue_count == 0 then
@@ -708,6 +735,10 @@ function Log:_merge_queue()
   empty_queue(state)
   self.stream_revision = self.stream_revision + 1
   self.has_content = true
+  -- A deferred resume can drain its own records and newer output together.
+  if self.notice_record ~= state.last_record then
+    set_notice(self, nil)
+  end
 end
 
 function Log:_cancel_flush()
@@ -720,6 +751,47 @@ function Log:_cancel_flush()
     timer:stop()
     timer:close()
   end
+end
+
+-- A pause freezes the projected ring. Keep parsing into the same bounded
+-- queue, including pending pre-pause records, until the shared resume.
+local function pause(self)
+  local state = self.state
+  if state.destroyed or state.interval then
+    return
+  end
+  self:_cancel_flush()
+  state.interval = { start = state.last_record, truncated = false }
+  set_notice(self, nil)
+end
+
+-- Use the cancellable stream drain even for an immediate flush. The queue
+-- stays bounded and the displayed ring stays frozen if pause wins the race
+-- to the main loop. Detaching a reader cannot cancel the merge.
+local function flush_now(self)
+  self:_cancel_flush()
+  self.flush_pending = true
+  self.flush_delivery.run(self.flush_guard:next())
+end
+
+local function resume(self)
+  local state = self.state
+  local interval = state.interval
+  if state.destroyed or not interval then
+    return { unread = 0, truncated = false }
+  end
+  state.interval = nil
+  local unread = state.last_record - interval.start
+  local truncated = interval.truncated or unread > state.max_lines
+  local notice = { { unread .. " unread", "DevonInfo" } }
+  if truncated then
+    notice[#notice + 1] = { " truncated", "DevonWarn" }
+  end
+  set_notice(self, notice)
+  if not state.destroyed and not state.interval and state.queue_count > 0 then
+    flush_now(self)
+  end
+  return { unread = unread, truncated = truncated }
 end
 
 function Log:_schedule_flush()
@@ -781,7 +853,7 @@ function Log:append(chunks)
   self.stream_started = true
   self:_register()
   parse(state, chunks)
-  if state.queue_count > 0 then
+  if not state.interval and state.queue_count > 0 then
     self:_schedule_flush()
   end
 end
@@ -796,6 +868,10 @@ function Log:clear()
   empty_queue(state)
   state.ring_lines, state.record_numbers, state.last_record = {}, {}, 0
   state.parser = new_parser()
+  if state.interval then
+    state.interval = { start = 0, truncated = false }
+  end
+  set_notice(self, nil)
   self.ready_views = {}
   self.stream_revision = self.stream_revision + 1
   self.has_content = true
@@ -815,10 +891,6 @@ function Log:set_state(kind, message)
   assert(kind == "ready" or overlays[kind], "invalid log state")
   if kind == "ready" then
     message = nil
-    if state.queue_count > 0 then
-      self:_cancel_flush()
-      self:_merge_queue()
-    end
   elseif message ~= nil and type(message) ~= "string" then
     assert(vim.islist(message), "log state message must be a string or a fragment list")
     text.compile(message)
@@ -828,7 +900,9 @@ function Log:set_state(kind, message)
     state.state_kind, self.message = kind, message
     self.has_content = true
   end
-  if self.has_content then
+  if kind == "ready" and not state.interval and state.queue_count > 0 then
+    flush_now(self)
+  elseif self.has_content then
     self:_register()
     self.paint_delivery.run()
   end
@@ -892,6 +966,9 @@ function Log:_detach(ctx, restore)
   self.contexts[ctx] = nil
   local errors, token = {}, self.writer
   local prior = entry.prior
+  if self.notice and ctx._set_right_chrome then
+    attempt(errors, ctx._set_right_chrome, nil)
+  end
   if entry.raw then
     for _, id in ipairs(entry.raw.autocmds) do
       pcall(api.nvim_del_autocmd, id)
@@ -1025,6 +1102,9 @@ function Log:attach(ctx)
       elseif unsubscribe then
         unsubscribe()
       end
+    end
+    if self.contexts[ctx] == entry and self.notice and ctx._set_right_chrome then
+      ctx._set_right_chrome(self.notice)
     end
     if self.contexts[ctx] == entry and self.has_content then
       self:_request_paint()
@@ -1167,7 +1247,9 @@ function Log:destroy()
   state.ring_lines, state.record_numbers = {}, {}
   state.parser = new_parser()
   self.ready_views, self.projection, self.message = {}, nil, nil
+  self.notice_delivery.cancel()
   attempt(errors, self.detach, self)
+  state.interval, self.notice = nil, nil
   state.bufnr = nil
   if self.preferred_lifetime then
     buf._unpin_buffer(self.preferred_lifetime, self)
@@ -1269,6 +1351,14 @@ function M.new(opts)
     local mode, token = self:_attachment_for(info, releasing_writer)
     return mode ~= nil, token
   end
+  self.pause, self.resume = pause, resume
+  self.notice_delivery = guard._outside_textlock(function()
+    for ctx in pairs(self.contexts) do
+      if not self.state.destroyed and ctx._set_right_chrome then
+        ctx._set_right_chrome(self.notice)
+      end
+    end
+  end)
   return self
 end
 

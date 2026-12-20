@@ -54,7 +54,8 @@ class Terminal:
                 os.chdir(ROOT)
                 set_size(0, 120, 40)
                 args = [nvim, "-u", "NONE", "-i", "NONE", "--noplugin", "-n"]
-                args += ["--cmd", "set rtp^=.", "-c", "luafile tests/fixture_pty.lua"]
+                fixture = "fixture_level2_pty" if case.get("level2") else "fixture_pty"
+                args += ["--cmd", "set rtp^=.", "-c", f"luafile tests/{fixture}.lua"]
                 os.execve(nvim, args, env)
             except BaseException as exc:
                 os.write(2, f"failed to launch Neovim: {exc}\n".encode())
@@ -179,7 +180,14 @@ def run_case(nvim, directory, case, deadline):
     try:
         terminal.await_event("ready")
         action = case["action"]
-        if action == "paste":
+        if case.get("level2"):
+            for step in case["steps"]:
+                if isinstance(step, list):
+                    set_size(terminal.fd, *step)
+                else:
+                    terminal.send(step.encode())
+                terminal.await_event("step")
+        elif action == "paste":
             while not terminal.paste_enabled:
                 remaining = terminal.deadline - time.monotonic()
                 if remaining <= 0 or terminal.eof:
@@ -270,6 +278,35 @@ def cases():
     yield "keyboard copy without clipboard access", {"action": "copy-key"}
 
 
+def level2_cases():
+    yield "two-pane lifecycle", {"action": "lifecycle", "level2": True, "steps": ["q"]}
+    for burst in (False, True):
+        yield f"preview scrolling burst={burst}", {
+            "action": "follow", "level2": True, "burst": burst,
+            "steps": ["\x04", "\x15", "\x04L" if burst else "L", "H", "Q"],
+        }
+    for name, steps, approve in (
+        ("default cancel", ["\r"], False),
+        ("first page approval", ["l\r"], True),
+        ("last page approval", ["\x04" * 21 + "V", "l\r"], True),
+        ("wording change", ["lW", "\r"], False),
+        ("replacement preview", ["lR", "\r"], False),
+    ):
+        yield f"review {name}", {
+            "action": "confirm", "level2": True, "steps": steps, "approve": approve,
+        }
+    yield "search and copy tree cells", {"action": "tree", "level2": True, "steps": ["/42ms\ryy"]}
+    yield "shared paused log", {
+        "action": "log", "level2": True,
+        "steps": ["6Gzt2jP", "P", "\x1b[200~line 08\x1b[201~\r", "E", "R", "V", "Q"],
+    }
+    for mode in ("float", "split"):
+        yield f"zoom and traverse {mode}", {
+            "action": "zoom", "level2": True, "mode": mode,
+            "steps": ["Z", "L", "Z", [40, 12], "C", "C", "C"],
+        }
+
+
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
@@ -284,15 +321,24 @@ def main():
     nvim = str(Path(nvim).resolve())
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    suite_deadline = time.monotonic() + 40
     failed = 0
-    for index, (name, case) in enumerate(cases()):
-        if index == 22:
-            print(f"Original PTY scenarios: {22 - failed}/22 passed", flush=True)
-            suite_deadline = time.monotonic() + 20
+    original = list(cases())
+    groups = [("Original", original[:22], 40), ("Compatibility", original[22:], 20),
+              ("004", list(level2_cases()), 30)]
+    for label, group, budget in groups:
+        suite_deadline = time.monotonic() + budget
+        group_failed = run_group(nvim, group, suite_deadline)
+        failed += group_failed
+        print(f"{label} PTY scenarios: {len(group)-group_failed}/{len(group)} passed", flush=True)
+    return int(failed > 0)
+
+
+def run_group(nvim, group, suite_deadline):
+    failed = 0
+    for index, (name, case) in enumerate(group):
         if time.monotonic() >= suite_deadline:
             print(f"FAIL {name}: PTY suite deadline exhausted", file=sys.stderr)
-            return 1
+            return failed + len(group) - index
         with tempfile.TemporaryDirectory(prefix="devon-pty-") as directory:
             try:
                 deadline = min(suite_deadline, time.monotonic() + 6)
@@ -302,7 +348,7 @@ def main():
                 failed += 1
             else:
                 print(f"PASS {name} (Neovim {version}, {output_bytes} PTY bytes)", flush=True)
-    return int(failed > 0)
+    return failed
 
 
 if __name__ == "__main__":

@@ -81,7 +81,8 @@ function M.check()
     )
   )
   for _, name in ipairs({ "notify_sink", "progress_sink", "on_status_change" }) do
-    health.info(name .. ": " .. (opts[name] and "configured" or "default"))
+    local mode = opts[name] == "native" and "native" or (opts[name] and "configured" or "default")
+    health.info(name .. ": " .. mode)
   end
   for _, d in ipairs(theme.diagnostics()) do
     if d.source == "highlights" then

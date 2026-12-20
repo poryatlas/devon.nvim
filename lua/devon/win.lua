@@ -872,6 +872,19 @@ local function watch_window(self, winid)
       end
     end,
   })
+  -- External BufLeave and WinClosed precede Neovim's last cursor update.
+  local function preserve_mark(b)
+    if self._borrowed_bufnr == b then
+      local restore = buf._save_borrowed_mark(b)
+      if restore then
+        vim.schedule(function()
+          if not valid_win(winid) or api.nvim_win_get_buf(winid) ~= b then
+            restore()
+          end
+        end)
+      end
+    end
+  end
   api.nvim_create_autocmd("BufLeave", {
     group = self.augroup,
     callback = function(ev)
@@ -881,6 +894,7 @@ local function watch_window(self, winid)
         and api.nvim_win_get_buf(winid) == ev.buf
         and not (self.swapping or self.closing or self.leaving_options)
       then
+        preserve_mark(ev.buf)
         -- Neovim caches the outgoing buffer's options before BufWinLeave.
         local view, tick = vim.fn.winsaveview(), api.nvim_buf_get_changedtick(ev.buf)
         local resume_chrome = chrome._suspend_options(winid, self.chrome_owner)
@@ -942,6 +956,7 @@ local function watch_window(self, winid)
       if tonumber(ev.match) ~= winid or self._winid ~= winid then
         return
       end
+      preserve_mark(ev.buf)
       finish_external_close(self, winid)
     end,
   })

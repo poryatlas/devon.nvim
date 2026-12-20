@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。`v0.1.0` 标签尚未发布。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。`v0.1.0` 标签尚未发布。尚未发布的 `v0.2.0` 候选版将 API 扩展至第 2 级。
 
 本路线图遵循三条治理规则：
 
@@ -20,7 +20,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 | --- | --- | --- |
 | [v0.0.x](#v00x) | 预发布底座验证（`api_level = 0`）：Layer 0 `render` 补丁器、三元缓冲所有权、`win`/双窗格 `layout`/`DevonWidget` 挂载、`chrome`/`actions` 及实验性无头 `testing.grid()` 验证。 | 面向写入 `lazy-lock.json` 前的 `azalea.nvim` 未锁定集成分支。 |
 | [v0.1.0](#v010) | **已合入，未发布。** 冻结 `api_level = 1` 核心底座、21 个 `Devon*` 令牌 + 3 种高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标预设、`DevonStyle`/`DevonSize` 夹紧、L0–L5 `chrome` 阶梯 + 焦点提示、双窗格 `orientation` + 迟滞、响应式列分配、核心控件（`table`、`tree`、纯剥离 `log`、防粘贴竞态的 `prompt`、`confirm`）、Layer 3 接口 + 宿主 `progress_sink` 钩子、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 | 发布后，`poryatlas/azalea.nvim` `v0.1` 可将不可变标签解引用后的提交 SHA 写入 `lazy-lock.json`。 |
-| [v0.2.0](#v020) | **后续承诺项。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）。** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 面向 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端。 |
+| [v0.2.0](#v020) | **第 2 级候选版。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node` + 右对齐附加列 + 缩进收窄 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、嵌套 `DevonLayoutBox` 竖屏翻转、内置 `0.12+` `progress_sink` 适配器。**候选池（按需拉动）。** `tabs`、多选/`ctx.ids`、`ctx.col_id`、`sticky_header`、`section = true`、`match`、`select`。 | 面向 `poryatlas/Hoopa`（`Hoopa v0.3` 的 `hoopa-ring.nvim`）与 `azalea.nvim` `v0.2+` 前端。 |
 | [候选 Profile](#candidate-profile) | **评审 / 审批 Profile** 包含浮窗 + 嵌入式 `composer`（`on_persist`、`VimLeavePre`）、extmark `decor` 锚点 + `m'` 导航、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 以文档配方提供）。 | 仅在有具名评审/审批消费方提交议题并承诺接入时启动。 |
 | [v1.0.0](#v100) | 稳定 `v1` Lua/LuaCATS 契约、废弃策略、验证 `<= 20` 公共模块上限、校准 Linux 耗时基线（附报告 macOS 与 PTY SSH 字节指标）、真实 `azalea.nvim` 锁定与 `>= 2` 独立外部消费方验证。 | 对齐 `azalea.nvim` `v1.0` Base UI 契约冻结。 |
 | [Future](#future) | 在[红线边界](#stop-lines)与[协同演进策略](#co-evolution)约束下，按需采纳上游 Neovim 新稳定窗口、extmark、`ui2` 与无障碍能力。 | 以隔离性、模块预算与 SSH 字节开销为准。 |
@@ -53,7 +53,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带�
 
 ### 交付项
 
-Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与实验性 `testing.lua`。 第 1 级拒绝布局的 `root` 以及确认框的 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 与 `reason`。类型中的可选 `toggle_zoom`、`mark_stale` 与 `has_children` 均属[第 2 级计划](#v020)。
+Base UI 实现包含 **18 个核心模块**、仅提供类型的 `types.lua` 与实验性 `testing.lua`。 第 1 级拒绝布局的 `root` 以及确认框的 `preview`、`on_regenerate`、`arm_delay_ms`、`enabled` 与 `reason`。[第 2 级候选版](#v020)实现了 `toggle_zoom`、`mark_stale` 与 `has_children` 按需展开。
 
 - 交付 [`:help devon`](../doc/devon.txt)（包含 `vim.g.have_nerd_font` 接线、文件图标 `DevonFragment` 组合、`blend()` 与 `:tabnew` + split 标签页工作区配方）、完整 `lua/devon/types.lua` 以及标注为 `experimental` 的 `devon.testing` 无头快照/网格/fast-event 辅助。
 - 冻结 **Layer 0**（`theme`、`style`、`text`、`render`、`buf`、`guard`）：
@@ -105,16 +105,16 @@ Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neov
 
 ### 交付项
 
-**承诺交付项（由 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` `hoopa-ring.nvim` 拉动）：**
+**面向 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的 `hoopa-ring.nvim`，候选版尚未发布。** 新增 `preview.lua` 后共有 19 个核心模块，仅含类型的 `types.lua` 和实验性 `testing.lua` 单列。沿用原有 21 个语义高亮。
 
-- 交付可复用的 Layer 1 **`preview.follow`** 控制器（`devon.preview.follow`），支持防抖、代次请求令牌、远程 `<C-d>/<C-u>` 滚动以及不修改选项的只读借入文件缓冲展示。
-- 在 **`confirm`**（`has("confirm.preview")`）中组合 `preview`，提供 `handle:mark_stale(reason?)`、`handle:update({ preview?, message?, enabled?, reason? })`、带请求令牌的 `on_regenerate(handle, token)` 与可选 `arm_delay_ms`。
-- 扩展 **`tree`**：`tree:update_node(id, patch)`、支持响应式列分配的右对齐真实文本 `columns`、树缩进自动收窄（`depth * indent > 40%` 时缩至 1 格并关闭竖线）以及按节点代次守卫的懒展开 `on_expand(id, done)`。
-- 在 Layer 0 `text` 中交付纯格式化器 **`kv.format`**（重导出为 `devon.kv.format`，支持 `width`/`indent` 与文本+颜色双编码 `[stale]`/`[unknown]`/`[est]` 徽标）。
-- 扩展 **`log`** 的 `:pause()`/`:resume()` 及未读与截断指示（纯剥离模式；可变流式文档使用 Layer 0 `render`，不由 `log` 承载）。
-- 新增 **`layout:toggle_zoom(name?)`**（复用 `single` 模式，不硬编码默认快捷键）与支持竖屏自动翻转的嵌套 `root` / 三窗格布局。
-- 交付轻量可选内置 **Neovim `0.12+` `progress_sink` 适配器**，将 `devon.notify` 单向镜像至原生 `nvim_echo({ kind = "progress" })` 并抑制重复显示。
-- 增量升级 `api_level` 至 `2`，并通过 `devon.has(...)` / `devon.features` 暴露全部承诺能力。
+- `devon.preview.follow` 观察表格或树的选择来源，显示 `lines`、`doc` 或已加载的 `bufnr` 前核验提交快照、请求与挂载。可从来源窗按 `<C-d>`、`<C-u>` 滚动，借入文件保持原样。
+- `confirm.preview` 接纳含目标与版本的 `DevonReviewPreview`，借入文件时另须提供 `changedtick`。通过 `handle:mark_stale(reason?)`、`on_regenerate(handle, token)` 和 `handle:update({ preview = spec, enabled = true }, token)` 刷新。当前预演可读后才开始计算 `arm_delay_ms`。执行前复核 `handle:approved()` 返回的 `DevonReview`。
+- `tree:update_node(id, patch)` 按 ID 更新标签、高亮、遥测单元格和业务数据。辅助列默认右对齐。缩进超过净宽 40% 时每层收窄至 1 格并隐藏引导线。折叠保留 `on_expand(id, done)` 成功加载的结果，整树刷新时更换 `load_key` 可使该分支失效。
+- Layer 0 `text` 中的纯函数 `devon.kv.format` 在含 `indent` 的 `width` 内先为徽标文字和颜色留位。仅余一格时，`[stale]`、`[unknown]`、`[est]` 分别显示 `S`、`?`、`E`，放不全的自定义徽标显示 `>`。
+- `log:pause()` 对所有读者暂停流式写入，保留各项容量限制。`log:resume()` 返回 `{ unread = n, truncated = boolean }`，保持每位读者的位置。可变文档使用 `render`。
+- `layout:toggle_zoom(name?)` 复用单窗格模式，无默认键。支持最多三个平铺窗格，或在 `root` 传入嵌套的 `DevonLayoutBox`。竖屏重排后按当前尺寸还原。
+- 宿主选择 `progress_sink = "native"` 后，带键进度经 `nvim_echo` 单向显示。传函数替换适配器，传 `false` 关闭接收方。仅任务所有者决定任务何时结束。
+- `api_level = 2` 兼容第 0、1 级的合法请求，原有 14 项稳定能力新增 10 项，共 24 项稳定、2 项实验。用 `devon.has` 或 `devon.require` 查询具体键名。新增键为 `preview.follow`、`confirm.preview`、`tree.update_node`、`tree.columns`、`tree.on_expand`、`kv`、`log.pause`、`layout.toggle_zoom`、`layout.root`、`status.native_progress`。
 
 **候选池**仅在具名消费方提交议题并承诺接入后启动，遵守 `<= 20` 个公共模块预算。
 
@@ -125,7 +125,7 @@ Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neov
 
 ### 验收条件
 
-原样跑通 `v0.1.0` 夹具，验证第 2 级只在新能力实际可用时声明该能力。
+通过同一候选修订的公开 API 验证 [35 组场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)。每个固定版本分别运行[逐字保留的第 1 级客户端](../tests/fixture_level1_console.lua)与[第 2 级客户端](../tests/fixture_level2_console.lua)。每套在独立、宿主先、客户端先三种顺序均须通过 3/3。缺跟随时保留自定义详情，缺预演时禁用依赖预演的变更。检查两种退出顺序和各自的进度过期。本地、合并请求、合入后和真实客户端结果分列。
 
 | 承诺项 | 验收操作与预期结果 |
 | --- | --- |
@@ -138,7 +138,7 @@ Base UI 原始本地验收在网络隔离环境（`unshare -rn`）下使用 Neov
 
 **Neovim `0.12+` 原生进度**
 
-- 仅宿主显式启用后，才从 `progress_sink` 单向传至原生显示。明确 `source` 和 `status` 的显示默认值。对照字段缺省与显式传入默认值，覆盖 `done = true`，不改写第 1 级快照。
+- 仅宿主显式启用后才显示原生进度。缺省、空串或保留值 `"nvim"` 的来源显示为 `"devon"`，未完成任务默认 `"running"`。仅有 `done = true` 时撤下旧显示，不推断成功。保留第 1 级快照。
 - 区分 `percent` 缺省（未知）与显式 `0`。进度达到 100% 的 `running` 任务仍处于活动状态。原生取消请求也不改变该状态，直到任务方报告 `cancel` 等终态。
 - 同一任务连续更新复用消息 ID，新任务复用业务键时换用新 ID。分别验证适配器未启用、显示失败与返回无效 ID 三种情况。`status()` 与 `status_items()` 仍遵守第 1 级顺序与过期规则。验证默认状态栏不重复显示同一进度，每条终态 `WARN+` 通知只送达一次。
 

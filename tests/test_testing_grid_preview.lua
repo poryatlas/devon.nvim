@@ -1,3 +1,4 @@
+local console = dofile(vim.fn.fnamemodify(arg[0], ":p:h") .. "/fixture_level2_console.lua")
 local api, fn = vim.api, vim.fn
 local cases = {}
 
@@ -81,22 +82,9 @@ function cases.experimental_gate_and_load_purity()
   local devon = require("devon")
   expect(true, devon.has("testing"), "testing capability")
   expect(true, devon.has("testing.grid"), "testing.grid capability")
-  expect({
-    render = true,
-    buf = true,
-    guard = true,
-    win = true,
-    layout = true,
-    chrome = true,
-    actions = true,
-    table = true,
-    tree = true,
-    log = true,
-    prompt = true,
-    confirm = true,
-    status = true,
-    health = true,
-  }, devon.features.stable, "stable capabilities")
+  expect(console.PUBLIC_LEVEL, devon.api_level, "expected public release")
+  expect(console.stable(console.PUBLIC_LEVEL), devon.features.stable, "stable capabilities")
+  console.check_queries(devon, console.PUBLIC_LEVEL)
   expect({
     testing = true,
     ["testing.grid"] = true,
@@ -2250,6 +2238,11 @@ function cases.level_one_widget_screens()
     end)
   end
 end
+
+local helpers = fn.fnamemodify(arg[0], ":p:h") .. "/helpers/"
+dofile(helpers .. "telemetry_grid.lua")(cases)
+dofile(helpers .. "zoom_grid.lua")(cases)
+dofile(helpers .. "follow.lua")(cases, "display")
 
 if arg[1] then
   vim.o.runtimepath = assert(arg[2], "child runtimepath required")

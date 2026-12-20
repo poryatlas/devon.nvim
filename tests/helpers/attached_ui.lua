@@ -1,6 +1,54 @@
 -- Own a fresh embedded editor per scenario. Keep transport and teardown out of the plugin.
 local uv = vim.uv
 local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2))))
+-- ext_linegrid sends deltas, including run lengths and overlapping scrolls.
+-- Keep the complete single grid so a disappearance is observable at every flush.
+local function track_grid(on_frame)
+  local rows, width, height = {}, 0, 0
+  local function clear()
+    for row = 1, height do
+      rows[row] = {}
+      for col = 1, width do
+        rows[row][col] = " "
+      end
+    end
+  end
+  return function(name, args)
+    if name == "flush" then
+      local lines = {}
+      for row, cells in ipairs(rows) do
+        lines[row] = table.concat(cells)
+      end
+      on_frame(lines)
+    elseif args[1] == 1 then
+      if name == "grid_resize" then
+        width, height = args[2], args[3]
+        clear()
+      elseif name == "grid_clear" then
+        clear()
+      elseif name == "grid_line" then
+        local line, col = rows[args[2] + 1], args[3]
+        for _, cell in ipairs(args[4]) do
+          for _ = 1, cell[3] or 1 do
+            col = col + 1
+            line[col] = cell[1]
+          end
+        end
+      elseif name == "grid_scroll" then
+        local _, top, bottom, left, right, dy, dx = unpack(args)
+        local old = vim.deepcopy(rows)
+        for row = top + 1, bottom do
+          for col = left + 1, right do
+            local y, x = row + dy, col + dx
+            rows[row][col] = y > top and y <= bottom and x > left and x <= right and old[y][x]
+              or " "
+          end
+        end
+      end
+    end
+  end
+end
+
 local function run(scenario, opts)
   opts = opts or {}
   local bin = vim.fn.exepath(vim.env.NVIM_BIN or vim.v.progpath)
@@ -14,6 +62,7 @@ local function run(scenario, opts)
   local stdout_closed, stderr_closed = false, false
   local error_tail = ""
   local marker = opts.marker
+  local track = opts.on_frame and track_grid(opts.on_frame)
 
   local function now()
     return uv.hrtime() / 1e6
@@ -36,6 +85,11 @@ local function run(scenario, opts)
         responses[packet[2]] = packet
       elseif packet[1] == 2 and packet[2] == "redraw" then
         for _, event in ipairs(packet[3]) do
+          if track then
+            for i = 2, #event do
+              track(event[1], event[i])
+            end
+          end
           if event[1] == "flush" then
             flushes = flushes + 1
           elseif event[1] == "grid_line" and marker and not marker_flush then

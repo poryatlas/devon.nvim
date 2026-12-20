@@ -1,5 +1,6 @@
 local api = vim.api
 local script = vim.fn.fnamemodify(arg[0], ":p")
+local console = dofile(vim.fn.fnamemodify(script, ":h") .. "/fixture_level2_console.lua")
 if arg[1] == "session" then
   assert(vim.v.errmsg == "", vim.v.errmsg)
   local layout = vim.fn.winlayout()
@@ -16,7 +17,14 @@ if arg[1] == "session" then
 end
 if not arg[1] then
   local failures = {}
-  for _, mode in ipairs({ "standalone", "host-first", "client-first" }) do
+  local modes = { "setup-controls" }
+  for _, order in ipairs({ "standalone", "host-first", "client-first" }) do
+    table.insert(modes, order)
+    table.insert(modes, "fallback/" .. order)
+    table.insert(modes, "routes/" .. order)
+    table.insert(modes, "builds/" .. order)
+  end
+  for _, mode in ipairs(modes) do
     local result = vim
       .system({
         vim.v.progpath,
@@ -63,6 +71,8 @@ local function help_topics()
     "devon-icons",
     "devon-layout",
     "devon-widgets",
+    "devon-preview",
+    "devon-confirm-preview",
     "devon-status",
     "devon-health",
     "devon-recipes",
@@ -197,129 +207,10 @@ local function host_setup()
   }
   ui.setup(opts)
   assert(api.nvim_get_hl(0, { name = "DevonAccent", link = true }).link == "Title")
-  ui.setup({ highlights = { DevonAccent = { fg = 0x345678, ctermfg = 4 } } })
-  assert(api.nvim_get_hl(0, { name = "DevonAccent", link = false }).ctermfg == 4)
-  ui.setup({
-    highlights = function(ctx)
-      assert(type(ctx.get("Normal")) == "table")
-      return { DevonAccent = "MoreMsg", DevonMuted = "Normal" }
-    end,
-  })
-  assert(api.nvim_get_hl(0, { name = "DevonAccent", link = true }).link == "MoreMsg")
-  assert(api.nvim_get_hl(0, { name = "DevonMuted", link = true }).link == "WarningMsg")
 end
 api.nvim_set_hl(0, "DevonMuted", { link = "WarningMsg" })
-local mode = arg[1]
-if mode == "host-first" then
-  host_setup()
-end
-local function resize(width, height)
-  vim.o.columns, vim.o.lines = width, height
-  api.nvim_exec_autocmds("VimResized", {})
-end
-resize(120, 40)
-local client = dofile(vim.fn.fnamemodify(script, ":h") .. "/fixture_level1_console.lua")()
-local layout, detail = client.layout, client.layout:pane("detail")
-local sentinel = client.detail.sentinel
-local function check_detail()
-  assert(client.detail.sentinel == sentinel)
-  if detail:is_visible() then
-    assert(vim.api.nvim_buf_get_lines(detail:bufnr(), 0, 1, false)[1] == sentinel)
-  end
-end
-assert(vim.wait(1000, function()
-  return client.table:selection_source().id_at(2) == "42"
-end))
-if mode == "client-first" then
-  host_setup()
-end
-if mode == "standalone" then
-  assert(not ui._setup_called)
-end
-client.exercise()
-if mode ~= "standalone" then
-  assert(progress == 1 and vim.wait(500, function()
-    return redraws > 0
-  end))
-end
-assert(layout:orientation() == "horizontal" and detail:is_visible())
-check_detail()
-for _, size in ipairs({
-  { 70, 55, "vertical" },
-  { 40, 12, "single" },
-  { 60, 20, "single" },
-  { 120, 40, "horizontal" },
-  { 80, 24, "vertical" },
-  { 220, 65, "horizontal" },
-  { 320, 80, "horizontal" },
-}) do
-  local width, height, orientation = unpack(size)
-  resize(width, height)
-  assert(
-    vim.wait(1000, function()
-      return layout:orientation() == orientation
-    end),
-    ("expected %s at %dx%d (got %s)"):format(orientation, width, height, layout:orientation())
-  )
-  check_detail()
-  if orientation == "single" then
-    layout:switch_pane("detail")
-    assert(detail:is_visible() and detail:winid())
-    check_detail()
-    layout:switch_pane("builds")
-    assert(not detail:is_visible() and detail:winid() == nil)
-    check_detail()
-    local config = api.nvim_win_get_config(assert(layout:winid("builds")))
-    assert(config.width > 0 and config.height > 0 and type(config.border) == "table")
-    if width == 60 then
-      assert(
-        vim.wait(1000, function()
-          local footer = api.nvim_win_get_config(layout:winid("builds")).footer
-          return type(footer) == "table" and vim.inspect(footer):find(" cols", 1, true)
-        end),
-        "dropped columns absent from footer"
-      )
-    end
-  elseif width >= 220 then
-    local popup = ui.popup({ width = { ratio = 1, max = 180 }, enter = false })
-    local w = assert(popup:open())
-    local cfg = api.nvim_win_get_config(w)
-    assert(cfg.width == 180 and math.abs(cfg.col - (width - 182) / 2) <= 1)
-    popup:destroy()
-  end
-end
-vim.o.termguicolors = false
-layout:close()
-check_detail()
-assert(layout:open())
-check_detail()
-assert(detail:is_visible())
-local fit = ui.style.popup_opts({ avail_width = 1, avail_height = 1, border = "double" })
-assert(fit.fits and fit.degraded_border and fit.config.border == "none")
-local primary = layout:pane("builds")
-local bufnr = primary:bufnr()
-assert(vim.wait(1000, function()
-  return #api.nvim_buf_get_extmarks(bufnr, -1, { 1, 0 }, { 1, -1 }, { type = "highlight" }) > 0
-end))
-local build = api.nvim_buf_get_lines(bufnr, 1, 2, false)[1]
-local first, last = build:find("[ok]", 1, true)
-assert(first, "16-color build row must carry its status as text")
-local colored = false
-for _, mark in ipairs(api.nvim_buf_get_extmarks(bufnr, -1, { 1, 0 }, { 1, -1 }, { details = true })) do
-  local span = mark[4]
-  if span.hl_group == "DevonOk" and mark[3] <= first - 1 and span.end_col >= last then
-    colored = true
-  end
-end
-assert(colored, "rendered status text must carry the DevonOk highlight")
-local color = api.nvim_get_hl(0, { name = "DevonOk", link = false })
-assert(color.ctermfg or color.ctermbg, "DevonOk must resolve to a terminal color")
-
--- Restore the startup grid before :checkhealth opens a tab and redraws.
-resize(initial_columns, initial_lines)
-vim.cmd("redraw!")
-vim.o.ambiwidth = "double"
-io.stdout:write(mode, " layout matrix + 16-color PASS\n")
+local scenario, mode = arg[1]:match("^([^/]+)/(.+)$")
+mode = mode or arg[1]
 local function expected_health()
   local version, opts = vim.version(), ui.setup_opts
   local samples = { "0.12.0", "0.12.7", "0.13.0" }
@@ -344,8 +235,8 @@ local function expected_health()
     "termguicolors = " .. tostring(vim.o.termguicolors),
     "ambiwidth = " .. vim.inspect(vim.o.ambiwidth),
     "Custom cell width ranges: " .. #vim.fn.getcellwidths(),
-    "api_level = 1",
-    "stable (14): actions, buf, chrome, confirm, guard, health, layout, log, prompt, render, status, table, tree, win",
+    "api_level = " .. console.PUBLIC_LEVEL,
+    console.stable_report(),
     "experimental (2): testing, testing.grid",
     "Host setup called: " .. tostring(mode ~= "standalone"),
     ("border=%s help_key=%s icons=%s"):format(
@@ -354,8 +245,13 @@ local function expected_health()
       vim.inspect(opts.icons)
     ),
     "notify_sink: default",
-    "progress_sink: " .. (mode == "standalone" and "default" or "configured"),
-    "on_status_change: " .. (mode == "standalone" and "default" or "configured"),
+    "progress_sink: "
+      .. (
+        opts.progress_sink == "native" and "native"
+        or opts.progress_sink and "configured"
+        or "default"
+      ),
+    "on_status_change: " .. (opts.on_status_change and "configured" or "default"),
   }
   for _, d in ipairs(ui.theme.diagnostics()) do
     if d.source == "highlights" then
@@ -441,6 +337,203 @@ local function health_report(start, timeout)
   return last.report
 end
 
+local function resize(width, height)
+  vim.o.columns, vim.o.lines = width, height
+  api.nvim_exec_autocmds("VimResized", {})
+end
+resize(120, 40)
+if mode == "setup-controls" then
+  host_setup()
+  ui.setup({ highlights = { DevonAccent = { fg = 0x345678, ctermfg = 4 } } })
+  assert(api.nvim_get_hl(0, { name = "DevonAccent", link = false }).ctermfg == 4)
+  ui.setup({
+    highlights = function(ctx)
+      assert(type(ctx.get("Normal")) == "table")
+      return { DevonAccent = "MoreMsg", DevonMuted = "Normal" }
+    end,
+  })
+  assert(api.nvim_get_hl(0, { name = "DevonAccent", link = true }).link == "MoreMsg")
+  assert(api.nvim_get_hl(0, { name = "DevonMuted", link = true }).link == "WarningMsg")
+  local received = 0
+  ui.setup({
+    progress_sink = function()
+      received = received + 1
+    end,
+  })
+  ui.notify("updated", nil, { key = "controlled:task" })
+  assert(received == 1 and progress == 0)
+  local native = dofile(vim.fn.fnamemodify(script, ":h") .. "/helpers/native_progress.lua")
+  local events, cancellations, notices = {}, 0, 0
+  api.nvim_create_autocmd("Progress", {
+    callback = function(e)
+      table.insert(events, vim.deepcopy(e.data))
+      if
+        e.data.status == "cancel"
+        and not (e.data.data and e.data.data.devon and e.data.data.devon.scope == "display")
+      then
+        cancellations = cancellations + 1
+      end
+    end,
+  })
+  ui.setup({
+    notify_sink = function()
+      notices = notices + 1
+    end,
+  })
+  native.configure("native")
+  ui.notify("build", nil, { key = "host:task", percent = 37 })
+  ui.notify("end", vim.log.levels.WARN, { key = "host:task", done = true })
+  assert(#events == 2 and events[1].id == events[2].id and events[2].status == "cancel")
+  assert(cancellations == 0 and notices == 1 and ui.status_items()[1].status == nil)
+  ui.notify("restart", nil, { key = "host:task", percent = 37 })
+  native.configure(false)
+  assert(#events == 4 and events[3].id ~= events[1].id and events[4].id == events[3].id)
+  assert(cancellations == 0 and notices == 1 and not ui.status_items()[1].done)
+  return
+end
+if scenario then
+  local function legacy()
+    return dofile(vim.fn.fnamemodify(script, ":h") .. "/fixture_level1_console.lua")()
+  end
+  console.run(ui, mode, scenario, legacy, resize)
+  resize(initial_columns, initial_lines)
+  vim.o.ambiwidth = "double"
+  vim.cmd("redraw!")
+  help_topics()
+  health_report()
+  assert(vim.v.errmsg == "", vim.v.errmsg)
+  io.stdout:write(arg[1], " integration + help + health PASS\n")
+  return
+end
+if mode == "host-first" then
+  host_setup()
+end
+local client = dofile(vim.fn.fnamemodify(script, ":h") .. "/fixture_level1_console.lua")()
+local function check_follow_client()
+  assert(ui.has("preview.follow"))
+  local tree = ui.tree.new({ client = "routes" })
+  tree:render({ { id = "route", label = "Route A" } })
+  local form = ui.layout.new({
+    client = "routes",
+    orientation = "horizontal",
+    panes = { { name = "list", widget = tree }, { name = "preview" } },
+  })
+  assert(form:open())
+  local pane = form:pane("preview")
+  local source = tree:selection_source()
+  assert(type(source.snapshot) == "function")
+  local follow = ui.preview.follow
+  follow(source, pane, function(id)
+    return { lines = { id .. " detail" } }
+  end)
+  assert(vim.wait(1000, function()
+    return api.nvim_buf_get_lines(pane:bufnr(), 0, 1, false)[1] == "route detail"
+  end))
+  ui.close_all({ client = "routes" })
+  assert(not form:is_open() and client.layout:is_open())
+end
+local layout, detail = client.layout, client.layout:pane("detail")
+local sentinel = client.detail.sentinel
+local function check_detail()
+  assert(client.detail.sentinel == sentinel)
+  if detail:is_visible() then
+    assert(vim.api.nvim_buf_get_lines(detail:bufnr(), 0, 1, false)[1] == sentinel)
+  end
+end
+assert(vim.wait(1000, function()
+  return client.table:selection_source().id_at(2) == "42"
+end))
+if mode == "client-first" then
+  host_setup()
+end
+if mode == "standalone" then
+  assert(not ui._setup_called)
+end
+check_follow_client()
+client.exercise()
+if mode ~= "standalone" then
+  assert(progress == 1 and vim.wait(500, function()
+    return redraws > 0
+  end))
+end
+assert(layout:orientation() == "horizontal" and detail:is_visible())
+check_detail()
+for _, size in ipairs({
+  { 70, 55, "vertical" },
+  { 40, 12, "single" },
+  { 60, 20, "single" },
+  { 120, 40, "horizontal" },
+  { 80, 24, "vertical" },
+  { 220, 65, "horizontal" },
+  { 320, 80, "horizontal" },
+}) do
+  local width, height, orientation = unpack(size)
+  resize(width, height)
+  assert(
+    vim.wait(1000, function()
+      return layout:orientation() == orientation
+    end),
+    ("expected %s at %dx%d (got %s)"):format(orientation, width, height, layout:orientation())
+  )
+  check_detail()
+  if orientation == "single" then
+    layout:switch_pane("detail")
+    assert(detail:is_visible() and detail:winid())
+    check_detail()
+    layout:switch_pane("builds")
+    assert(not detail:is_visible() and detail:winid() == nil)
+    check_detail()
+    local config = api.nvim_win_get_config(assert(layout:winid("builds")))
+    assert(config.width > 0 and config.height > 0 and type(config.border) == "table")
+    if width == 60 then
+      assert(
+        vim.wait(1000, function()
+          local footer = api.nvim_win_get_config(layout:winid("builds")).footer
+          return type(footer) == "table" and vim.inspect(footer):find(" cols", 1, true)
+        end),
+        "dropped columns absent from footer"
+      )
+    end
+  elseif width >= 220 then
+    local popup = ui.popup({ width = { ratio = 1, max = 180 }, enter = false })
+    local w = assert(popup:open())
+    local cfg = api.nvim_win_get_config(w)
+    assert(cfg.width == 180 and math.abs(cfg.col - (width - 182) / 2) <= 1)
+    popup:destroy()
+  end
+end
+vim.o.termguicolors = false
+layout:close()
+check_detail()
+assert(layout:open())
+check_detail()
+assert(detail:is_visible())
+local fit = ui.style.popup_opts({ avail_width = 1, avail_height = 1, border = "double" })
+assert(fit.fits and fit.degraded_border and fit.config.border == "none")
+local primary = layout:pane("builds")
+local bufnr = primary:bufnr()
+assert(vim.wait(1000, function()
+  return #api.nvim_buf_get_extmarks(bufnr, -1, { 1, 0 }, { 1, -1 }, { type = "highlight" }) > 0
+end))
+local build = api.nvim_buf_get_lines(bufnr, 1, 2, false)[1]
+local first, last = build:find("[ok]", 1, true)
+assert(first, "16-color build row must carry its status as text")
+local colored = false
+for _, mark in ipairs(api.nvim_buf_get_extmarks(bufnr, -1, { 1, 0 }, { 1, -1 }, { details = true })) do
+  local span = mark[4]
+  if span.hl_group == "DevonOk" and mark[3] <= first - 1 and span.end_col >= last then
+    colored = true
+  end
+end
+assert(colored, "rendered status text must carry the DevonOk highlight")
+local color = api.nvim_get_hl(0, { name = "DevonOk", link = false })
+assert(color.ctermfg or color.ctermbg, "DevonOk must resolve to a terminal color")
+
+-- Restore the startup grid before :checkhealth opens a tab and redraws.
+resize(initial_columns, initial_lines)
+vim.cmd("redraw!")
+vim.o.ambiwidth = "double"
+io.stdout:write(mode, " layout matrix + 16-color PASS\n")
 -- Exercise the same reader with an already owned report buffer. These cases
 -- must not wipe the old report or whatever replaces it in the target window.
 local function check_report_reader(sample)
@@ -539,11 +632,9 @@ if mode == "standalone" then
   check_icon_warnings(false, false)
 end
 for _, preset in ipairs({ "unicode", "nerd" }) do
-  -- Standalone clients select icons per instance. Host clients inherit setup.
-  if mode ~= "standalone" then
-    ui.setup({ icons = preset })
-  end
-  local tree = ui.tree.new({ icons = mode == "standalone" and preset or nil })
+  -- Inherit the host's unicode default, then override it for one instance.
+  local override = mode == "standalone" or preset == "nerd"
+  local tree = ui.tree.new({ icons = override and preset or nil })
   primary:mount(tree)
   tree:render({
     {
@@ -572,7 +663,7 @@ for _, preset in ipairs({ "unicode", "nerd" }) do
       "expanded branch must display the Nerd icon"
     )
   end
-  check_icon_warnings(preset == "unicode", preset == "nerd")
+  check_icon_warnings(mode ~= "standalone" or preset == "unicode", preset == "nerd")
   primary:mount(client.table)
   tree:destroy()
 end
@@ -1247,6 +1338,6 @@ if mode == "standalone" then
   io.stdout:write("attached draft isolation + raw writer handoff PASS\n")
   help_topics()
   session_cleanup()
-  io.stdout:write("11 help topics + isolated session reload PASS\n")
+  io.stdout:write("13 help topics + isolated session reload PASS\n")
 end
 assert(vim.v.errmsg == "", vim.v.errmsg)

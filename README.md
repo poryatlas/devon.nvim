@@ -10,13 +10,13 @@
   <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
 </p>
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. This branch implements `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` release tag is pending.
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. This branch contains the unreleased `v0.2.0` candidate (`api_level = 2`) and supports `v0.1.0` Base UI clients (`api_level = 1`). The `v0.1.0` tag is pending separately.
 
 <a name="readme-design"></a>
 
 ## Project Design
 
-1. **Small, zero-dependency native kernel.** Built clean-room on **Neovim >= 0.12.0** with zero third-party runtime dependencies, no top-level `plugin/` directory, and a hard **<= 20 public modules** cap at `v1.0.0`. `require("devon")`, `devon.has()`, `devon.require()`, the pure formatters `text.compile` and `text.fit`, and the status getters have zero side effects. The 21 `default = true` `Devon*` highlight groups (cap 24) and a single `ColorScheme` augroup initialize lazily on the first highlight-applying operation (or `setup()`).
+1. **Small, zero-dependency native kernel.** Built clean-room on **Neovim >= 0.12.0** with zero third-party runtime dependencies, no top-level `plugin/` directory, and a hard **<= 20 public modules** cap at `v1.0.0`. `require("devon")`, `devon.has()`, `devon.require()`, the pure formatters `text.compile`, `text.fit` and `kv.format`, and the status getters have zero side effects. The 21 `default = true` `Devon*` highlight groups (cap 24) and a single `ColorScheme` augroup initialize lazily on the first highlight-applying operation (or `setup()`).
 2. **Visual craft, multi-resolution fit, and SSH isolation.** Works completely with `mouse = ""` and zero idle redraws. Supports styled titles (`DevonTitle`), three highlight customization forms, `"ascii"` / `"unicode"` / opt-in Nerd Font v3 `"nerd"` icon presets (with runtime `strdisplaywidth()` + `ambiwidth` handling), clamped `DevonSize` sizing across `40×12` to `320×80` terminals, fit-driven `horizontal -> vertical -> single` orientation with hysteresis, L0–L5 chrome degradation + focus cues, and real-text incremental patching (`render`). Respects `vim.o.winborder` read-only, never overrides `vim.ui.input` / `vim.ui.select` / `vim.notify`, never binds `<leader>` or shadows `?` (default display-pane help key `g?`, actions default `nowait = false`), and rejects animations, backdrop windows, `winblend`, scrollbar floats, and per-redraw Lua callbacks.
 3. **Versioned singleton for hosts and standalone clients.** Editor hosts (such as `poryatlas/azalea.nvim`) verify capabilities via `devon.require(...)` and call `devon.setup(...)` once. Standalone tool clients (such as `poryatlas/Hoopa`'s `hoopa-ring.nvim`) declare `poryatlas/devon.nvim` as a dependency (never vendored), customize per-instance appearance via `DevonStyle`, never call `setup()`, and run identically standalone or inside a configured host.
 
@@ -24,7 +24,7 @@
 
 ## Host and Standalone Integration
 
-Editor host (check capabilities, then configure once):
+An editor host checks capabilities and configures Devon once.
 
 ```lua
 local devon = require("devon")
@@ -34,12 +34,15 @@ if devon.require({ api = 1, features = { "status" } }) then
     help_key = "g?",
     icons = vim.g.have_nerd_font and "nerd" or "unicode", -- or "ascii" (default) / partial override table
     highlights = { DevonAccent = "Special" },
+    progress_sink = devon.has("status.native_progress") and "native" or nil,
     on_status_change = function() vim.cmd.redrawstatus() end,
   })
 end
 ```
 
-Standalone tool client (zero host coupling, never calls `setup()`):
+Hosts can opt into native progress or provide a function. Omitting `progress_sink` preserves the receiver. Level 2 accepts `false` to disable it. A native event with `data.devon.scope = "display"` only withdraws the display. Hosts must never cancel work in response to that marker.
+
+Standalone clients query capabilities without calling `setup()`.
 
 ```lua
 local devon = require("devon")
@@ -90,19 +93,19 @@ See [visual polish, theming, and icons](docs/PRD.md#visual-appearance) and [Laye
 
 ## Neovim Support and Verification
 
-### Unreleased compatibility and migration
+### Supported versions and migration
 
 **This revision requires Neovim >= 0.12.0**. Stage B targets `0.12.x` and `0.13.x`. The [verification matrix](docs/PRD.md#verification) covers `0.12.0`, `0.12.7` and `0.13.0`, each with ordinary attached input and `ui2` with `cmdheight = 0`. Version `0.12.6` stays in range outside the fixed sample set. Buffer-local autocmds still use `buffer`.
 
 **On `0.11`**, pin [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) from the [stage A acceptance record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) or upgrade to a target release at or above `0.12.0` before using B. A covers `0.11.x` and `0.12.x`. The tip of `main` may no longer run on older versions.
 
-Run `:checkhealth devon` for the installed revision’s requirements. To check formal support, find B’s pull request by the full merge commit on `main`. Support moves to B only when an authorized maintainer publishes that commit’s [passing record](specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) in the discussion. The accepted A commit remains the reference until then, including after a merge, failed checks, missing evidence or a revision mismatch. [Base UI results](docs/ROADMAP.md#v010-exit-criteria) cover an earlier revision.
+Run `:checkhealth devon` for the installed revision’s requirements. The [stage B record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) establishes the current support policy. Both the [Base UI results](docs/ROADMAP.md#v010-exit-criteria) and stage B results apply to their respective commits. Use the [004 matrix](specs/004-v02-preview-telemetry/quickstart.md#matrix) to verify this candidate separately.
 
-**Client compatibility.** API level 1 keeps all 14 stable capabilities and the two experimental keys `testing` and `testing.grid`. Check individual features with `devon.has()`. Preview, zoom, and lazy tree expansion are planned for level 2.
+**Client compatibility.** Level 2 retains all 14 stable level 1 keys and adds 10, for a total of 24. The experimental keys remain `testing` and `testing.grid`. Check what you need with `devon.require({ api = 2, features = { "preview.follow", "kv" } })`. Keep your existing detail view if following is unavailable. Disable actions that require a preview when `confirm.preview` is missing. Removal of any stable feature requires at least one full API level of notice.
 
 **Closing a layout.** Display panes default to `q` for close and `g?` for help. Borrowed code panes leave both keys to the editor by default. To restore the previous close binding, set `close_keys = { "q" }` on the layout. This takes over the native `q` prefix, including macro recording, in the matching pane. Set `close_keys = false` or `close_keys = {}` to disable close bindings throughout the layout. Set `help_key = "g?"` or `help_key = false` on an individual pane. Native `?` search remains available.
 
-**Progress and sessions.** Use distinct process-wide keys such as `alpha:build` and `beta:build`. Reusing a key replaces the previous task even if `source` differs. Level 1 preserves independent snapshots in most-recent-first order and expires terminal state only for the matching key and generation. Return `devon.status()` directly from a statusline expression. When building a format string, use `devon.status({ escape_statusline = true })` once so `50%` displays correctly. Before saving a session, the host calls `devon.close_all({ client = "alpha" })` on the main loop for each client to clean up. Handle any failure before saving. Progress survives window cleanup within the process.
+**Progress and sessions.** Use distinct process-wide keys such as `alpha:build` and `beta:build`. Reusing a key replaces the previous task even if `source` differs. Devon preserves independent snapshots in most-recent-first order and expires terminal state only for the matching key and generation. Return `devon.status()` directly from a statusline expression. When building a format string, use `devon.status({ escape_statusline = true })` once so `50%` displays correctly. Before saving a session, the host calls `devon.close_all({ client = "alpha" })` on the main loop for each client to clean up. Handle any failure before saving. Progress survives window cleanup within the process.
 
 **Prompt drafts.** A prompt destroys its temporary buffer on close. Devon rejects attempts to bind another window to that buffer. Save the text in `on_change` or `done` if you need it later.
 
@@ -110,14 +113,14 @@ Run `:checkhealth devon` for the installed revision’s requirements. To check f
 
 ## Layered Architecture
 
-The `v0.1.0` kernel has **18 core modules**, alongside type-only `types.lua` and experimental `testing.lua`. The planned `v0.2.0` addition of `preview.lua` brings the core count to 19, within the **<= 20 public module cap at `v1.0.0`**. The entry point exposes `devon.popup`, `devon.split`, and `devon.help` as façades.
+The `v0.2.0` candidate includes `preview.lua` among **19 core modules**, plus type-only `types.lua` and experimental `testing.lua`. The public module cap at `v1.0.0` is 20. The entry point exposes `devon.popup`, `devon.split`, and `devon.help` as façades.
 
 | Layer | Modules | Focus |
 | --- | --- | --- |
-| **Layer 0 — Core** | `theme`, `style`, `text`, `render`, `buf`, `guard` | 21 `Devon*` tokens (cap 24) + 3 highlight forms + `"ascii"`/`"unicode"`/`"nerd"` presets, `DevonStyle`/`DevonSize` clamps + read-only `winborder` (`zindex < 100`), pure `text.compile`/`text.fit`, incremental `DevonDoc` patcher + O(columns) responsive allocator + `DevonSelectionSource`, 3-way buffer ownership + `yank()`, request/cancel tokens & tick coalescing. |
-| **Layer 1 — Windows** | `win` (`popup`/`split`), `layout`, `chrome`, `actions` (`help`) | Unified `win` engine preserving `winid`s, multi-resolution `float`/`split` layout (`orientation` + `hysteresis` + `DevonWidget` mount), single `chrome` owner (L0–L5 ladder, fit rescue, focus cue, `%l/%L`), decoupled `actions` + multi-column `g?` help. |
-| **Layer 2 — Widgets** | `table`, `tree`, `log`, `prompt`, `confirm` | Stable-ID `table` and `tree` over a shared row engine, responsive table columns, strip-only bounded `log`, paste-safe float or embedded `prompt`, and Cancel-default `confirm`. |
-| **Layer 3 — Host & Feedback** | `init`, `status`, `health`, `testing` (`experimental`) | `setup()`, `api_level = 1`, 14 stable and 2 experimental `features`, `has()`, `require()`, client-scoped `close_all(opts?)`, pure `status()`/`status_items()` + host `progress_sink` hook + `User DevonStatus`, `:checkhealth devon`, experimental headless `testing` / `testing.grid()` helpers. |
+| **Layer 0 — Core** | `theme`, `style`, `text`, `render`, `buf`, `guard` | 21 `Devon*` tokens (cap 24) + 3 highlight forms + `"ascii"`/`"unicode"`/`"nerd"` presets, `DevonStyle`/`DevonSize` clamps + read-only `winborder` (`zindex < 100`), pure `text.compile`/`text.fit`/`kv.format`, incremental `DevonDoc` patcher + O(columns) responsive allocator + `DevonSelectionSource`, 3-way buffer ownership + `yank()`, request/cancel tokens & tick coalescing. |
+| **Layer 1 — Windows** | `win` (`popup`/`split`), `layout`, `chrome`, `actions` (`help`), `preview` | Following previews, zoom, nested layouts, unified `win` engine preserving `winid`s, multi-resolution `float`/`split` layout (`orientation` + `hysteresis` + `DevonWidget` mount), single `chrome` owner (L0–L5 ladder, fit rescue, focus cue, `%l/%L`), decoupled `actions` + multi-column `g?` help. |
+| **Layer 2 — Widgets** | `table`, `tree`, `log`, `prompt`, `confirm` | Tree telemetry and lazy loading, log pause and resume, confirmation previews, stable-ID `table` and `tree` over a shared row engine, responsive table columns, strip-only bounded `log`, paste-safe float or embedded `prompt`, and Cancel-default `confirm`. |
+| **Layer 3 — Host & Feedback** | `init`, `status`, `health`, `testing` (`experimental`) | `setup()`, `api_level = 2`, 24 stable and 2 experimental `features`, `has()`, `require()`, client-scoped `close_all(opts?)`, pure `status()`/`status_items()` + host `progress_sink` hook + `User DevonStatus`, `:checkhealth devon`, experimental headless `testing` / `testing.grid()` helpers. |
 
 See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 
@@ -128,8 +131,8 @@ See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 | Release | Focus |
 | --- | --- |
 | [v0.0.x](docs/ROADMAP.md#v00x) | Pre-release substrate spike (`api_level = 0`): `render`, 3-way ownership, `win`/2-pane `layout`/`DevonWidget`, `chrome`/`actions`, and experimental headless `testing.grid()` validation. |
-| [v0.1.0](docs/ROADMAP.md#v010) | **Implemented on this branch.** Frozen `api_level = 1` core substrate, 21 tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icons, `DevonStyle`/`DevonSize` clamps, L0–L5 chrome + focus cue, 2-pane `orientation`, core widgets (`table`, `tree`, `log`, `prompt`, `confirm`), 6-point resolution matrix, and deterministic render-cost and local PTY gates. Release and downstream pinning are pending. |
-| [v0.2.0](docs/ROADMAP.md#v020) | **Planned commitments for `azalea.nvim` and `hoopa-ring.nvim`.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node`/right-aligned columns/indent narrowing/lazy `on_expand`, `kv.format`, `log` pause/resume, `layout:toggle_zoom()`, nested `DevonBox`, and an opt-in, one-way `0.12+` native progress adapter via `progress_sink`. **Candidate Pool (pull-gated).** `tabs`, multi-select, `ctx.col_id`, `sticky_header`, sections, `match`, `select`. |
+| [v0.1.0](docs/ROADMAP.md#v010) | **Merged into main.** Frozen `api_level = 1` core substrate, 21 tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icons, `DevonStyle`/`DevonSize` clamps, L0–L5 chrome + focus cue, 2-pane `orientation`, core widgets (`table`, `tree`, `log`, `prompt`, `confirm`), 6-point resolution matrix, and deterministic render-cost and local PTY gates. Release and downstream pinning are pending. |
+| [v0.2.0](docs/ROADMAP.md#v020) | **Unreleased candidate for `azalea.nvim` and `hoopa-ring.nvim`.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node`/right-aligned columns/indent narrowing/lazy `on_expand`, `kv.format`, `log` pause/resume, `layout:toggle_zoom()`, nested `DevonLayoutBox`, and an opt-in, one-way `0.12+` native progress adapter via `progress_sink`. **Candidate Pool (pull-gated).** `tabs`, multi-select, `ctx.col_id`, `sticky_header`, sections, `match`, `select`. |
 | [Candidate Profile](docs/ROADMAP.md#candidate-profile) | Pull-driven **Review / Approval Profile**: float + embedded `composer`, extmark `decor` + `m'`, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split as recipe). |
 | [v1.0.0](docs/ROADMAP.md#v100) | Stable `v1` contracts, deprecation policy, `<= 20` module cap verified, Linux latency baselines (+ macOS & PTY SSH byte metrics), real `azalea.nvim` pin, and `>= 2` independent consumers. |
 | [Future](docs/ROADMAP.md#future) | Adopt newly stabilized upstream Neovim APIs within explicit [stop lines](docs/ROADMAP.md#stop-lines) and [co-evolution rules](docs/ROADMAP.md#co-evolution). |

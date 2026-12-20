@@ -74,63 +74,12 @@ local function same_grant(live, ns, expected)
     and rawequal(live.writer_token, expected.writer_token)
 end
 
-local function is_continuation(byte)
-  return byte ~= nil and byte >= 0x80 and byte <= 0xBF
-end
+local is_boundary = text._is_boundary
+local valid_utf8 = text._valid_utf8
+local check_highlight = text._check_highlight
 
-local function is_boundary(str, offset)
-  return not is_continuation(str:byte(offset + 1))
-end
-
-local function valid_utf8(str)
-  local i = 1
-  while i <= #str do
-    local a, b, c, d = str:byte(i, i + 3)
-    if a < 0x80 then
-      i = i + 1
-    elseif a >= 0xC2 and a <= 0xDF and is_continuation(b) then
-      i = i + 2
-    elseif
-      a >= 0xE0
-      and a <= 0xEF
-      and is_continuation(b)
-      and is_continuation(c)
-      and not (a == 0xE0 and b < 0xA0 or a == 0xED and b >= 0xA0)
-    then
-      i = i + 3
-    elseif
-      a >= 0xF0
-      and a <= 0xF4
-      and is_continuation(b)
-      and is_continuation(c)
-      and is_continuation(d)
-      and not (a == 0xF0 and b < 0x90 or a == 0xF4 and b > 0x8F)
-    then
-      i = i + 4
-    else
-      return false
-    end
-  end
-  return true
-end
-
-local function check_highlight_name(name)
-  assert(
-    type(name) == "string" and #name <= 200 and name:match("^[A-Za-z0-9_.@-]+$"),
-    "invalid render highlight group name"
-  )
-end
-
-local function check_highlight(hl)
-  if type(hl) == "string" then
-    check_highlight_name(hl)
-    return
-  end
-  assert(vim.islist(hl) and #hl > 0, "span highlight must be a string or a non-empty list")
-  for _, group in ipairs(hl) do
-    check_highlight_name(group)
-  end
-end
+M._check_highlight = check_highlight
+M._valid_utf8 = valid_utf8
 
 local function prepare(doc, opts)
   assert(type(doc) == "table" and vim.islist(doc.lines), "render doc.lines must be a list")
@@ -196,10 +145,7 @@ local function prepare(doc, opts)
       local hl = theme.resolve_hl(span.hl, highlights)
       check_highlight(hl)
       local priority = span.priority
-      assert(
-        priority == nil or (is_integer(priority) and priority >= 0 and priority <= 0xFFFF),
-        "render span priority must be an integer between 0 and 65535"
-      )
+      text._check_priority(priority)
       if first < last then
         applied[#applied + 1] = { first + offset, last + offset, hl = hl, priority = priority }
       end
@@ -217,6 +163,11 @@ local function prepare(doc, opts)
     row_to_id = row_to_id,
     row_meta = row_meta,
   }
+end
+
+-- A composed display must validate the entire document before changing buffers.
+function M._validate_doc(doc)
+  prepare(doc)
 end
 
 local attributes =
@@ -1141,6 +1092,7 @@ end
 ---@field items_by_id table<string, RowInput>
 ---@field parent_by_id table<string, string>
 ---@field expanded_by_id table<string, boolean>
+---@field instances table<string, table> Tree branch identities across accepted datasets.
 ---@field visible_ids table<string, boolean>
 ---@field state_kind DevonStateKind
 ---@field state_msg? string | DevonFragment[]
@@ -1148,6 +1100,8 @@ end
 ---@class RowEngineAdapter
 ---@field kind "table" | "tree"
 ---@field opts? DevonDisplayOpts | DevonTableOpts | DevonTreeOpts
+---@field lazy? boolean
+---@field invalidate_requests? fun(dataset: AcceptedDataset)
 ---@field validate_item? fun(item: RowInput) Raise for invalid widget-specific fields.
 ---@field build_doc fun(dataset: AcceptedDataset, ctx: { width: integer, icons: table<string, string> }): DevonDoc, integer? Return ready lines and the number of hidden columns, if any.
 ---@field raw_chrome? fun(winid: integer, bufnr: integer, owner: table): fun(fragments: DevonFragment[] | nil) Return a binding-scoped setter. Nil fragments withdraw its contribution.
@@ -1161,12 +1115,104 @@ local overlays = {
   error = { "Error", "DevonError" },
 }
 
+function M._validate_columns(columns, kind)
+  kind = kind or "table"
+  assert(vim.islist(columns) and #columns > 0, kind .. " columns must be a non-empty list")
+  local by_id = {}
+  for _, column in ipairs(columns) do
+    assert(type(column) == "table" and type(column.id) == "string", "column id must be a string")
+    assert(not by_id[column.id], "duplicate " .. kind .. " column id: " .. column.id)
+    vim.validate("column title", column.title, "string")
+    assert(valid_utf8(column.title), "invalid column title")
+    for _, key in ipairs({ "width", "min_width", "max_width" }) do
+      local value = column[key]
+      assert(
+        value == nil or (type(value) == "number" and value >= 0 and value % 1 == 0),
+        kind .. " column " .. key .. " must be a nonnegative integer"
+      )
+    end
+    local priority, flex = column.priority, column.flex
+    assert(
+      priority == nil or (type(priority) == "number" and priority % 1 == 0),
+      kind .. " column priority must be an integer"
+    )
+    assert(
+      flex == nil or (type(flex) == "number" and flex >= 0 and flex < math.huge),
+      kind .. " column flex must be a finite nonnegative number"
+    )
+    assert(
+      column.align == nil or column.align == "left" or column.align == "right",
+      kind .. " column align must be left or right"
+    )
+    by_id[column.id] = column
+  end
+  return by_id
+end
+
+local function highlight_stack(base, cell, semantic)
+  local groups = {}
+  for _, hl in ipairs({ base or false, cell or false, semantic or false }) do
+    if type(hl) == "table" then
+      vim.list_extend(groups, hl)
+    elseif hl then
+      groups[#groups + 1] = hl
+    end
+  end
+  if #groups > 1 then
+    return groups
+  end
+  return groups[1]
+end
+
+M._highlight_stack = highlight_stack
+
+function M._validate_cell(cell, kind)
+  if type(cell) ~= "string" then
+    assert(type(cell) == "table" and type(cell.text) == "string", kind .. " cell must contain text")
+    assert(
+      cell.align == nil or cell.align == "left" or cell.align == "right",
+      kind .. " cell align must be left or right"
+    )
+    if cell.hl ~= nil then
+      check_highlight(cell.hl)
+    end
+    cell = cell.text
+  end
+  assert(valid_utf8(cell), "invalid " .. kind .. " cell text")
+end
+
+function M._append_cell(fragments, cell, width, column_align, base, icons, has_next)
+  local align = (type(cell) == "table" and cell.align) or column_align or "left"
+  local hl = type(cell) == "table" and cell.hl or nil
+  local fitted = text.fit(
+    { { type(cell) == "table" and cell.text or cell or "", highlight_stack(base, hl) } },
+    width,
+    {
+      icons = icons,
+      truncate_hl = highlight_stack(base, hl, "DevonDim"),
+    }
+  )
+  local parts = {}
+  for i, fragment in ipairs(fitted) do
+    parts[i] = fragment[1]
+  end
+  local padding = width - text.display_width(table.concat(parts))
+  if padding > 0 and align == "right" then
+    fragments[#fragments + 1] = { string.rep(" ", padding), base }
+  end
+  vim.list_extend(fragments, fitted)
+  if padding > 0 and align ~= "right" and has_next then
+    fragments[#fragments + 1] = { string.rep(" ", padding), base }
+  end
+end
+
 local function empty_dataset()
   return {
     ordered_inputs = {},
     items_by_id = {},
     parent_by_id = {},
     expanded_by_id = {},
+    instances = {},
     visible_ids = {},
     state_kind = "ready",
   }
@@ -1268,10 +1314,22 @@ local function index_items(engine, dataset, inputs, previous, parent)
       if dataset.expanded_by_id[id] == nil then
         dataset.expanded_by_id[id] = item.expanded == true
       end
-      if input.children ~= nil then
+      local prior = engine.dataset
+      local source = prior.items_by_id[id]
+      local continuous = source
+        and prior.parent_by_id[id] == parent
+        and (not parent or prior.instances[parent] == dataset.instances[parent])
+        and source.load_key == item.load_key
+        and (source.has_children == true) == (item.has_children == true)
+      dataset.instances[id] = continuous and prior.instances[id] or {}
+      local children = input.children
+      if engine.adapter.lazy and item.has_children and continuous and children == nil then
+        children = source.children
+      end
+      if children ~= nil then
         local same_children
         item.children, same_children =
-          index_items(engine, dataset, input.children, old and old.children or {}, id)
+          index_items(engine, dataset, children, old and old.children or {}, id)
         unchanged = unchanged and old.children ~= nil and same_children
       else
         unchanged = unchanged and old.children == nil
@@ -1279,6 +1337,14 @@ local function index_items(engine, dataset, inputs, previous, parent)
     end
   end
   return items, unchanged
+end
+
+-- Reading caller tables can reenter even for synchronous replies. Validate
+-- and index once, before choosing the live dataset to merge into.
+function RowEngine:_snapshot_children(id, inputs)
+  local children = empty_dataset()
+  children.ordered_inputs = index_items(self, children, inputs, {}, id)
+  return children
 end
 
 local function index_visible(items, expanded, visible)
@@ -1328,12 +1394,40 @@ function M._observe_target(widget, id, cancel_on_hidden, on_change)
   return target
 end
 
+local function invalidate_selection(self, dataset)
+  self.content_version = self.content_version + 1
+  for _, reader in pairs(self.readers) do
+    local id = reader.id
+    if
+      id and (not dataset.items_by_id[id] or self.dataset.instances[id] ~= dataset.instances[id])
+    then
+      reader.selection = reader.selection + 1
+      reader.id = nil
+    end
+  end
+end
+
 function RowEngine:_accept(dataset)
+  invalidate_selection(self, dataset)
   self.dataset = dataset
   self.input_version = self.input_version + 1
   invalidate_targets(self)
+  if self.adapter.invalidate_requests then
+    self.adapter.invalidate_requests(dataset)
+  end
   self:_request_paint()
-  emit(self.model_listeners)
+  local errors = {}
+  attempt(errors, emit, self.selection_observers, "invalidate")
+  attempt(errors, emit, self.model_listeners)
+  raise_first(errors)
+end
+
+-- Opaque data can be edited in place and resubmitted. Expire snapshots
+-- without renewing the paint recovery budget for identical row inputs.
+function RowEngine:_refresh_payload()
+  invalidate_selection(self, self.dataset)
+  self:_request_paint()
+  emit(self.selection_observers, "invalidate")
 end
 
 function RowEngine:render(inputs)
@@ -1344,6 +1438,11 @@ function RowEngine:render(inputs)
   local unchanged
   dataset.ordered_inputs, unchanged = index_items(self, dataset, inputs, previous.ordered_inputs)
   if unchanged and previous.state_kind == "ready" then
+    for _, item in pairs(previous.items_by_id) do
+      if type(item.data) == "table" then
+        return self:_refresh_payload()
+      end
+    end
     -- An explicit render also lets a live width or icon change take effect.
     self:_request_paint()
     return
@@ -1384,6 +1483,59 @@ function RowEngine:_replace_row(row)
   self:_accept(dataset)
 end
 
+-- Path-copy the edited node and its ancestors. The previous projection may
+-- still expose the old child lists until the next successful paint. A lazy
+-- reply may only add descendants to a node without a current list.
+function RowEngine:_prepare_node(node, children)
+  local prior = self.dataset
+  local current = assert(prior.items_by_id[node.id], "unknown tree node")
+  local replacement = children and vim.tbl_extend("force", {}, current) or snapshot_item(self, node)
+  if children == nil and same_item(replacement, current, true) then
+    return
+  end
+  local dataset = vim.tbl_extend("force", {}, prior)
+  dataset.items_by_id = vim.tbl_extend("force", {}, prior.items_by_id)
+  replacement.children = current.children
+  if children ~= nil then
+    assert(not current.children, "lazy children already present")
+    for _, key in ipairs({ "instances", "expanded_by_id", "parent_by_id", "visible_ids" }) do
+      dataset[key] = vim.tbl_extend("force", {}, prior[key])
+    end
+    -- The branch may have waited under textlock or another branch may have
+    -- settled while parsing. Check conflicts and preferences against prior.
+    for id, item in pairs(children.items_by_id) do
+      assert(not prior.items_by_id[id], "duplicate row or node id: " .. id)
+      dataset.items_by_id[id] = item
+      dataset.instances[id] = children.instances[id]
+      dataset.parent_by_id[id] = children.parent_by_id[id]
+      if dataset.expanded_by_id[id] == nil then
+        dataset.expanded_by_id[id] = children.expanded_by_id[id]
+      end
+    end
+    replacement.children = children.ordered_inputs
+    if dataset.visible_ids[current.id] and dataset.expanded_by_id[current.id] then
+      index_visible(replacement.children, dataset.expanded_by_id, dataset.visible_ids)
+    end
+  end
+  while true do
+    dataset.items_by_id[current.id] = replacement
+    local parent = prior.items_by_id[prior.parent_by_id[current.id]]
+    local siblings = vim.list_extend({}, parent and parent.children or prior.ordered_inputs)
+    for i, item in ipairs(siblings) do
+      if item == current then
+        siblings[i] = replacement
+        break
+      end
+    end
+    if not parent then
+      dataset.ordered_inputs = siblings
+      return dataset
+    end
+    current = parent
+    replacement = vim.tbl_extend("force", {}, parent, { children = siblings })
+  end
+end
+
 -- Tree adapter: pass nil for the active row ID or for a toggle, respectively.
 function RowEngine:_set_expanded(id, expanded)
   assert(not self.destroyed and self.adapter.kind == "tree", "tree row widget required")
@@ -1391,7 +1543,12 @@ function RowEngine:_set_expanded(id, expanded)
   assert(expanded == nil or type(expanded) == "boolean", "node expanded must be boolean")
   id = id or self:current_id()
   local item = self:get(id)
-  if not item or not item.children or #item.children == 0 then
+  if
+    not item
+    or (
+      not (self.adapter.lazy and item.has_children) and (not item.children or #item.children == 0)
+    )
+  then
     return
   end
   local dataset = self.dataset
@@ -1516,6 +1673,133 @@ function RowEngine:_refresh_geometry(tabpage)
   return visible, changed
 end
 
+-- A logical reader survives a collapsed pane, but not an explicit remount.
+-- Do not use input_version here: it also advances for geometry-only changes.
+local function reader_key(p)
+  return p.key._selection_binding or p
+end
+
+local function record_selection(self, p)
+  if not is_visible(p) or self.projection.content ~= self.content_version then
+    return
+  end
+  local key = reader_key(p)
+  local reader = self.readers[key] or { selection = 0 }
+  self.readers[key] = reader
+  local id = self.projection.row_to_id[api.nvim_win_get_cursor(p.winid)[1]]
+  local changed = reader.id ~= id
+  if changed then
+    reader.selection = reader.selection + 1
+  end
+  reader.id, reader.content = id, self.content_version
+  reader.changedtick = self.projection.changedtick
+  return changed
+end
+
+local function cursor_changed(self, p)
+  local changed = record_selection(self, p)
+  local active = api.nvim_get_current_win() == p.winid and p
+  if changed or (active and self.active_reader ~= active) then
+    if active then
+      self.active_reader = active
+    end
+    local errors = {}
+    attempt(errors, emit, self.selection_observers, "invalidate")
+    attempt(errors, emit, self.selection_observers, "read")
+    raise_first(errors)
+  end
+end
+
+local function selection_snapshot(self, winid, prior)
+  if self.destroyed or self.dataset.state_kind ~= "ready" then
+    return
+  end
+  local active, tabpage = api.nvim_get_current_win(), api.nvim_get_current_tabpage()
+  local chosen, previous, single, count = nil, nil, nil, 0
+  for _, p in pairs(self.participants) do
+    if is_visible(p, tabpage) then
+      count, single = count + 1, p
+      if p.winid == (winid or active) then
+        chosen = p
+      end
+    end
+    if prior and reader_key(p) == prior.binding then
+      previous = p
+    end
+  end
+  if not winid and not chosen then
+    -- Moving focus to a detail pane should allow a new subscriber to use
+    -- the last participating reader. Never substitute for an explicit prior.
+    if prior then
+      chosen = previous
+    elseif self.active_reader and is_visible(self.active_reader, tabpage) then
+      chosen = self.active_reader
+    elseif count == 1 then
+      chosen = single
+    end
+  end
+  if not chosen then
+    return
+  end
+  local key = reader_key(chosen)
+  local reader = self.readers[key]
+  if not reader or not reader.id or reader.content ~= self.content_version then
+    return
+  end
+  if chosen.winid then
+    if
+      not is_visible(chosen, api.nvim_get_current_tabpage())
+      or self.projection.content ~= reader.content
+      or self.projection.changedtick ~= api.nvim_buf_get_changedtick(chosen.bufnr)
+      or self:current_id(chosen.winid) ~= reader.id
+    then
+      return
+    end
+  elseif
+    not prior
+    or prior.binding ~= key
+    or prior.id ~= reader.id
+    or prior.content ~= reader.content
+    or prior.bufnr ~= chosen.bufnr
+    or prior.selection ~= reader.selection
+    or not api.nvim_buf_is_loaded(chosen.bufnr)
+    or reader.changedtick ~= api.nvim_buf_get_changedtick(chosen.bufnr)
+  then
+    return
+  end
+  local item = self.dataset.items_by_id[reader.id]
+  if not item then
+    return
+  end
+  return {
+    id = reader.id,
+    item = item.data == nil and item or item.data,
+    binding = key,
+    content = reader.content,
+    selection = reader.selection,
+    generation = self.attachment_generation,
+    winid = chosen.winid,
+    bufnr = chosen.bufnr,
+  }
+end
+
+---@return DevonObservedSource
+function RowEngine:selection_source()
+  local widget = self
+  if not widget.observed_source then
+    widget.observed_source = vim.tbl_extend("force", widget.live_selection, {
+      snapshot = function(winid, prior)
+        return selection_snapshot(widget, winid, prior)
+      end,
+      observe = function(callback)
+        assert(not widget.destroyed, "destroyed selection source")
+        return subscribe(widget.selection_observers, callback)
+      end,
+    })
+  end
+  return widget.observed_source
+end
+
 local function save_view(participant, projection)
   local view = api.nvim_win_call(participant.winid, fn.winsaveview)
   return {
@@ -1626,6 +1910,7 @@ end
 
 function RowEngine:_paint(visible, context, tabpage, retry)
   local attempted = {
+    content = self.content_version,
     input_version = self.input_version,
     attachment_generation = self.attachment_generation,
     token = self.writer_token,
@@ -1633,6 +1918,7 @@ function RowEngine:_paint(visible, context, tabpage, retry)
   }
   if not self:_owns_writer(attempted) then
     self.projection = empty_projection(self.live_selection)
+    emit(self.selection_observers, "invalidate")
     return false
   end
   local dataset, views = self.dataset, {}
@@ -1681,8 +1967,10 @@ function RowEngine:_paint(visible, context, tabpage, retry)
   end)
 
   if not ok or projected == false then
+    local errors = { failed = not ok, first = projected }
     if self.bound_bufnr == attempted.bufnr then
       self.projection = empty_projection(self.live_selection)
+      attempt(errors, emit, self.selection_observers, "invalidate")
     end
     if
       self:_same_inputs(attempted)
@@ -1693,15 +1981,14 @@ function RowEngine:_paint(visible, context, tabpage, retry)
       self.pending_recovery = { paint = attempted, views = views }
       self.coalescer.trigger()
     end
-    if not ok then
-      error(projected, 0)
-    end
+    raise_first(errors)
     return false
   end
   if not projected then
     return false
   end
 
+  projected.content = attempted.content
   self.projection = projected
   -- Adding or removing the hidden-column winbar can move the native topline.
   -- Restore each reader only once its final text area is known.
@@ -1720,6 +2007,12 @@ function RowEngine:_paint(visible, context, tabpage, retry)
     end
   end
   raise_first(errors)
+  for _, p in ipairs(visible) do
+    record_selection(self, p)
+    if p.winid == api.nvim_get_current_win() then
+      self.active_reader = p
+    end
+  end
   return true
 end
 
@@ -1748,11 +2041,8 @@ function RowEngine:select_by_id(id, winid)
   api.nvim_win_set_cursor(winid, { row, col })
   participant.saved_ready_view = nil
   self:_request_cursor()
+  cursor_changed(self, participant)
   return true
-end
-
-function RowEngine:selection_source()
-  return self.live_selection
 end
 
 function RowEngine:on(event, callback)
@@ -1817,8 +2107,13 @@ function RowEngine:_drain()
     end
   end
   if committed or self.cursor_pending then
+    local errors = {}
+    if committed then
+      attempt(errors, emit, self.selection_observers, "read")
+    end
     self.cursor_pending = false
-    self:_deliver_cursor()
+    attempt(errors, self._deliver_cursor, self)
+    raise_first(errors)
   end
 end
 
@@ -1969,6 +2264,7 @@ function RowEngine:_watch(participant)
           self:on_resize(participant.kind == "pane" and participant.key or nil)
         end
         self:_request_cursor()
+        cursor_changed(self, participant)
       end,
     }
   )
@@ -2062,6 +2358,9 @@ function RowEngine:_finish_attach(participant)
   if participant.visible or changed or (#visible > 0 and not self.projection.state_kind) then
     self:_request_paint()
   end
+  if not participant.winid then
+    emit(self.selection_observers, "read")
+  end
 end
 
 local function rollback_claim(self, prior, registered)
@@ -2134,6 +2433,7 @@ function RowEngine:on_resize(ctx)
   if self.destroyed or (ctx and not participant) then
     return
   end
+  local generation = self.attachment_generation
   local rebound = participant and participant.winid ~= ctx.winid
   if rebound then
     stop_watching(participant)
@@ -2144,6 +2444,9 @@ function RowEngine:on_resize(ctx)
   local visible, changed = self:_refresh_geometry()
   if (changed or rebound) and #visible > 0 then
     self:_request_paint()
+  end
+  if generation ~= self.attachment_generation then
+    emit(self.selection_observers, "invalidate")
   end
 end
 
@@ -2174,12 +2477,16 @@ function RowEngine:_dispose(participant, restore_raw)
   participant.disposed = true
   self.participants[participant.key] = nil
   self.attachment_generation = self.attachment_generation + 1
+  if self.active_reader == participant then
+    self.active_reader = nil
+  end
   if participant.kind == "pane" and participant.saved_ready_view and displays(participant) then
     self.ready_views[participant.winid] = participant.saved_ready_view
   end
   stop_watching(participant)
 
   local errors = {}
+  attempt(errors, emit, self.selection_observers, "invalidate")
   if not next(self.participants) then
     self.drain_delivery.cancel()
     if self.tab_autocmd then
@@ -2334,8 +2641,11 @@ function RowEngine:destroy()
     return
   end
   self.destroying, self.destroyed = true, true
-  self.adapter = nil
   self.dataset = empty_dataset()
+  if self.adapter and self.adapter.invalidate_requests then
+    self.adapter.invalidate_requests(self.dataset)
+  end
+  self.adapter = nil
   invalidate_targets(self)
   self.projection = empty_projection(self.live_selection)
   self.cursor_listeners, self.ready_views = {}, {}
@@ -2363,6 +2673,9 @@ function RowEngine:destroy()
     self.registry_id = nil
   end
   if first then
+    local observers = self.selection_observers
+    self.selection_observers = {}
+    attempt(errors, emit, observers, "destroy")
     local listeners = self.model_listeners
     self.model_listeners = {}
     attempt(errors, emit, listeners)
@@ -2404,6 +2717,9 @@ function M._new_row_engine(adapter)
     ready_views = {},
     targets = {},
     model_listeners = {},
+    selection_observers = {},
+    readers = setmetatable({}, { __mode = "k" }),
+    content_version = 0,
     cursor_listeners = {},
     effective_padding = 0,
     input_version = 0,

@@ -175,4 +175,169 @@ function M.fit(fragments, width, opts)
   return fitted
 end
 
+local function is_continuation(byte)
+  return byte ~= nil and byte >= 0x80 and byte <= 0xBF
+end
+
+local function is_boundary(str, offset)
+  return not is_continuation(str:byte(offset + 1))
+end
+
+local function valid_utf8(str)
+  local i = 1
+  while i <= #str do
+    local a, b, c, d = str:byte(i, i + 3)
+    if a < 0x80 then
+      i = i + 1
+    elseif a >= 0xC2 and a <= 0xDF and is_continuation(b) then
+      i = i + 2
+    elseif
+      a >= 0xE0
+      and a <= 0xEF
+      and is_continuation(b)
+      and is_continuation(c)
+      and not (a == 0xE0 and b < 0xA0 or a == 0xED and b >= 0xA0)
+    then
+      i = i + 3
+    elseif
+      a >= 0xF0
+      and a <= 0xF4
+      and is_continuation(b)
+      and is_continuation(c)
+      and is_continuation(d)
+      and not (a == 0xF0 and b < 0x90 or a == 0xF4 and b > 0x8F)
+    then
+      i = i + 4
+    else
+      return false
+    end
+  end
+  return true
+end
+
+local function check_highlight_name(name)
+  assert(
+    type(name) == "string" and #name <= 200 and name:match("^[A-Za-z0-9_.@-]+$"),
+    "invalid render highlight group name"
+  )
+end
+
+local function check_highlight(hl)
+  if type(hl) == "string" then
+    check_highlight_name(hl)
+    return
+  end
+  assert(vim.islist(hl) and #hl > 0, "span highlight must be a string or a non-empty list")
+  for _, group in ipairs(hl) do
+    check_highlight_name(group)
+  end
+end
+
+local function check_priority(priority)
+  assert(
+    priority == nil
+      or (type(priority) == "number" and priority % 1 == 0 and priority >= 0 and priority <= 0xFFFF),
+    "render span priority must be an integer between 0 and 65535"
+  )
+end
+
+M._check_priority = check_priority
+M._check_highlight = check_highlight
+M._valid_utf8 = valid_utf8
+M._is_boundary = is_boundary
+
+local badges = {
+  ["[stale]"] = { "S", "DevonStale" },
+  ["[unknown]"] = { "?", "DevonUnknown" },
+  ["[est]"] = { "E", "DevonEstimated" },
+}
+
+local function kv_line(item, width, indent)
+  vim.validate("summary item", item, "table")
+  vim.validate("summary label", item.label, "string")
+  local body = { item.label, ": " }
+  if type(item.value) == "string" then
+    body[#body + 1] = item.value
+  else
+    assert(vim.islist(item.value), "summary value must be a string or fragment list")
+    vim.list_extend(body, item.value)
+  end
+
+  -- Validate before clipping so even omitted fragments obey DevonDoc boundaries.
+  for _, fragment in ipairs(body) do
+    local value = fragment_text(fragment)
+    assert(type(value) == "string" and valid_utf8(value), "invalid summary text")
+    if type(fragment) == "table" and fragment[2] ~= nil then
+      check_highlight(fragment[2])
+      check_priority(fragment.priority)
+    end
+  end
+  local natural = M.display_width(table.concat(normalize_fragment_parts(body, true)))
+  local badge, remaining = item.badge, width
+  local token
+  if badge ~= nil then
+    vim.validate("summary badge", badge, "table")
+    assert(type(badge.text) == "string" and valid_utf8(badge.text), "invalid summary badge text")
+    local name = M.normalize(badge.text)
+    assert(name:find("%S"), "summary badge must contain visible text")
+    if badge.hl ~= nil then
+      check_highlight(badge.hl)
+    end
+    local builtin = badges[name]
+    local hl = badge.hl or (builtin and builtin[2]) or "DevonInfo"
+    local cells = M.display_width(name)
+    if cells > width then
+      -- A clipped prefix could stand for several different states.
+      if width == 0 then
+        return M.compile({})
+      end
+      return M.compile({ { builtin and builtin[1] or default_truncate, hl } })
+    end
+    token = { name, hl }
+    remaining = width - cells
+    if remaining < 2 then
+      return M.compile({ token })
+    end
+    remaining = remaining - 1
+  end
+
+  -- Sacrifice indentation before clipping a readable body.
+  indent = math.min(indent, math.max(0, remaining - natural))
+  local fragments = natural > remaining and M.fit(body, remaining) or body
+  if indent > 0 then
+    table.insert(fragments, 1, string.rep(" ", indent))
+  end
+  if token then
+    fragments[#fragments + 1] = " "
+    fragments[#fragments + 1] = token
+  end
+  return M.compile(fragments)
+end
+
+---@param items DevonKvItem[]
+---@param opts? {width?: integer, indent?: integer}
+---@return DevonDoc
+function M._format_kv(items, opts)
+  assert(vim.islist(items), "summary items must be a list")
+  vim.validate("summary options", opts, "table", true)
+  opts = opts or {}
+  for _, key in ipairs({ "width", "indent" }) do
+    local value = opts[key]
+    assert(
+      value == nil or (type(value) == "number" and value >= 0 and value % 1 == 0),
+      "summary " .. key .. " must be a nonnegative integer"
+    )
+  end
+  local lines = {}
+  for i, item in ipairs(items) do
+    lines[i] = kv_line(item, opts.width or math.huge, opts.indent or 0)
+    for _, span in ipairs(lines[i].spans) do
+      if type(span.hl) == "table" then
+        span.hl = vim.list_extend({}, span.hl)
+      end
+    end
+  end
+  return { lines = lines }
+end
+
 return M

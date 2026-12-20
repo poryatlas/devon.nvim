@@ -1,12 +1,33 @@
+---@class DevonWindowAPI
+---@overload fun(opts?: DevonWinOpts): DevonWin
+---@field new fun(opts?: DevonWinOpts): DevonWin
+
+---@class DevonHelpAPI
+---@overload fun(specs: DevonActionBindingSpec[], opts?: DevonActionHelpOpts): DevonWin?
+---@field attach fun(bufnr: integer, specs: DevonActionBindingSpec[], opts?: DevonActionAttachOpts): DevonActionsHandle
+
+---@class DevonActionsAPI
+---@field attach fun(bufnr: integer, specs: DevonActionBindingSpec[], opts?: DevonActionAttachOpts): DevonActionsHandle
+---@field open_help fun(specs: DevonActionBindingSpec[], opts?: DevonActionHelpOpts): DevonWin?
+---@field hints fun(specs: DevonActionBindingSpec[], opts?: {max?: integer, icons?: DevonIconsSpec}): DevonFragment[]
+
 ---@class Devon
+---@field layout { new: fun(spec: DevonLayoutSpec): DevonLayout }
+---@field win { new: fun(mode: "float"|"split", opts?: DevonWinOpts): DevonWin, popup: fun(opts?: DevonWinOpts): DevonWin, split: fun(opts?: DevonWinOpts): DevonWin }
+---@field popup DevonWindowAPI
+---@field split DevonWindowAPI
+---@field actions DevonActionsAPI
+---@field help DevonHelpAPI
 ---@field table { new: fun(opts: DevonTableOpts): DevonTable }
 ---@field tree { new: fun(opts?: DevonTreeOpts): DevonTree }
 ---@field log { new: fun(opts?: DevonLogOpts): DevonLog }
 ---@field prompt DevonPromptAPI
 ---@field confirm DevonConfirmAPI
+---@field kv { format: fun(items: DevonKvItem[], opts?: DevonKvOpts): DevonDoc }
+---@field preview { follow: fun(source: DevonObservedSource, pane: DevonPane, render: DevonPreviewRenderer, opts?: DevonFollowOpts): DevonPreviewController }
 ---@field setup_opts DevonSetupOpts
 local M = {
-  api_level = 1,
+  api_level = 2,
   features = {
     stable = {
       render = true,
@@ -23,6 +44,16 @@ local M = {
       confirm = true,
       status = true,
       health = true,
+      ["preview.follow"] = true,
+      ["confirm.preview"] = true,
+      ["tree.update_node"] = true,
+      ["tree.columns"] = true,
+      ["tree.on_expand"] = true,
+      kv = true,
+      ["log.pause"] = true,
+      ["layout.toggle_zoom"] = true,
+      ["layout.root"] = true,
+      ["status.native_progress"] = true,
     },
     experimental = {
       testing = true,
@@ -33,6 +64,7 @@ local M = {
 }
 
 local modules = {
+  preview = true,
   theme = true,
   style = true,
   text = true,
@@ -49,7 +81,6 @@ local setup_keys = {
   "help_key",
   "zindex_base",
   "notify_sink",
-  "progress_sink",
   "on_status_change",
 }
 
@@ -108,7 +139,12 @@ end
 function M.setup(opts)
   assert(opts == nil or type(opts) == "table", "Devon setup options must be a table")
   opts = opts or {}
-  for _, key in ipairs({ "notify_sink", "progress_sink", "on_status_change" }) do
+  local sink = rawget(opts, "progress_sink")
+  assert(
+    sink == nil or sink == false or sink == "native" or type(sink) == "function",
+    "progress_sink must be a function, 'native' or false"
+  )
+  for _, key in ipairs({ "notify_sink", "on_status_change" }) do
     local callback = rawget(opts, key)
     assert(callback == nil or type(callback) == "function", key .. " must be a function")
   end
@@ -124,6 +160,10 @@ function M.setup(opts)
   local theme_opts = { highlights = rawget(opts, "highlights"), icons = rawget(opts, "icons") }
   for key, value in pairs(theme_opts) do
     setup_opts[key] = value
+  end
+  -- Host highlight callbacks can publish progress during setup.
+  if sink ~= nil then
+    require("devon.status")._configure(setup_opts, sink)
   end
   require("devon.theme").apply_setup(theme_opts)
   M._setup_called = true
@@ -177,6 +217,9 @@ local function callable(fields, call)
 end
 
 local facades = {
+  kv = function()
+    return { format = require("devon.text")._format_kv }
+  end,
   win = function()
     local win = require("devon.win")
     return {

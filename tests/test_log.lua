@@ -2269,3 +2269,285 @@ shared_scratch_lifetime()
 pane_and_raw_window_lifecycle()
 raw_log_releases_closed_windows_without_winclosed()
 one_shot_and_late_append()
+
+local new_log = devon.log.new
+local function resumed(log, unread, truncated)
+  expect({ unread = unread, truncated = truncated }, log:resume(), "pause interval")
+end
+
+local function pause_bounds()
+  local function run(opts, before, after, expected, unread, truncated)
+    local log = new_log(opts)
+    log:append(before)
+    log:pause()
+    for _, chunk in ipairs(after) do
+      log:append(chunk)
+      log:pause()
+      local state = log.state
+      assert(
+        state.queued_bytes <= state.max_queue_bytes
+          and #state.parser.partial <= state.max_partial_bytes
+      )
+      assert(#state.ring_lines <= state.max_lines and not log.timer and not log.flush_pending)
+    end
+    resumed(log, unread, truncated)
+    expect_lines(log, expected)
+    resumed(log, 0, false)
+    log:destroy()
+  end
+  for _, endline in ipairs({ "\n", "\r\n" }) do
+    run({ max_partial_bytes = 3 }, "12345", { endline }, { "123" }, 1, true)
+  end
+  run({ max_partial_bytes = 3 }, "12345", { "\r", "xy\n" }, { "xy" }, 1, false)
+  for _, more in ipairs({ "6", "六", "\255" }) do
+    run({ max_partial_bytes = 3 }, "ok\n12345", { more }, { "ok" }, 0, true)
+  end
+  run({ max_partial_bytes = 3 }, "", { "\n12345" }, { "" }, 1, true)
+  run({ max_lines = 2 }, "", { "a\nb\n", "c\n" }, { "b", "c" }, 3, true)
+  run({ max_queue_bytes = 4 }, "", { "a\nb\n", "c\n" }, { "b", "c" }, 3, true)
+  run({ max_queue_bytes = 1 }, "", { "abc\n" }, { "" }, 1, true)
+  run({ max_queue_bytes = 1 }, "", { "\n" }, { "" }, 1, false)
+  run({ max_queue_bytes = 4 }, "", { "中a\n" }, { "中" }, 1, true)
+  run({}, "\27[3", { "1m\228", "\184\173\27[0m\n\n" }, { "中", "" }, 2, false)
+  run(
+    { max_lines = 2, max_queue_bytes = 4, max_partial_bytes = 3 },
+    "",
+    { "a\nb\n", "c\n12345" },
+    { "b", "c" },
+    3,
+    true
+  )
+end
+
+local function pause_queued_ready()
+  local log = new_log({ flush_ms = 0 })
+  local b = log:bufnr()
+  log:append("first\n")
+  expect_lines(log, { "first" })
+  local tick = api.nvim_buf_get_changedtick(b)
+  fast_event(function()
+    log:append("before\n")
+    log:set_state("ready")
+    log:pause()
+    log:append("during\n")
+  end)
+  checkpoint()
+  expect(tick, api.nvim_buf_get_changedtick(b), "pause supersedes queued ready paint")
+  expect(2, log.state.queue_count, "pending pre-pause output stays in the queue")
+  log:set_state("loading")
+  log:set_state("ready")
+  expect({ "first" }, lines(b), "an overlay cannot drain pending output")
+  resumed(log, 1, false)
+  expect_lines(log, { "first", "before", "during" })
+  log:pause()
+  fast_event(function()
+    log:append("next\n")
+    resumed(log, 1, false)
+    log:pause()
+  end)
+  checkpoint()
+  expect({ "first", "before", "during" }, lines(b), "second pause cancels queued resume")
+  log:set_state("ready")
+  expect({ "first", "before", "during" }, lines(b), "ready cannot reveal deferred resume")
+  log:set_state("error", "offline")
+  log:set_state("ready")
+  expect({ "first", "before", "during" }, lines(b), "overlay restores frozen lines")
+  log:mount(api.nvim_get_current_win())
+  checkpoint()
+  expect({ "first", "before", "during" }, lines(b), "mount preserves frozen lines")
+  log:detach()
+  log:mount(api.nvim_get_current_win())
+  checkpoint()
+  expect({ "first", "before", "during" }, lines(b), "remount preserves frozen lines")
+  resumed(log, 0, false)
+  expect_lines(log, { "first", "before", "during", "next" })
+  log:destroy()
+
+  log = new_log({ max_lines = 2, max_queue_bytes = 4, max_partial_bytes = 1, flush_ms = 0 })
+  b = log:bufnr()
+  log:append("1\n2\n")
+  expect_lines(log, { "1", "2" })
+  log:pause()
+  fast_event(function()
+    log:append("a\nb\n")
+    resumed(log, 2, false)
+    log:pause()
+  end)
+  checkpoint()
+  expect(4, log.state.queued_bytes, "paused again before draining the bounded queue")
+  log:append("c\ndd")
+  expect(1, #log.state.parser.partial, "continued ingress respects the partial cap")
+  log:append("\n")
+  expect(4, log.state.queued_bytes, "new records evict the previous pending batch")
+  log:set_state("error", "offline")
+  log:set_state("ready")
+  expect({ "1", "2" }, lines(b), "evictions do not disturb the frozen display")
+  resumed(log, 2, true)
+  expect_lines(log, { "c", "d" })
+  resumed(log, 0, false)
+  log:destroy()
+
+  log = new_log({ flush_ms = 0 })
+  local win = api.nvim_get_current_win()
+  log:mount(win)
+  fast_event(function()
+    vim.schedule(function()
+      log:detach()
+    end)
+    log:append("retained\n")
+    log:set_state("ready")
+  end)
+  checkpoint()
+  log:mount(win)
+  expect_lines(log, { "retained" })
+  log:destroy()
+end
+
+local function pause_readers()
+  local log, independent = new_log({ flush_ms = 0, max_lines = 12 }), new_log({ flush_ms = 0 })
+  local base = {}
+  for i = 1, 10 do
+    base[i] = "row " .. i
+  end
+  local b = log:bufnr()
+  local a, c = window(b, 1), window(b, 7)
+  log:mount(a)
+  log:mount(c)
+  log:append(table.concat(base, "\n") .. "\n")
+  expect_lines(log, base)
+  move(a, 6, 5)
+  move(c, 10, 7)
+  local before_a, before_c, tick = view(a), view(c), api.nvim_buf_get_changedtick(b)
+  log:append("row 11\n")
+  log:pause()
+  log:append("row 12\nrow 13\n")
+  log:pause()
+  independent:append("moving\n")
+  fast_event(function()
+    log:append("row 14\n")
+  end)
+  expect_lines(independent, { "moving" })
+  checkpoint()
+  expect(tick, api.nvim_buf_get_changedtick(b), "stream must not write paused text")
+  expect(before_a, view(a), "reviewer remains still")
+  expect(before_c, view(c), "tail remains still")
+  log:set_state("error", "offline")
+  log:set_state("ready")
+  expect(base, lines(b), "ready restores only frozen lines")
+  log:set_state("error", "offline")
+  resumed(log, 3, false)
+  expect({ "offline" }, lines(b), "resume preserves overlay")
+  log:set_state("ready")
+  local retained = {}
+  for i = 3, 14 do
+    retained[#retained + 1] = "row " .. i
+  end
+  expect_lines(log, retained)
+  expect({ 4, 3, 12 }, { view(a).lnum, view(a).topline, view(c).lnum }, "independent resumed views")
+  resumed(log, 0, false)
+  expect_lines(log, retained)
+  assert(vim.bo[b].undolevels == -1)
+  log:pause()
+  log:set_follow(false)
+  log:append("15\n16\n17\n18\n")
+  resumed(log, 4, false)
+  expect({ 1, 8 }, { view(a).lnum, view(c).lnum }, "evicted reviewer and disabled follow")
+  log:pause()
+  log:append("drop\npartial")
+  log:clear()
+  log:append("new\n")
+  checkpoint()
+  expect({ "" }, lines(b), "clear preserves pause")
+  log:detach()
+  log:mount(a)
+  resumed(log, 1, false)
+  expect_lines(log, { "new" })
+  log:destroy()
+  log:append("late\n")
+  resumed(log, 0, false)
+  assert(log.state.queued_bytes == 0 and not log.timer)
+  independent:destroy()
+  for _, id in ipairs({ a, c }) do
+    if api.nvim_win_is_valid(id) then
+      api.nvim_win_close(id, true)
+    end
+  end
+end
+
+local function pause_lent()
+  local b = caller_buffer({ "caller" })
+  vim.bo[b].undolevels = 100
+  local log = new_log({ bufnr = b, attachment = "lent_display", flush_ms = 10 })
+  local w = window(b, 1)
+  log:mount(w)
+  log:append("pending\n")
+  wait_for(function()
+    return log.timer
+  end, "start flush timer")
+  log:pause()
+  log:append("unread\n")
+  vim.wait(30, function()
+    return false
+  end)
+  expect({ "caller" }, lines(b), "pause cancels armed flush")
+  fast_event(function()
+    resumed(log, 1, false)
+  end)
+  expect_lines(log, { "pending", "unread" })
+  assert(vim.bo[b].undolevels == 100)
+  log:destroy()
+  api.nvim_buf_call(b, function()
+    vim.cmd("silent undo")
+  end)
+  expect({ "caller" }, lines(b), "lent history preserved")
+  api.nvim_win_close(w, true)
+  api.nvim_buf_delete(b, { force = true })
+end
+
+pause_queued_ready()
+pause_bounds()
+pause_readers()
+pause_lent()
+
+-- Each reader owns its chrome slot. The notice survives repeat resume and
+-- remount, then clears on ordinary output, clear or a new pause.
+do
+  local log = new_log({ max_lines = 2, flush_ms = 0 })
+  local b = log:bufnr()
+  local function reader()
+    local ctx = { bufnr = b, attachment = "owned_display" }
+    ctx._set_right_chrome = function(fragments)
+      assert(not vim.in_fast_event())
+      ctx.notice = fragments
+    end
+    log:attach(ctx)
+    return ctx
+  end
+  local left, right = reader(), reader()
+  for _, action in ipairs({ "flush", "clear", "pause" }) do
+    log:pause()
+    log:append("one\ntwo\nthree\n")
+    resumed(log, 3, true)
+    resumed(log, 0, false)
+    local expected = { { "3 unread", "DevonInfo" }, { " truncated", "DevonWarn" } }
+    expect(expected, left.notice, "left notice")
+    expect(expected, right.notice, "right notice")
+    log:detach(right)
+    assert(right.notice == nil)
+    right = reader()
+    expect(expected, right.notice, "reattached notice")
+    if action == "flush" then
+      log:append("four\n")
+      expect_lines(log, { "three", "four" })
+    elseif action == "clear" then
+      log:clear()
+    else
+      log:pause()
+    end
+    assert(left.notice == nil and right.notice == nil)
+  end
+  log:append("pending\n")
+  log:destroy()
+  checkpoint()
+  assert(left.notice == nil and right.notice == nil)
+end

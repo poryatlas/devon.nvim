@@ -1,3 +1,4 @@
+local console = dofile(vim.fn.fnamemodify(arg[0], ":p:h") .. "/fixture_level2_console.lua")
 local api, fn = vim.api, vim.fn
 local cases = {}
 
@@ -132,7 +133,7 @@ function cases.pure_entrypoint()
   local devon = require("devon")
   expect(before, editor_state(), "require must be pure")
   assert_loaded_modules("require")
-  expect(1, devon.api_level, "entrypoint API level")
+  expect(console.PUBLIC_LEVEL, devon.api_level, "entrypoint API level")
   expect(true, devon.require({ api = 1, features = { "prompt", "status" } }), "base UI API")
   expect("function", type(devon.has), "has export")
   expect("function", type(devon.yank), "yank export")
@@ -153,7 +154,7 @@ function cases.pure_entrypoint()
   })
   for _, sample in ipairs({
     { false, "table" },
-    { { api = 2 }, "API level" },
+    { { api = console.PUBLIC_LEVEL + 1 }, "API level" },
     { { api = false }, "integer" },
     { { api = 0.5 }, "integer" },
     { { features = { "__missing__" } }, "unavailable" },
@@ -1220,6 +1221,118 @@ function cases.split_preflight_equalalways()
   local nested = api.nvim_open_win(0, false, { win = narrow, split = "below", height = 7 })
   check_redistribution(nested)
   expect(owner, api.nvim_get_current_win(), "background splits preserve focus")
+end
+
+function cases.capability_controls()
+  local ui = require("devon")
+  local before = editor_state()
+  local features = vim.deepcopy(ui.features)
+  console.check_queries(ui, console.PUBLIC_LEVEL)
+  for _, level in ipairs({ 1, 2 }) do
+    console.check_queries(console.control(level), level)
+  end
+  for _, missing in ipairs(console.additions) do
+    local control = console.control(2, missing)
+    local ok, why = control.require({ api = 2, features = console.additions })
+    assert(not ok and why:find(missing, 1, true) and not control.has(missing))
+  end
+  expect(features, ui.features, "controls never alter the live capability table")
+  expect(before, editor_state(), "queries leave editor intact")
+  assert_loaded_modules("isolated capability controls")
+end
+
+function cases.public_surface()
+  local ui = require("devon")
+  console.check_queries(ui, console.PUBLIC_LEVEL)
+  assert(type(ui.preview.follow) == "function" and type(ui.kv.format) == "function")
+  local tree = ui.tree.new()
+  local rows = ui.table.new({ columns = { { id = "a", title = "A" } } })
+  assert(tree.update_node)
+  for _, widget in ipairs({ tree, rows }) do
+    local source = widget:selection_source()
+    assert(source.id_at and source.item_at and source.observe and source.snapshot)
+    local off = source.observe(function() end)
+    off()
+    off()
+    widget:destroy()
+  end
+  local log = ui.log.new()
+  assert(log.pause and log.resume)
+  log:destroy()
+  local layout = ui.layout.new({ panes = { { name = "a" }, { name = "b" }, { name = "c" } } })
+  assert(layout.toggle_zoom)
+  layout:destroy()
+  assert(not pcall(ui.layout.new, { root = false }))
+  for _, sink in ipairs({ "native", false }) do
+    ui.setup({ progress_sink = sink })
+  end
+  assert(not pcall(ui.setup, { progress_sink = "invalid" }))
+end
+
+function cases.kv_purity()
+  local ui = require("devon")
+  local text = require("devon.text")
+  local format = ui.kv.format
+  local items = {
+    {
+      label = "额度",
+      value = { { "8/10", { "DevonOk", "DevonAccent" } } },
+      badge = {
+        text = "[est]",
+      },
+    },
+  }
+  local opts = { indent = 2, width = 17 }
+  local inputs = vim.deepcopy({ items, opts })
+  local function state()
+    local handles = {}
+    vim.uv.walk(function(handle)
+      handles[handle] = true
+    end)
+    return {
+      editor = editor_state(),
+      handles = handles,
+      windows = api.nvim_list_wins(),
+      buffers = api.nvim_list_bufs(),
+      current = api.nvim_get_current_win(),
+      tick = api.nvim_buf_get_changedtick(0),
+      cellwidths = fn.getcellwidths(),
+      ambiwidth = vim.o.ambiwidth,
+      timers = fn.timer_info(),
+      autocmds = api.nvim_get_autocmds({}),
+    }
+  end
+  local before = state()
+  assert_loaded_modules("before kv", text)
+  local intercepted = {}
+  for target, names in pairs({
+    [vim.uv] = { "new_timer", "fs_open", "spawn", "new_tcp" },
+    [io] = { "open", "popen", "write" },
+    [vim] = { "system", "defer_fn", "schedule" },
+    [fn] = { "readfile", "writefile", "timer_start", "system" },
+    [api] = { "nvim_win_get_width", "nvim_set_hl", "nvim_create_autocmd", "nvim_set_option_value" },
+  }) do
+    for _, name in ipairs(names) do
+      intercepted[#intercepted + 1] = { target, name, target[name] }
+      target[name] = function()
+        error("unexpected formatter call " .. name)
+      end
+    end
+  end
+  local ok, err = xpcall(function()
+    local first = format(items, opts)
+    for _ = 1, 8 do
+      expect(first, format(items, opts), "repeatable summary")
+    end
+    format(items)
+  end, debug.traceback)
+  for _, entry in ipairs(intercepted) do
+    entry[1][entry[2]] = entry[3]
+  end
+  assert(ok, err)
+  expect(inputs, { items, opts }, "formatter inputs")
+  expect(before, state(), "formatter editor state")
+  assert_loaded_modules("after kv", text)
 end
 
 if arg[1] then

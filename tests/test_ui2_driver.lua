@@ -1,6 +1,12 @@
 local attached =
   dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/attached_ui.lua")
 
+local review =
+  dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/review_attached.lua")
+
+local zoom =
+  dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/zoom_attached.lua")
+
 -- Exercise the shared transport without enabling ui2.
 if arg[1] == "plain" then
   local ok, err = pcall(attached.run, function(ui)
@@ -33,6 +39,11 @@ if arg[1] == "plain" then
     end)
     assert(not ui.exec('return package.loaded["vim._core.ui2"] ~= nil'))
   end, { marker = "devon_plain_surface" })
+  dofile(vim.fs.dirname(vim.fn.fnamemodify(arg[0], ":p")) .. "/helpers/native_progress.lua").run(
+    attached
+  )
+  review(attached, false)
+  attached.run(zoom)
   print("PASS plain attached UI")
   return
 end
@@ -721,7 +732,9 @@ local function run(ui)
   check_passive_rows("pane")
   check_embedded_pane_loss()
   check_embedded_native_close()
+  zoom(ui)
 end
 
+review(attached, true)
 local version, flushes = attached.run(run, { marker = marker })
 print(("PASS ui2 + cmdheight=0 (Neovim %s, %d redraw flushes)"):format(version, flushes))

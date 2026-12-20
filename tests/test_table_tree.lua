@@ -138,6 +138,19 @@ local function footer_text(winid)
   return table.concat(parts)
 end
 
+dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/follow.lua")(cases, "selection")
+
+function cases.table_rejects_invalid_cell_before_acceptance()
+  local widget = small_table()
+  widget:render({ row("valid", "unchanged") })
+  for _, cell in ipairs({ string.char(255), { text = "bad", hl = "bad name" } }) do
+    assert(not pcall(widget.update_cell, widget, "valid", "label", cell))
+    assert(not pcall(widget.render, widget, { row("valid", cell) }))
+    expect("unchanged", widget:get("valid").cells.label, "invalid cell cannot replace model")
+  end
+  widget:destroy()
+end
+
 function cases.table_edits_preserve_unrelated_lines_and_marks()
   local widget = table_widget.new({
     columns = {
@@ -2312,6 +2325,18 @@ local function record_result(failures, name, result)
     )
   end
 end
+
+dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/telemetry.lua")(
+  cases,
+  expect,
+  drain,
+  lines,
+  window,
+  view,
+  offset,
+  marks,
+  with_apply
+)
 
 function cases.child_exit_status()
   local failures = {}

@@ -1369,6 +1369,60 @@ function cases.row_engine_marks_every_active_target_before_reentrant_notificatio
   expect(nil, next(engine.targets), "no retained target IDs after destruction")
 end
 
+function cases.row_engine_observer_error_preserves_cursor()
+  local engine = table_engine()
+  engine:mount(0)
+  engine:render({ fixture_row("a", "initial"), fixture_row("b", "second") })
+  local source = engine:selection_source()
+  local events, cursors = {}, {}
+  engine:on("cursor", function(id)
+    cursors[#cursors + 1] = id or "header"
+  end)
+  local off = source.observe(function(event)
+    error(event, 0)
+  end)
+  source.observe(function(event)
+    events[#events + 1] = event
+  end)
+  local ok, err = pcall(engine.coalescer.flush)
+  assert(not ok and err == "read", tostring(err))
+  expect({ "header" }, cursors, "commit cursor delivered despite read observer")
+  ok, err = pcall(engine.select_by_id, engine, "b")
+  assert(not ok and err == "invalidate", tostring(err))
+  off()
+  drain_row_engine(engine)
+  expect({ "read", "invalidate", "read" }, events, "read still follows invalidation")
+  expect({ "header", "b" }, cursors, "cursor survives invalidation error")
+  engine:destroy()
+end
+
+function cases.row_engine_observer_error_preserves_recovery()
+  local engine = table_engine()
+  engine:mount(0)
+  engine:render({ fixture_row("old", "initial") })
+  drain_row_engine(engine)
+  local source = engine:selection_source()
+  engine:render({ fixture_row("new", "replacement") })
+  local off = source.observe(function(event)
+    if event == "invalidate" then
+      error("observer error")
+    end
+  end)
+  with_replacement(render, "_apply_internal", function()
+    return function()
+      error("write failure", 0)
+    end
+  end, function()
+    local ok, err = pcall(engine.coalescer.flush)
+    assert(not ok and err == "write failure", tostring(err))
+    assert(engine.pending_recovery)
+  end)
+  off()
+  drain_row_engine(engine)
+  expect("new", source.id_at(2), "one recovery despite observer error")
+  engine:destroy()
+end
+
 function cases.row_engine_single_recovery_after_intervening_write()
   local bufnr = caller_buffer()
   local winid = api.nvim_get_current_win()
@@ -1903,6 +1957,144 @@ function cases.schedule_from_a_real_fast_event()
     pcall(handle.close, handle)
   end
   assert(ok, err)
+end
+
+function cases.delivery_probe()
+  local probe = dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/display_lifecycle.lua").probe()
+  local b = api.nvim_create_buf(false, true)
+  local start = probe.snapshot(b)
+  local order = {}
+  for _, id in ipairs({ "a", "b" }) do
+    probe.request(id, {}, function()
+      table.insert(order, id)
+      api.nvim_buf_set_lines(b, 0, -1, false, { id })
+    end)
+  end
+  probe.capture(function()
+    for _, i in ipairs({ 2, 1, 1 }) do
+      probe.requests[i].reply()
+    end
+  end)
+  expect({ "b", "a", "a" }, order, "out-of-order and duplicate replies")
+  expect(3, #probe.writes, "all writes recorded")
+  local token = buf.attach(b, "lent_display", { ns = api.nvim_create_namespace("probe") })
+  assert(rawequal(token, probe.snapshot(b).writer))
+  buf.detach(b, {})
+  assert(rawequal(token, probe.snapshot(b).writer))
+  buf.detach(b, token)
+  expect(start, probe.snapshot(b), "resource baseline restored")
+  api.nvim_buf_delete(b, { force = true })
+end
+
+function cases.kv_rejects_invalid_document_inputs()
+  local bad = string.char(255)
+  for _, item in ipairs({
+    { label = bad, value = "ok" },
+    { label = "x", value = bad },
+    { label = "x", value = { { "a", "bad name" } } },
+    { label = "x", value = { { "a", false } } },
+    { label = "x", value = { { "a", "DevonOk", priority = 65536 } } },
+    { label = "x", value = { { string.char(195), "DevonOk" }, { string.char(169), "DevonInfo" } } },
+    { label = "x", value = "ok", badge = { text = bad } },
+    { label = "x", value = "ok", badge = { text = "[ok]", hl = "bad name" } },
+  }) do
+    for _, width in ipairs({ 0, 1, 50 }) do
+      assert(not pcall(devon.kv.format, { item }, { width = width }), vim.inspect(item))
+    end
+  end
+end
+
+function cases.kv_preserves_highlight_snapshots()
+  local groups = { "DevonInfo", "DevonOk" }
+  local items = {
+    {
+      label = "rate",
+      value = { { "0", groups } },
+      badge = { text = "[ok]", hl = groups },
+    },
+  }
+  local natural = devon.kv.format(items).lines[1]
+  local clipped = devon.kv.format(items, { width = 1 }).lines[1]
+  groups[1] = "DevonError"
+  for _, span in ipairs({ natural.spans[1], natural.spans[2], clipped.spans[1] }) do
+    expect({ "DevonInfo", "DevonOk" }, span.hl, "document owns its highlight lists")
+  end
+end
+
+function cases.kv_widths()
+  local format = devon.kv.format
+  expect({ lines = {} }, format({}), "empty summary")
+  local badge_cases = {
+    { "[stale]", "S", "DevonStale" },
+    { "[unknown]", "?", "DevonUnknown" },
+    { "[est]", "E", "DevonEstimated" },
+    { "[ok]", ">", "DevonInfo" },
+    { "[down]", ">", "DevonError", "DevonError" },
+  }
+  for _, ambi in ipairs({ "single", "double" }) do
+    vim.o.ambiwidth = ambi
+    for _, case in ipairs(badge_cases) do
+      local name, short, hl, override = unpack(case)
+      local item = { { label = "额度", value = "8/10", badge = { text = name, hl = override } } }
+      expect({ lines = { { text = "", spans = {} } } }, format(item, { width = 0 }), "zero width")
+      for width = 1, #name do
+        local token = width == #name and name or short
+        expect(
+          one_line(token, hl),
+          format(item, { width = width, indent = 200 }),
+          "badge only " .. name
+        )
+      end
+      local line = format(item, { indent = 2 }).lines[1]
+      local prefix = "  额度: 8/10 "
+      expect(prefix .. name, line.text, "natural summary")
+      expect({ { #prefix, #line.text, hl = hl } }, line.spans, "semantic badge")
+    end
+    local data = {
+      {
+        label = "界\t·",
+        value = { { "e", "DevonInfo" }, { "́值", "DevonOk" }, "\r", "\n尾\1" },
+        badge = { text = "[est]" },
+      },
+      { label = "quota", value = { { fn.nr2char(0xe123), "DevonAccent" }, " value" } },
+    }
+    fn.setcellwidths({ { 0xe123, 0xe123, 2 } })
+    local first = format(data).lines[1]
+    expect("界 ·: é值 尾  [est]", first.text, "normalized label, styled value and badge")
+    local expected = { { "e", "DevonInfo" }, { "́值", "DevonOk" }, { "[est]", "DevonEstimated" } }
+    expect(#expected, #first.spans, "visible styles")
+    for i, span in ipairs(first.spans) do
+      expect(expected[i], { first.text:sub(span[1] + 1, span[2]), span.hl }, "UTF-8 byte span")
+    end
+    for width = 0, 40 do
+      local result = format(data, { width = width, indent = 2 })
+      expect(2, #result.lines, "one line per item")
+      for _, line in ipairs(result.lines) do
+        assert(fn.strdisplaywidth(line.text) <= width, line.text)
+        assert(not line.text:find("[%c]"))
+        assert(not line.text:find("e>"), "combining character lost at truncation")
+        for _, span in ipairs(line.spans) do
+          assert(span[1] >= 0 and span[2] > span[1] and span[2] <= #line.text)
+          for _, offset in ipairs({ span[1], span[2] }) do
+            local byte = line.text:byte(offset + 1)
+            assert(not byte or byte < 128 or byte >= 192, "split UTF-8 sequence")
+          end
+        end
+      end
+    end
+    fn.setcellwidths({})
+  end
+  for _, invalid in ipairs({
+    { label = "a", value = 1 },
+    { label = "b", value = "x", badge = { text = "" } },
+    { label = "c", value = "x", badge = { text = "[ok]", hl = {} } },
+    { label = "d", value = { 1 }, badge = { text = "[ok]" } },
+  }) do
+    assert(not pcall(format, { invalid }))
+  end
+  for _, opts in ipairs({ { width = -1 }, { indent = 1.5 } }) do
+    assert(not pcall(format, {}, opts))
+  end
 end
 
 if arg[1] then

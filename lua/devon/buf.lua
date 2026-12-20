@@ -823,6 +823,39 @@ function M.yank(text, opts)
   assert(vim.fn.setreg(register, contents, regtype) == 0, "failed to write yank register")
 end
 
+-- Neovim records the departing cursor in the '" mark when the last
+-- window leaves a file. A preview must not become its last edit.
+function M._save_borrowed_mark(bufnr)
+  local rec = get_record(bufnr)
+  if not rec or rec.mode ~= "borrowed_readonly" then
+    return
+  end
+  local readers = vim.fn.win_findbuf(bufnr)
+  if #readers ~= 1 then
+    return
+  end
+  local mark = api.nvim_buf_get_mark(bufnr, '"')
+  local cursor = api.nvim_win_get_cursor(readers[1])
+  if vim.deep_equal(mark, cursor) then
+    return
+  end
+  local tick = api.nvim_buf_get_changedtick(bufnr)
+  return function()
+    -- Leave a host edit or a newer explicit mark alone.
+    if
+      api.nvim_buf_is_loaded(bufnr)
+      and tick == api.nvim_buf_get_changedtick(bufnr)
+      and vim.deep_equal(api.nvim_buf_get_mark(bufnr, '"'), cursor)
+    then
+      if mark[1] == 0 then
+        api.nvim_buf_del_mark(bufnr, '"')
+      else
+        api.nvim_buf_set_mark(bufnr, '"', mark[1], mark[2], {})
+      end
+    end
+  end
+end
+
 -- Keep displaced buffers loaded across native window operations, including
 -- when a default local policy inherits 'nohidden'. Return pcall's status.
 function M._retain_buffer(bufnr, action, ...)
@@ -831,9 +864,13 @@ function M._retain_buffer(bufnr, action, ...)
   if retain then
     vim.bo[bufnr].bufhidden = "hide"
   end
+  local restore = M._save_borrowed_mark(bufnr)
   local ok, result = pcall(action, ...)
   if retain and api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].bufhidden == "hide" then
     vim.bo[bufnr].bufhidden = hidden
+  end
+  if restore then
+    restore()
   end
   return ok, result
 end
