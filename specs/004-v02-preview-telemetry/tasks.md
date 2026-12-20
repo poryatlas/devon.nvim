@@ -6,7 +6,7 @@ description: "Devon.nvim v0.2.0 预览控制器、树遥测与 API Level 2 的�
 
 **第二版实施记录**　2026-12-19 · [需求](spec.md) · [技术方案](plan.md) · [研究](research.md) · [状态模型](data-model.md) · [验收指南](quickstart.md)
 
-**范围**　共 50 项，按各项复选框记录本地进展。本页的[开发验证记录](#local-checks)单列未完成的正式取证和交付。沿用 T001–T050 和[首批范围](plan.md#交付建议)。按[方案 A](contracts/level2.md#features)先独立验收，再联合预验。T043 结束前公开 API 保持 Level 1，T044 才统一切换候选。接口名称按第二版提案编排。按需候选、评审工作台和 v0.1.0 发布另行处理。
+**范围**　首批 50 项及后续 17 项收敛任务均已完成。[开发验证记录](#local-checks)与 [T050 合入验收](#t050)按受验修订分列。沿用 T001–T050 和[首批范围](plan.md#交付建议)。按[方案 A](contracts/level2.md#features)先独立验收，再联合预验。T043 结束前公开 API 保持 Level 1，T044 才统一切换候选。接口名称按第二版提案编排。按需候选、评审工作台和 v0.1.0 发布另行处理。
 
 **执行约定**　代码路径相对仓库根目录。`[P]` 只表示[并行表](#parallel)中同一组的任务在前置完成后可以同时做。每个故事先按[验收指南](quickstart.md#cases)编写对应的契约测试，确认正常对照通过且新断言能检出缺失行为，再实现和复跑。下文 US1.1 等编号指规格中的场景，P1、C1 等指验收分组。保留每次失败与重跑结果。
 
@@ -186,7 +186,7 @@ description: "Devon.nvim v0.2.0 预览控制器、树遥测与 API Level 2 的�
 - [X] T047 [P] 依据 `.specify/memory/constitution.md`、`.github/workflows/ci.yml` 与 `stylua.toml` 复核六原则、依赖方向、模块与高亮预算。执行 Lua 加载、StyLua、钩子与 `tests/run.sh` 的 `sh -n`、禁入路径、相对链接和锚点、UTF-8、末尾换行与 `git diff --check`。
 - [X] T048 按 `specs/004-v02-preview-telemetry/quickstart.md` 在干净检出核对版本、修订与夹具，运行三版共 18 条命令。在同一受验修订逐项核对 35 组的[候选判据](quickstart.md#stages)、六档七尺寸、500 行写入与资源清理。分列九套、普通附着、`ui2` 加 `cmdheight=0`、网格、本地 PTY、独立及模拟宿主，复跑不重复计数。见[干净候选验收](#t048)。
 - [X] T049 按 `.github/PULL_REQUEST_TEMPLATE.md` 单列真实 SSH 与双向字节、锁定修订的 azalea.nvim、hoopa-ring.nvim 独立及宿主内接入、macOS 校准的实测或缺口。记录环境、失败与同条件重跑，区分本地 PTY、模拟结果及生产接入。
-- [ ] T050 在后续获授权的交付流程中按 `specs/003-neovim-013-compatibility/contracts/qualification.md` 核对 PR 与合入后主干 CI 的实际检出。修订变化重跑 T046–T049，确认最终本地与主干推送证据同 SHA，按 SC-001 至 SC-009 汇总。进度只写开发检出。
+- [X] T050 在后续获授权的交付流程中按 `specs/003-neovim-013-compatibility/contracts/qualification.md` 核对 PR 与合入后主干 CI 的实际检出。修订变化重跑 T046–T049，确认最终本地与主干推送证据同 SHA，按 SC-001 至 SC-009 汇总。进度只写开发检出。
 
 ## 依赖与执行顺序
 
@@ -316,7 +316,7 @@ T005 → US8 契约对照 {T041, T042}
 
 验证覆盖六档七尺寸、500 行无变化及仅高亮变更零正文写入、独立资源清理、两种退出顺序及公开等级 2 的 24 个稳定键和 2 个实验键。每版另行复跑的 112 个具名用例与 10 个补充探针全部通过，未改受验文件。复跑和补充探针均不计入正式矩阵。逐组结果、命令和原始输出按候选 SHA 留在仓库外。
 
-**验收边界**　仅本地候选通过。T049 所列真实 SSH、macOS 与实际下游接入仍未验证。T050 留给后续获授权的 PR 与主干验收。更换交付 SHA 后须独立重验。
+**验收边界**　仅本地候选通过。T049 所列真实 SSH、macOS 与实际下游接入仍未验证。后续合入验收见 [T050](#t050)。更换交付 SHA 后须独立重验。
 
 ## Phase 12: Convergence
 
@@ -343,3 +343,15 @@ T005 → US8 契约对照 {T041, T042}
 ## Phase 14: Convergence
 
 - [X] T067 在 Neovim 0.12 上按分隔线位置恢复连续邻窗，避免相邻分屏宽度不足时丢列，验证反向切分、两侧放大、还原、销毁和后台页焦点 per FR-013、US6/AC1、US6/AC3、SC-006、T065 (partial)
+
+<a name="t050"></a>
+
+## T050 · PR #8 合入验收
+
+2026-12-20，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 从 `edddb3b8d8ca78729a8a92ef063f3004d76e8c21` 合入分支头 `048d425a947a7f36a5bc66a9e002521fc59d4fde` 的变更。[PR CI](https://github.com/poryatlas/devon.nvim/actions/runs/50558406587) 检出临时合并提交 `85c180d6f59416a65021616f613c48852d9387d0`，4/4 通过。压缩合入后，[主干推送 CI](https://github.com/poryatlas/devon.nvim/actions/runs/50559749367) 在 `5b5bad7291e556431603f155976f2a86c95e937a` 上通过 4/4。PR 的 `verify` 日志开头被截断，推送原始日志下载返回 403，缺失的检出行由事件 SHA 与各作业的检出相等断言核实。
+
+同一主干提交在 Linux x86_64 干净检出中按[验收矩阵](quickstart.md#matrix)隔离网络复验。Neovim `0.12.0`、`0.12.7`、`0.13.0` 每版 SC-001 至 SC-008 依次通过 6/6、5/5、4/4、2/2、4/4、4/4、5/5、5/5，共 35/35 组。SC-009 每版 6/6 条命令退出码为 0，合计 18/18。
+
+- 每版无头 9/9，覆盖六档七尺寸、普通附着输入和 `ui2` 搭配 `cmdheight = 0`。实验网格快照与单格往返通过。
+- 每版本地 PTY 通过 22 + 5 + 12 组。第 1 级和第 2 级客户端夹具分别通过独立、宿主先、客户端先三种顺序，各 3/3。
+- 真实 SSH 双向流量、锁定修订的 azalea.nvim、hoopa-ring.nvim 独立及宿主内接入与 macOS 校准未测。此记录仅覆盖上述提交，后续发布提交须重新验收。

@@ -8,7 +8,7 @@
 
 ## 1. 产品范围与当前状态
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。`v0.1.0` 标签尚未发布。尚未发布的 `v0.2.0` 候选版新增第 2 级 API，19 个核心模块中包括 `preview.lua`。仅提供类型的 `types.lua` 和实验性 `testing.lua` 单列。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 `v0.2.0` 新增第 2 级 API，19 个核心模块中包括 `preview.lua`。仅提供类型的 `types.lua` 和实验性 `testing.lua` 单列。
 
 Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**（首批具名消费方为编辑器宿主 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的独立控制前端 `hoopa-ring.nvim`）：
 
@@ -23,7 +23,7 @@ Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、�
 
 **阶段 B 要求 Neovim >= 0.12.0**，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。[固定验证样本](#verification)为 `0.12.0`、`0.12.7` 和 `0.13.0`。`0.12.6` 退出固定抽样，仍在目标线内。
 
-[治理修订](../.specify/memory/constitution.md#governance)已生效，授权实施 B。获授权维护者在 B 合并请求讨论区发布最终提交的通过记录后，正式支持线才切换。此前，即使 B 已合入、检查失败、证据不全或修订不符，仍以[阶段 A 验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)为准，从 `0.11.0` 起支持 `0.11.x` 和 `0.12.x`。
+根据[治理修订](../.specify/memory/constitution.md#governance)，维护者发布[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)后，正式支持线已从[阶段 A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)的 `0.11.x` 和 `0.12.x` 切换至 `0.12.x` 和 `0.13.x`。
 
 `0.11` 用户可固定到 [A 的已验收提交](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)，或升级到目标线内的正式版后使用 B。第 1 级客户端沿用现有 API 和进度语义，包括最近更新优先、独立快照和按完整业务键与代次过期。按提交查询验收结果的方法见[迁移说明](../README.zh-CN.md#readme-platforms)。
 
@@ -95,7 +95,7 @@ Devon.nvim 严禁劫持全局编辑器选项、全局 UI 入口或用户键位�
 | 消费方 / 场景原型 | 拉动状态 | 核心需求 | 所需工具包能力 |
 | --- | --- | --- | --- |
 | **A. `poryatlas/azalea.nvim`**（编辑器宿主基础 UI） | **具名消费方（`v0.1.0`）** | 纯键盘 SSH 交互；自有与出借多语言表格/树；防粘贴竞态与防文本锁的局部过滤框；默认取消确认弹窗；并发 MRU 单行状态栏进度与一次性通知委托；聚焦过滤框期间响应缩放与实时日志追加；显式 `yank()`。 | `theme`、`style`、`text`、`render`、`buf`、`guard`、`win`（`popup`/`split`）、`layout`、`chrome`、`actions`（`help`）、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`require()`、`:checkhealth devon` |
-| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`**（守护进程与多路由/遥测控制台） | **具名消费方（`v0.2.0` 候选版）** | SSH/tmux 多视图控制台（可折叠分组/节点树、连接表、健康/配额摘要、实时日志），可取消探测配合单节点 `tree:update_node` 与右对齐延迟列，主从 `preview.follow`，带漂移刷新令牌的预演差异确认框 `confirm`，窗格临时最大化，双编码 `kv.format` 摘要，日志 `pause()`/`resume()`。 | `preview.follow`、`confirm.preview` + 刷新令牌 + `handle:update()`、`tree:update_node` + 右对齐附加列 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、多分辨率方向切换与自适应列 |
+| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`**（守护进程与多路由/遥测控制台） | **具名消费方（`v0.2.0`）** | SSH/tmux 多视图控制台（可折叠分组/节点树、连接表、健康/配额摘要、实时日志），可取消探测配合单节点 `tree:update_node` 与右对齐延迟列，主从 `preview.follow`，带漂移刷新令牌的预演差异确认框 `confirm`，窗格临时最大化，双编码 `kv.format` 摘要，日志 `pause()`/`resume()`。 | `preview.follow`、`confirm.preview` + 刷新令牌 + `handle:update()`、`tree:update_node` + 右对齐附加列 + 懒展开 `on_expand`、`kv.format`、`log` `pause()`/`resume()`、`layout:toggle_zoom()`、多分辨率方向切换与自适应列 |
 | **C. 分层配置与资源控制平面** | **需求拉动候选（`v0.2.0` 候选池）** | 单元格级开关矩阵（`ctx.col_id`）、多选批量动作（`ctx.ids`）、可折叠区块、匹配高亮、控制台局部 `select`、绑定窗格的 `tabs`。 | 须有具名消费方提交议题并承诺接入。 |
 | **D. 评审 / 审批工作台** | **需求拉动候选（评审/审批扩展包）** | 借入多窗口 `role = "code"` 差异窗格（采用 `:tabnew` + split 配方）、基于 extmark 的 `decor` 锚点 + `m'` 导航、浮窗与嵌入式 `composer`（`on_persist`、`VimLeavePre`）、运行期 `layout:set_root()`。 | 须有具名评审或审批消费方提交议题并承诺接入。 |
 
@@ -217,9 +217,9 @@ local doc = ui.kv.format({
 
 ## 10. 里程碑与验收条件
 
-### REQ-NEXT-01 — `v0.2.0` 候选版
+### REQ-NEXT-01 — `v0.2.0` 第 2 级 API
 
-[第 2 级候选版](ROADMAP.zh-CN.md#v020)面向 `azalea.nvim` 与 `hoopa-ring.nvim`。用同一候选修订的公开入口验证全部 [35 组场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)。本地、合并请求、合入后及外部联调结果分别记录。
+[第 2 级 API](ROADMAP.zh-CN.md#v020)面向 `azalea.nvim` 与 `hoopa-ring.nvim`。用同一修订的公开入口验证全部 [35 组场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)。本地、合并请求、合入后及外部联调结果分别记录。
 
 | 能力与触发条件 | 可观察结果 |
 | --- | --- |

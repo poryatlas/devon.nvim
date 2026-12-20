@@ -110,7 +110,7 @@ Keep changes within the [product requirements](docs/PRD.md), [architecture and A
 
 ## Verification and Bilingual Documentation
 
-Use the [CI workflow](.github/workflows/ci.yml) and the [004 verification matrix](specs/004-v02-preview-telemetry/quickstart.md#matrix). Check Lua with StyLua 2.1.0 (two spaces) and POSIX hooks and runners with `sh -n`. Test the unreleased `v0.2.0` candidate on `0.12.0`, `0.12.7` and `0.13.0`. Version `0.12.6` remains in range outside the fixed sample set. Verify official archives and matching runtimes before switching to an isolated network namespace (`unshare -rn`) with a fresh home and XDG directories per command. Keep tests offline and deterministic.
+Use the [CI workflow](.github/workflows/ci.yml) and the [004 verification matrix](specs/004-v02-preview-telemetry/quickstart.md#matrix). Check Lua with StyLua 2.1.0 (two spaces) and POSIX hooks and runners with `sh -n`. Test `v0.2.0` on `0.12.0`, `0.12.7` and `0.13.0`. Version `0.12.6` remains in range outside the fixed sample set. Verify official archives and matching runtimes before switching to an isolated network namespace (`unshare -rn`) with a fresh home and XDG directories per command. Keep tests offline and deterministic.
 
 Use a separate clean checkout for each baseline, trial, candidate, and delivery. Set `DEVON_PHASE=B`, `DEVON_EXPECTED_SHA` from the recorded full commit, and `DEVON_NVIM_ROOT` to the parent of the extracted releases. Check the revision and the full working tree, including untracked files, before and after testing. Within the guide's isolated environment, `NVIM_BIN` selects the current version. The 004 matrix produces 18 rows in `results.tsv`, six commands per version. Check the exit status and individual cases for every row. Missing versions or cases, timeouts, signals and nonzero exits fail qualification.
 
@@ -131,9 +131,9 @@ Use the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) to separate lo
 
 **Support history.** After [stage A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863), the [governance amendment](https://github.com/poryatlas/devon.nvim/pull/4) updated the [constitution](.specify/memory/constitution.md#governance) from `1.0.2` to `2.0.0`. The [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) for `30edc9549392b65a5d8a929d266154f3eabe6fd3` established the current support floor. Users on `0.11` can [pin A or upgrade](README.md#readme-platforms).
 
-[Historical results](specs/004-v02-preview-telemetry/research.md) apply only to their recorded revisions. Qualify the 004 candidate independently. Preserve level-1 progress in most-recent-first order with independent snapshots and expiry by full key and generation. Native display requires explicit host opt-in and leaves business state under client control.
+[Historical results](specs/004-v02-preview-telemetry/research.md) apply only to their recorded revisions. Repeat the 004 matrix on the release commit. Preserve level-1 progress in most-recent-first order with independent snapshots and expiry by full key and generation. Native display requires explicit host opt-in and leaves business state under client control.
 
-See the [Base UI local results](docs/ROADMAP.md#v010-exit-criteria) and [`:help devon`](doc/devon.txt).
+Compare `git rev-parse 'v0.2.0^{commit}'` with the full commit SHA in the [release notes](https://github.com/poryatlas/devon.nvim/releases). For `v0.1.0`, compare `git rev-parse 'v0.1.0^{commit}'` with the [Base UI release results](docs/ROADMAP.md#v010-exit-criteria). Pin the verified commit in downstream lockfiles. Never move or delete a published tag. See [`:help devon`](doc/devon.txt) for the API.
 
 Update `README`, `docs/PRD`, `docs/DESIGN`, `docs/ROADMAP`, and `CONTRIBUTING` with their `.zh-CN.md` counterparts in the same change. Align section order, stable anchors, numbers, LuaCATS definitions, API contracts, and milestones. Check all relative links and fragments. Keep UTF-8, final newlines, and clean whitespace. Use generic examples and placeholder paths.
 

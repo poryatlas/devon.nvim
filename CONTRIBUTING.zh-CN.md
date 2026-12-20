@@ -110,7 +110,7 @@ fix(prompt): dispatch on_change outside textlock
 
 ## 验证与双语文档
 
-使用 [CI 工作流](.github/workflows/ci.yml)和[004 验收矩阵](specs/004-v02-preview-telemetry/quickstart.md#matrix)。用 StyLua 2.1.0 检查全仓 Lua 文件的两空格缩进，用 `sh -n` 检查 POSIX 钩子和测试脚本。尚未发布的 `v0.2.0` 候选版固定验证 `0.12.0`、`0.12.7`、`0.13.0`。`0.12.6` 仍在目标线内，已退出固定抽样。先核验官方归档和配套运行时，再通过 `unshare -rn` 隔离网络，每条命令使用独立的主目录和 XDG 目录。默认测试须离线且可复现。
+使用 [CI 工作流](.github/workflows/ci.yml)和[004 验收矩阵](specs/004-v02-preview-telemetry/quickstart.md#matrix)。用 StyLua 2.1.0 检查全仓 Lua 文件的两空格缩进，用 `sh -n` 检查 POSIX 钩子和测试脚本。`v0.2.0` 固定验证 `0.12.0`、`0.12.7`、`0.13.0`。`0.12.6` 仍在目标线内，已退出固定抽样。先核验官方归档和配套运行时，再通过 `unshare -rn` 隔离网络，每条命令使用独立的主目录和 XDG 目录。默认测试须离线且可复现。
 
 基点、试跑、候选和交付各用独立的干净检出。设置 `DEVON_PHASE=B`，从预先记录的完整提交号设置 `DEVON_EXPECTED_SHA`，将 `DEVON_NVIM_ROOT` 指向发行包解压目录的父目录。验收前后核对提交号和完整工作树状态，包括未跟踪的文件。在指南的隔离环境中用 `NVIM_BIN` 指定当前版本。004 矩阵每版六条命令，`results.tsv` 共 18 行。逐行核对退出状态和子用例。缺版本、漏跑用例、超时、信号中断或非零退出均判失败。
 
@@ -131,9 +131,9 @@ fix(prompt): dispatch on_change outside textlock
 
 **支持历史。** [阶段 A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) 通过后，[独立治理修订](https://github.com/poryatlas/devon.nvim/pull/4)将[宪法](.specify/memory/constitution.md#governance)从 `1.0.2` 升至 `2.0.0`。修订 `30edc9549392b65a5d8a929d266154f3eabe6fd3` 的[阶段 B 通过记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确立了当前支持底线。`0.11` 用户可按[迁移说明](README.zh-CN.md#readme-platforms)固定到 A 或升级。
 
-[历史结果](specs/004-v02-preview-telemetry/research.md)仅适用于记录中的修订。004 候选版须单独验收。保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。仅宿主显式启用后才显示原生进度，业务状态仍由客户端掌握。
+[历史结果](specs/004-v02-preview-telemetry/research.md)仅适用于记录中的修订。发布提交须重跑 004 验收矩阵。保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。仅宿主显式启用后才显示原生进度，业务状态仍由客户端掌握。
 
-见 [Base UI 本地验收结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与 [`:help devon`](doc/devon.txt)。
+核对 `git rev-parse 'v0.2.0^{commit}'` 与[发布说明](https://github.com/poryatlas/devon.nvim/releases)中的完整提交 SHA。对于 `v0.1.0`，请比对 `git rev-parse 'v0.1.0^{commit}'` 与 [Base UI 发布验收](docs/ROADMAP.zh-CN.md#v010-exit-criteria)。下游锁文件使用核验过的提交。已发布的标签永不移动或删除。接口见 [`:help devon`](doc/devon.txt)。
 
 在同一变更中同步更新 `README`、`docs/PRD`、`docs/DESIGN`、`docs/ROADMAP`、`CONTRIBUTING` 及其 `.zh-CN.md` 对应文档。保持章节顺序、稳定锚点、数字、LuaCATS 定义、API 契约和里程碑一致。检查全部相对链接和片段。使用 UTF-8，保留末尾换行，避免多余空白。使用通用示例和占位路径。
 

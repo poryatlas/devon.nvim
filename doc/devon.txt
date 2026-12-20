@@ -17,6 +17,7 @@ preview.follow, confirm.preview, tree.update_node, tree.columns, tree.on_expand,
 kv, log.pause, layout.toggle_zoom, layout.root and status.native_progress.
 ui.features.experimental lists testing and testing.grid.
 ui.has(name) -> boolean tests for a feature in either tier.
+Check ui.has("actions") for ui.help.attach() and ui.has("buf") for ui.yank().
 ui.require(spec) -> boolean, string? checks spec.api (minimum API level) and
 spec.features (a list of keys). The second result explains a failed check.
 Level 0 and 1 clients remain supported. Stable keys get at least one full API
@@ -455,8 +456,8 @@ spaced at least 100 ms apart.
 
     Upgrade older versions to at least 0.12.0. To stay on 0.11, pin stage A
     at 316cf0793f2a32bcbb6b05014eefa8dcf56a957f. The stage B support policy
-    applies to this candidate. Check the delivery record for the tested
-    revision and results.
+    applies to v0.1.0 and v0.2.0. Check the delivery record for the tested
+    revision and the release notes for results on each tagged commit.
 
 Experimental ui.testing.with_size(cols, lines, fn, opts?) controls a headless
 screen for tests. Real UI resizing can emit intermediate events. This helper

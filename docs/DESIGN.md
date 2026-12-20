@@ -8,7 +8,7 @@ This document defines the architectural model, engineering patterns, forbidden a
 
 **Stage B** requires Neovim `0.12.0` or later and targets stable releases on `0.12.x` and `0.13.x`. Run ordinary attached input and resize checks (`plain`) and attached `ui2` with `cmdheight = 0` on `0.12.0`, `0.12.7` and `0.13.0`. The target range includes `0.12.6` outside the fixed matrix.
 
-The [governance amendment](../.specify/memory/constitution.md#governance) and [Stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) establish the supported versions. The record covers the tested Stage B revision. The Level 2 candidate requires separate qualification. Users on `0.11` can [pin A or upgrade](../README.md#readme-platforms).
+The [governance amendment](../.specify/memory/constitution.md#governance) and [Stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) establish the supported versions. The record covers the tested Stage B revision. Each Level 2 release requires separate qualification. Users on `0.11` can [pin A or upgrade](../README.md#readme-platforms).
 
 Retire only adaptations proven exclusive to `0.11`. Keep the split and target-tab measurement paths needed by `0.12.0` and restore named marks. Buffer-local autocmds must use `buffer` (never `buf`) and omit `pattern`. Level 1 keeps process-wide progress in most-recent-first order with independent snapshots and expiry by full key and generation. The optional native progress adapter preserves this store.
 
@@ -54,7 +54,7 @@ Synthesizing proven native Neovim UI implementations—including [`esmuellert/co
 
 ## 4. Layered Architecture
 
-This diagram shows the `v0.2.0` candidate (`api_level = 2`). Architecture layers describe dependencies. API levels describe cumulative client capabilities.
+This diagram shows `v0.2.0` (`api_level = 2`). Architecture layers describe dependencies. API levels describe cumulative client capabilities.
 
 ```mermaid
 flowchart TB
@@ -94,7 +94,7 @@ Dependencies flow strictly downward (`L3 -> L0`, `L2 -> L1 -> L0`), with lazy La
 
 ## 5. Target Repository Layout (No `plugin/`, Budget <= 20 Public Modules)
 
-The candidate has **19 core modules**, including `preview.lua`, plus type-only `types.lua` and experimental `testing.lua`. The public module budget remains **<= 20 at `v1.0.0`**. The entry point exposes `devon.popup`, `devon.split`, `devon.help.attach` and `devon.kv.format` without separate modules.
+`v0.2.0` has **19 core modules**, including `preview.lua`, plus type-only `types.lua` and experimental `testing.lua`. The public module budget remains **<= 20 at `v1.0.0`**. The entry point exposes `devon.popup`, `devon.split`, `devon.help.attach` and `devon.kv.format` without separate modules.
 
 ```text
 devon.nvim/
@@ -699,7 +699,7 @@ Here `ui` denotes `require("devon")`. The [LuaCATS declarations](../lua/devon/ty
 ## 10. Layer 3 — Host Interface, Progress, Health, and Testing
 
 - **`ui.api_level = 2`** is cumulative. Valid Level 0 and Level 1 requests still pass. `ui.has(feature)` and `ui.require({ api = n, features = { ... } })` are pure. Check the integer level first (default 0), then each nonempty string in a dense feature list. Return `true, nil` or `false, reason`. Check each subfeature explicitly. A stable key needs at least one full API level of deprecation notice before removal. Experimental keys evolve independently.
-  - `ui.features.stable` has 24 keys. The 14 inherited keys are `render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`. Level 2 adds 10 keys (`preview.follow`, `confirm.preview`, `tree.update_node`, `tree.columns`, `tree.on_expand`, `kv`, `log.pause`, `layout.toggle_zoom`, `layout.root`, `status.native_progress`). The 2 `ui.features.experimental` keys are `testing` and `testing.grid`.
+  - `ui.features.stable` has 24 keys. The 14 inherited keys are `render`, `buf`, `guard`, `win`, `layout`, `chrome`, `actions`, `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `health`. Level 2 adds 10 keys (`preview.follow`, `confirm.preview`, `tree.update_node`, `tree.columns`, `tree.on_expand`, `kv`, `log.pause`, `layout.toggle_zoom`, `layout.root`, `status.native_progress`). The 2 `ui.features.experimental` keys are `testing` and `testing.grid`. Check `actions` for `ui.help.attach()` and `buf` for `ui.yank()`.
 - **`ui.setup(opts?)`** merges the supplied `DevonSetupOpts` keys into shared defaults. Omitted keys keep their values. Supplying `highlights` or `icons` replaces that setting. Host defaults resolve at open/render time. Per-instance `DevonStyle` overrides let standalone clients customize without calling `setup()`.
 - **`ui.notify(text, level?, opts?)`** delegates keyless messages to `notify_sink` or the current `vim.notify`. A full, nonempty `key` identifies one process-wide entry across clients and `source` values. Publication synchronously moves it to the front. Each `updated_at` records monotonic integer milliseconds at publication. Ties follow publication order.
   - `status_items()` and the optional main-loop `progress_sink(item)` receive independent snapshots with the same timestamp. Keep missing `percent`, `0` and `100` distinct. Only `done = true` or `status` of `success`, `failed` or `cancel` ends the task. Current terminal `WARN+` also reaches the notification sink.
@@ -820,9 +820,9 @@ On restart, compare the user file and remaining layout with a session saved with
 
 ### Level 2 Acceptance and Future Integrations
 
-Verify the [Level 2 candidate](ROADMAP.md#v020-exit-criteria) using the [004 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases). Run the unchanged [Level 1 client](../tests/fixture_level1_console.lua) and the [Level 2 client](../tests/fixture_level2_console.lua) standalone, with host setup first and with client loading first. Simulated integrations provide separate evidence from real host and external client tests.
+Verify the [Level 2 API](ROADMAP.md#v020-exit-criteria) using the [004 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases). Run the unchanged [Level 1 client](../tests/fixture_level1_console.lua) and the [Level 2 client](../tests/fixture_level2_console.lua) standalone, with host setup first and with client loading first. Simulated integrations provide separate evidence from real host and external client tests.
 
-| Candidate interface | Scenario and expected result |
+| Level 2 interface | Scenario and expected result |
 | --- | --- |
 | Layer 1 `preview.follow(source, target_pane, render_fn, opts?)` | Read the selection on first subscription and pane remount. Invalidate old requests on model acceptance, even before paint and for same-ID edits. After successful paint, recheck content, request token and attachment generation to display the latest selection without another cursor move. A → B → A, failed redraws, deletion and recreation, focus redirection and late replies must never publish stale content. |
 | Preview scrolling | Debounce rendering of `DevonDoc`, `lines` or borrowed files. Scroll via `<C-d>/<C-u>` from the source pane without stealing focus or changing file text, `modifiable` or `filetype`. |

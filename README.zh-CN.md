@@ -10,7 +10,7 @@
   <a href="docs/PRD.zh-CN.md">产品需求</a> · <a href="docs/DESIGN.zh-CN.md">架构与接口</a> · <a href="docs/ROADMAP.zh-CN.md">路线图</a> · <a href="CONTRIBUTING.zh-CN.md">贡献指南</a> · <a href="LICENSE">MIT 许可证</a>
 </p>
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。图标描绘了得文公司总部与探头的铁哑铃。本分支提供尚未发布的 `v0.2.0` 候选（`api_level = 2`），兼容 `v0.1.0` Base UI（`api_level = 1`）。`v0.1.0` 标签另行处理。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。图标描绘了得文公司总部与探头的铁哑铃。`v0.2.0`（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
 
 <a name="readme-design"></a>
 
@@ -23,6 +23,10 @@
 <a name="readme-usage"></a>
 
 ## 宿主与独立客户端集成
+
+`v0.2.0` 发布后，在 Devon 仓库获取标签并运行 `git rev-parse 'v0.2.0^{commit}'`。将完整提交 SHA 与[发布说明](https://github.com/poryatlas/devon.nvim/releases)核对，再把 `main` 分支和该 SHA 写入 `lazy-lock.json`。
+
+如需锁定 `v0.1.0`，请在 `lazy-lock.json` 中使用 `main` 分支上 `v0.1.0` 标签指向的提交 [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21)。可在已获取标签的 Devon 仓库中运行 `git rev-parse 'v0.1.0^{commit}'` 核对。
 
 编辑器宿主先检查能力，再初始化一次。
 
@@ -95,13 +99,13 @@ local modal = devon.popup.new({
 
 ### 支持范围与迁移
 
-**本修订要求 Neovim >= 0.12.0**。阶段 B 面向 `0.12.x` 和 `0.13.x`。[验证矩阵](docs/PRD.zh-CN.md#verification)固定为 `0.12.0`、`0.12.7`、`0.13.0`，三版均测试普通附着输入和 `ui2` 搭配 `cmdheight = 0`。`0.12.6` 仍在目标线内，已退出固定抽样。缓冲区局部自动命令继续使用 `buffer`。
+**本修订要求 Neovim >= 0.12.0**。Devon 支持 `0.12.x` 和 `0.13.x`。[验证矩阵](docs/PRD.zh-CN.md#verification)固定为 `0.12.0`、`0.12.7`、`0.13.0`，三版均测试普通附着输入和 `ui2` 搭配 `cmdheight = 0`。`0.12.6` 仍在目标线内，已退出固定抽样。缓冲区局部自动命令继续使用 `buffer`。
 
-**使用 `0.11` 时**，请固定到[阶段 A 验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)中的 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)，或升级到目标线内的 `0.12.0` 或更高版本再使用 B。A 的正式支持线为 `0.11.x` 和 `0.12.x`，最新 `main` 可能已无法在旧版上运行。
+**使用 `0.11` 时**，请升级到受支持的版本后再安装 `v0.1.0` 或 `v0.2.0`。如需保留 `0.11`，可固定到[阶段 A 验收记录](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863)中的 [`316cf0793f2a32bcbb6b05014eefa8dcf56a957f`](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f)。
 
-运行 `:checkhealth devon` 查看已安装修订的要求。[阶段 B 通过记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确定了当前支持范围。[Base UI 结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与阶段 B 的结果各自对应当时受验的提交。本候选须另按 [004 验收指南](specs/004-v02-preview-telemetry/quickstart.md#matrix)验证。
+运行 `:checkhealth devon` 查看已安装修订的要求。[阶段 B 通过记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确定了当前支持范围。[Base UI 结果](docs/ROADMAP.zh-CN.md#v010-exit-criteria)与阶段 B 的结果各自对应当时受验的提交。每个发布提交须单独按 [004 验收指南](specs/004-v02-preview-telemetry/quickstart.md#matrix)验证。
 
-**客户端兼容性。** 第 2 级保留第 1 级的 14 个稳定键，新增 10 个，共 24 个。实验键仍为 `testing` 与 `testing.grid`。用 `devon.require({ api = 2, features = { "preview.follow", "kv" } })` 检查所需能力。缺少跟随时保留原详情，缺少 `confirm.preview` 时停用依赖预演的操作。稳定能力移除前至少提前一个完整 API 等级预告。
+**客户端兼容性。** 第 2 级保留第 1 级的 14 个稳定键，新增 10 个，共 24 个。实验键仍为 `testing` 与 `testing.grid`。用 `devon.require({ api = 2, features = { "preview.follow", "kv" } })` 检查所需能力。用 `devon.has("actions")` 检查 `devon.help.attach()`，用 `devon.has("buf")` 检查 `devon.yank()`。缺少跟随时保留原详情，缺少 `confirm.preview` 时停用依赖预演的操作。稳定能力移除前至少提前一个完整 API 等级预告。
 
 **关闭布局。** 展示窗格默认用 `q` 关闭、`g?` 打开帮助。借用代码窗格默认将两键留给编辑器。要恢复原关闭键，在布局上设置 `close_keys = { "q" }`，这会在命中的窗格接管原生 `q` 前缀，包括宏录制。设置 `close_keys = false` 或 `close_keys = {}` 可禁用整个布局的关闭键。单个窗格可设置 `help_key = "g?"` 或 `help_key = false`。原生 `?` 反向搜索保持可用。
 
@@ -113,7 +117,7 @@ local modal = devon.popup.new({
 
 ## 分层架构
 
-`v0.2.0` 候选加入 `preview.lua`，共 **19 个核心模块**，另有类型文件 `types.lua` 和实验模块 `testing.lua`。`v1.0.0` 的公共模块上限为 20。入口提供 `devon.popup`、`devon.split` 与 `devon.help` 门面。
+`v0.2.0` 加入 `preview.lua`，共 **19 个核心模块**，另有类型文件 `types.lua` 和实验模块 `testing.lua`。`v1.0.0` 的公共模块上限为 20。入口提供 `devon.popup`、`devon.split` 与 `devon.help` 门面。
 
 | 层级 | 模块 | 职责 |
 | --- | --- | --- |
@@ -131,8 +135,8 @@ local modal = devon.popup.new({
 | 版本 | 重点 |
 | --- | --- |
 | [v0.0.x](docs/ROADMAP.zh-CN.md#v00x) | 预发布底座验证（`api_level = 0`）：验证 `render`、三元所有权、`win`/双窗格 `layout`/`DevonWidget`、`chrome`/`actions` 及实验性无头 `testing.grid()`。 |
-| [v0.1.0](docs/ROADMAP.zh-CN.md#v010) | **已合入主干。** 冻结 `api_level = 1` 核心底座、21 令牌 + 3 高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标、`DevonStyle`/`DevonSize` 夹紧、L0–L5 chrome + 焦点提示、双窗格 `orientation`、核心控件（`table`、`tree`、`log`、`prompt`、`confirm`）、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。发布及下游锁定待完成。 |
-| [v0.2.0](docs/ROADMAP.zh-CN.md#v020) | **面向 `azalea.nvim` 与 `hoopa-ring.nvim` 的未发布候选。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node`/右对齐列/缩进收窄/懒展开 `on_expand`、`kv.format`、`log` 暂停/恢复、`layout:toggle_zoom()`、嵌套 `DevonLayoutBox` 及通过 `progress_sink` 显式启用的 `0.12+` 单向原生进度适配器。**候选池（按需拉动）。** `tabs`、多选、`ctx.col_id`、`sticky_header`、区块、`match`、`select`。 |
+| [v0.1.0](docs/ROADMAP.zh-CN.md#v010) | **已发布。** 冻结 `api_level = 1` 核心底座、21 令牌 + 3 高亮形态、`"ascii"`/`"unicode"`/`"nerd"` 图标、`DevonStyle`/`DevonSize` 夹紧、L0–L5 chrome + 焦点提示、双窗格 `orientation`、核心控件（`table`、`tree`、`log`、`prompt`、`confirm`）、6 点分辨率矩阵及确定性渲染开销和本地 PTY 门禁。 |
+| [v0.2.0](docs/ROADMAP.zh-CN.md#v020) | **面向 `azalea.nvim` 与 `hoopa-ring.nvim` 的第 2 级 API。** `preview.follow`、带 `mark_stale` 与刷新令牌的组合预览 `confirm`、`tree:update_node`/右对齐列/缩进收窄/懒展开 `on_expand`、`kv.format`、`log` 暂停/恢复、`layout:toggle_zoom()`、嵌套 `DevonLayoutBox` 及通过 `progress_sink` 显式启用的 `0.12+` 单向原生进度适配器。**候选池（按需拉动）。** `tabs`、多选、`ctx.col_id`、`sticky_header`、区块、`match`、`select`。 |
 | [候选 Profile](docs/ROADMAP.zh-CN.md#candidate-profile) | 按需拉动的**评审 / 审批 Profile**：浮窗 + 嵌入式 `composer`、extmark `decor` + `m'`、`layout:set_root()` 及多窗口 `role = "code"` 差异验证（`:tabnew` + split 为文档配方）。 |
 | [v1.0.0](docs/ROADMAP.zh-CN.md#v100) | 稳定 `v1` 契约、废弃策略、验证 `<= 20` 模块预算、Linux 耗时基线（附 macOS 与 PTY SSH 字节指标）、真实 `azalea.nvim` 锁定与 `>= 2` 独立消费方验证。 |
 | [Future](docs/ROADMAP.zh-CN.md#future) | 在明确[红线边界](docs/ROADMAP.zh-CN.md#stop-lines)与[协同演进策略](docs/ROADMAP.zh-CN.md#co-evolution)内按需采纳上游 Neovim 新稳定 API。 |

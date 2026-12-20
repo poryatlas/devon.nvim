@@ -8,7 +8,7 @@
 
 **阶段 B** 要求 Neovim `0.12.0` 或更高版本，目标支持线为 `0.12.x` 和 `0.13.x` 的正式版。对 `0.12.0`、`0.12.7` 和 `0.13.0` 逐版验证普通附着界面下的按键与缩放（`plain`），另测实际附着的 `ui2` 与 `cmdheight = 0`。`0.12.6` 仍在目标线内，退出固定抽样。
 
-[治理修订](../.specify/memory/constitution.md#governance)和[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确定了正式支持范围。该记录只覆盖受验的阶段 B 修订。第 2 级候选须单独验收。`0.11` 用户可[固定到 A 或升级](../README.zh-CN.md#readme-platforms)。
+[治理修订](../.specify/memory/constitution.md#governance)和[阶段 B 验收记录](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813)确定了正式支持范围。该记录只覆盖受验的阶段 B 修订。第 2 级的每个发布提交须单独验收。`0.11` 用户可[固定到 A 或升级](../README.zh-CN.md#readme-platforms)。
 
 仅退役已证实只服务于 `0.11` 的适配。保留 `0.12.0` 所需的分屏调整和目标标签页测量路径，继续恢复命名标记。缓冲区局部自动命令须使用 `buffer`（绝不使用 `buf`），不得同时传入 `pattern`。第 1 级进度在进程内按最近更新优先排序，返回独立快照，按完整业务键及代次过期。可选原生进度适配器保留这套存储。
 
@@ -54,7 +54,7 @@
 
 ## 4. 四层模块架构
 
-下图对应 `v0.2.0` 候选（`api_level = 2`）。架构层级表示依赖方向，API 等级表示客户端可用的累积能力。
+下图对应 `v0.2.0`（`api_level = 2`）。架构层级表示依赖方向，API 等级表示客户端可用的累积能力。
 
 ```mermaid
 flowchart TB
@@ -94,7 +94,7 @@ flowchart TB
 
 ## 5. 目标仓库目录结构（不含 `plugin/`，体量上限 <= 20 个公共模块）
 
-候选包含 **19 个核心模块**（含 `preview.lua`），另有仅提供类型的 `types.lua` 和实验性 `testing.lua`。**`v1.0.0` 公共模块上限仍为 20 个**。`devon.popup`、`devon.split`、`devon.help.attach` 和 `devon.kv.format` 均由入口导出，无需独立模块。
+`v0.2.0` 包含 **19 个核心模块**（含 `preview.lua`），另有仅提供类型的 `types.lua` 和实验性 `testing.lua`。**`v1.0.0` 公共模块上限仍为 20 个**。`devon.popup`、`devon.split`、`devon.help.attach` 和 `devon.kv.format` 均由入口导出，无需独立模块。
 
 ```text
 devon.nvim/
@@ -699,7 +699,7 @@ devon.nvim/
 ## 10. Layer 3 — 宿主接口、进度反馈、健康检查与测试辅助
 
 - **`ui.api_level = 2`** 逐级累积，原有合法的等级 0 和等级 1 请求继续通过。`ui.has(feature)` 和 `ui.require({ api = n, features = { ... } })` 为纯查询。先核对整数等级（默认 0），再逐项检查稠密能力列表中的非空字符串。返回 `true, nil` 或 `false, reason`。子能力须逐键检查。移除稳定键前须至少提前一个完整 API 等级预告。实验键独立演进。
-  - `ui.features.stable` 共 24 个键。保留原有 14 个键（`render`、`buf`、`guard`、`win`、`layout`、`chrome`、`actions`、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`health`）。第 2 级新增 10 个键（`preview.follow`、`confirm.preview`、`tree.update_node`、`tree.columns`、`tree.on_expand`、`kv`、`log.pause`、`layout.toggle_zoom`、`layout.root`、`status.native_progress`）。`ui.features.experimental` 仍有 `testing` 和 `testing.grid` 两个键。
+  - `ui.features.stable` 共 24 个键。保留原有 14 个键（`render`、`buf`、`guard`、`win`、`layout`、`chrome`、`actions`、`table`、`tree`、`log`、`prompt`、`confirm`、`status`、`health`）。第 2 级新增 10 个键（`preview.follow`、`confirm.preview`、`tree.update_node`、`tree.columns`、`tree.on_expand`、`kv`、`log.pause`、`layout.toggle_zoom`、`layout.root`、`status.native_progress`）。`ui.features.experimental` 仍有 `testing` 和 `testing.grid` 两个键。调用 `ui.help.attach()` 前检查 `actions`，调用 `ui.yank()` 前检查 `buf`。
 - **`ui.setup(opts?)`** 将提供的 `DevonSetupOpts` 字段合并到共享默认配置。省略的键保留原值。传入 `highlights` 或 `icons` 会替换对应的配置。宿主默认值在打开或渲染时解析。独立客户端可通过 `DevonStyle` 按实例定制，无需调用 `setup()`。
 - **`ui.notify(text, level?, opts?)`** 将无键消息委托给 `notify_sink` 或当前 `vim.notify`。进程内以非空完整 `key` 标识条目，不同客户端或 `source` 使用同一键会更新同一条目。发布时同步移到首位，`updated_at` 记录发布时单调时钟的整数毫秒值。同毫秒按发布先后排序。
   - `status_items()` 与主循环上的可选 `progress_sink(item)` 收到时间戳相同的独立快照。`percent` 缺省、`0` 和 `100` 分别保留。仅 `done = true` 或 `status` 为 `success`、`failed`、`cancel` 时任务结束。当前终态的 `WARN+` 还会送达通知接收方。
@@ -820,9 +820,9 @@ vim.cmd("mksession Session.vim")
 
 ### 第 2 级验收与后续集成
 
-按 [004 场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)验收[第 2 级候选](ROADMAP.zh-CN.md#v020-exit-criteria)。[原样保留的第 1 级客户端](../tests/fixture_level1_console.lua)和[第 2 级客户端](../tests/fixture_level2_console.lua)都须分别运行独立、宿主先配置、客户端先加载三种顺序。模拟集成与真实宿主及外部客户端测试分别记录。
+按 [004 场景](../specs/004-v02-preview-telemetry/quickstart.md#cases)验收[第 2 级 API](ROADMAP.zh-CN.md#v020-exit-criteria)。[原样保留的第 1 级客户端](../tests/fixture_level1_console.lua)和[第 2 级客户端](../tests/fixture_level2_console.lua)都须分别运行独立、宿主先配置、客户端先加载三种顺序。模拟集成与真实宿主及外部客户端测试分别记录。
 
-| 候选版本接口 | 场景与预期结果 |
+| 第 2 级接口 | 场景与预期结果 |
 | --- | --- |
 | Layer 1 `preview.follow(source, target_pane, render_fn, opts?)` | 首次订阅及窗格重挂时主动读取选择。接受模型变更即作废旧请求，覆盖同 ID 内容更新和模型先于画面更新。画面成功提交后复核内容、请求令牌与挂载代次，无需再移动光标即可展示最新选择。A → B → A、重绘失败、删除重建、焦点重定向及旧响应迟到均不得交付过期内容。 |
 | 预览滚动 | 对 `DevonDoc`、`lines` 或借入文件的渲染做防抖。从来源窗格按 `<C-d>/<C-u>` 远程滚动，不抢焦点，不修改文件文本、`modifiable` 或 `filetype`。 |

@@ -8,7 +8,7 @@
 
 ## 1. Product Scope and Status
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn. The [icon depicts Devon Corporation Headquarters with a peeking Beldum](../assets/icon.png). The project uses the [MIT License](../LICENSE), Copyright 2026 Pory Atlas. [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) passed the original three-version hosted checks and merged `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). The `v0.1.0` tag remains unpublished. The unpublished `v0.2.0` candidate adds API level 2. Its 19 core modules include `preview.lua`. The type-only `types.lua` and experimental `testing.lua` are counted separately.
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn. The [icon depicts Devon Corporation Headquarters with a peeking Beldum](../assets/icon.png). The project uses the [MIT License](../LICENSE), Copyright 2026 Pory Atlas. [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) passed the original three-version hosted checks and merged `v0.1.0` Base UI (`api_level = 1`) on the qualified `v0.0.x` substrate (`api_level = 0`). After the [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) release, [PR #8](https://github.com/poryatlas/devon.nvim/pull/8) introduced `v0.2.0`, which adds API level 2. Its 19 core modules include `preview.lua`. The type-only `types.lua` and experimental `testing.lua` are counted separately.
 
 Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools** (serving the editor host `poryatlas/azalea.nvim` and standalone tool consoles such as `poryatlas/Hoopa`'s `hoopa-ring.nvim`):
 
@@ -23,7 +23,7 @@ Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel fo
 
 **Stage B requires Neovim 0.12.0 or later** and targets stable releases on `0.12.x` and `0.13.x`. The [fixed samples](#verification) are `0.12.0`, `0.12.7` and `0.13.0`. Version `0.12.6` remains in range outside the fixed matrix.
 
-The [governance amendment](../.specify/memory/constitution.md#governance) is in effect and authorizes B development. Public support switches when an authorized maintainer publishes a passing record for B’s final commit in the B pull request discussion. Until then, including after a merge, failed checks, missing evidence or a revision mismatch, the [stage A record](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) governs support for `0.11.x` and `0.12.x` from `0.11.0`.
+Under the [governance amendment](../.specify/memory/constitution.md#governance), publication of the [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) moved official support from [stage A](https://github.com/poryatlas/devon.nvim/pull/3#issuecomment-7648299863) (`0.11.x` and `0.12.x`) to `0.12.x` and `0.13.x`.
 
 Users on `0.11` can pin [A’s accepted commit](https://github.com/poryatlas/devon.nvim/commit/316cf0793f2a32bcbb6b05014eefa8dcf56a957f) or upgrade to a target release before using B. Level-1 clients keep their existing API and progress semantics, including most-recent-first order, independent snapshots and expiry by full key and generation. See the [migration notes](../README.md#readme-platforms) to find results by revision.
 
@@ -95,7 +95,7 @@ All interactive workflows MUST operate fully over keyboard-only SSH (`mouse = ""
 | Consumer / Archetype | Pull status | Core requirements | Required toolkit capabilities |
 | --- | --- | --- | --- |
 | **A. `poryatlas/azalea.nvim`** (Editor host Base UI) | **Named consumer (`v0.1.0`)** | Keyboard-only SSH operation; owned & lent multilingual tables/trees; paste-safe & textlock-safe local filter prompts; Cancel-default confirmation; concurrent MRU single-line progress and one-shot notification delegation; responsive relayout and live log streaming while a prompt is open; explicit `yank()`. | `theme`, `style`, `text`, `render`, `buf`, `guard`, `win` (`popup`/`split`), `layout`, `chrome`, `actions` (`help`), `table`, `tree`, `log`, `prompt`, `confirm`, `status`, `require()`, `:checkhealth devon` |
-| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`** (Daemon & multi-route / telemetry console) | **Named consumer (`v0.2.0` candidate)** | Multi-view SSH/tmux console (collapsible group/node trees, connection tables, health/quota summaries, live logs); cancellable probes with single-node `tree:update_node` & right-aligned latency columns; master-detail `preview.follow`; Cancel-default dry-run diff `confirm` with drift regeneration tokens; pane zoom toggle; dual-encoded `kv.format` summaries; log `pause()`/`resume()`. | `preview.follow`, `confirm.preview` + regeneration tokens + `handle:update()`, `tree:update_node` + right-aligned columns + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, multi-resolution orientation & responsive columns |
+| **B. `poryatlas/Hoopa` — `hoopa-ring.nvim`** (Daemon & multi-route / telemetry console) | **Named consumer (`v0.2.0`)** | Multi-view SSH/tmux console (collapsible group/node trees, connection tables, health/quota summaries, live logs); cancellable probes with single-node `tree:update_node` & right-aligned latency columns; master-detail `preview.follow`; Cancel-default dry-run diff `confirm` with drift regeneration tokens; pane zoom toggle; dual-encoded `kv.format` summaries; log `pause()`/`resume()`. | `preview.follow`, `confirm.preview` + regeneration tokens + `handle:update()`, `tree:update_node` + right-aligned columns + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, multi-resolution orientation & responsive columns |
 | **C. Layered config & resource control planes** | **Pull-driven candidate (`v0.2.0` Candidate Pool)** | Cell-level toggle matrices (`ctx.col_id`), multi-select batch actions (`ctx.ids`), collapsible sections, match highlights, console-local `select`, pane-bound `tabs`. | Requires a named consumer’s integration commitment in an issue. |
 | **D. Review / approval workbenches** | **Pull-driven candidate (Review/Approval Profile)** | Borrowed multi-window `role = "code"` diff panes (via `:tabnew` + split recipe), extmark-backed `decor` anchors + `m'` nav, float + pane-embeddable `composer` (`on_persist`, `VimLeavePre`), runtime `layout:set_root()`. | Requires a named review consumer’s integration commitment in an issue. |
 
@@ -217,9 +217,9 @@ For each tier report the revision, environment, exact versions and commands, cas
 
 ## 10. Milestones and Acceptance Criteria
 
-### REQ-NEXT-01 — `v0.2.0` release candidate
+### REQ-NEXT-01 — `v0.2.0` API level 2
 
-The [level 2 candidate](ROADMAP.md#v020) targets `azalea.nvim` and `hoopa-ring.nvim`. Verify all [35 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases) against the same candidate through public entry points. Report local, pull request, post-merge and external results separately.
+The [level 2 API](ROADMAP.md#v020) targets `azalea.nvim` and `hoopa-ring.nvim`. Verify all [35 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases) against the same revision through public entry points. Report local, pull request, post-merge and external results separately.
 
 | Capability and trigger | Observable result |
 | --- | --- |

@@ -4,7 +4,7 @@
 
 # Devon.nvim Roadmap
 
-Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. Base UI (`api_level = 1`) builds on the qualified `v0.0.x` substrate (`api_level = 0`). [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) merged into `main` by rebase. The `v0.1.0` tag remains unpublished. The unpublished `v0.2.0` candidate extends this API to level 2.
+Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. Base UI (`api_level = 1`) builds on the qualified `v0.0.x` substrate (`api_level = 0`). [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) merged into `main` by rebase. After the [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) release, [PR #8](https://github.com/poryatlas/devon.nvim/pull/8) introduced `v0.2.0`, which extends this API to level 2.
 
 This roadmap follows three governance rules:
 
@@ -19,8 +19,8 @@ This roadmap follows three governance rules:
 | Release | Outcome | Downstream milestone alignment |
 | --- | --- | --- |
 | [v0.0.x](#v00x) | Pre-release substrate spike (`api_level = 0`): Layer 0 `render` patcher, 3-way buffer ownership, `win`/2-pane `layout`/`DevonWidget` mount, `chrome`/`actions`, and experimental headless `testing.grid()` validation. | Targets an unpinned `azalea.nvim` branch before locking `lazy-lock.json`. |
-| [v0.1.0](#v010) | **Merged, unreleased.** Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, two-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + host `progress_sink` hook, 6-point resolution matrix, and deterministic render-cost and local PTY gates. | After release, `poryatlas/azalea.nvim` `v0.1` can pin the peeled immutable tag SHA in `lazy-lock.json`. |
-| [v0.2.0](#v020) | **Level 2 candidate.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node` + right-aligned columns + indent narrowing + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, nested `DevonLayoutBox` vertical flipping, built-in `0.12+` `progress_sink` adapter. **Candidate Pool (pull-gated).** `tabs`, multi-select/`ctx.ids`, `ctx.col_id`, `sticky_header`, `section = true`, `match`, `select`. | Targets `poryatlas/Hoopa` (`hoopa-ring.nvim` in `Hoopa v0.3`) and `azalea.nvim` `v0.2+` frontends. |
+| [v0.1.0](#v010) | **Released.** Frozen `api_level = 1` core substrate, 21 `Devon*` tokens + 3 highlight forms, `"ascii"`/`"unicode"`/`"nerd"` icon presets, `DevonStyle`/`DevonSize` clamps, L0–L5 `chrome` ladder + focus cue, two-pane `orientation` + hysteresis, responsive column allocation, core widgets (`table`, `tree`, strip-only `log`, paste-safe `prompt`, `confirm`), Layer 3 APIs + host `progress_sink` hook, 6-point resolution matrix, and deterministic render-cost and local PTY gates. | `poryatlas/azalea.nvim` pinned this commit in [`lazy-lock.json`](https://github.com/poryatlas/azalea.nvim/blob/be940f75149e4be367e3a0d54a120717058676d0/lazy-lock.json#L3). |
+| [v0.2.0](#v020) | **API level 2.** `preview.follow`, composed preview `confirm` with `mark_stale` and regeneration tokens, `tree:update_node` + right-aligned columns + indent narrowing + lazy `on_expand`, `kv.format`, `log` `pause()`/`resume()`, `layout:toggle_zoom()`, nested `DevonLayoutBox` vertical flipping, built-in `0.12+` `progress_sink` adapter. **Candidate Pool (pull-gated).** `tabs`, multi-select/`ctx.ids`, `ctx.col_id`, `sticky_header`, `section = true`, `match`, `select`. | Targets `poryatlas/Hoopa` (`hoopa-ring.nvim` in `Hoopa v0.3`) and `azalea.nvim` `v0.2+` frontends. |
 | [Candidate Profile](#candidate-profile) | The **Review / Approval Profile** includes float + pane-embeddable `composer` (`on_persist`, `VimLeavePre`), extmark `decor` anchors + `m'` nav, `layout:set_root()`, and multi-window `role = "code"` diff verification (`:tabnew` + split documented as recipe). | Activated only when a named review/approval consumer files an issue committing to integrate it. |
 | [v1.0.0](#v100) | Stable `v1` Lua/LuaCATS contracts, deprecation policy, `<= 20` public module cap verified, calibrated Linux latency baselines (+ reported macOS & PTY SSH byte metrics), real `azalea.nvim` pin, and `>= 2` independent external consumers. | Matches `azalea.nvim` `v1.0` Base UI contract freeze. |
 | [Future](#future) | Adopt newly stabilized upstream Neovim window, extmark, `ui2`, and accessibility APIs within our [stop lines](#stop-lines) and [co-evolution rules](#co-evolution). | Evaluated against isolation, module cap, and SSH budgets. |
@@ -53,7 +53,7 @@ This roadmap follows three governance rules:
 
 ### Deliverables
 
-The Base UI implementation comprises **18 core modules**, type-only `types.lua`, and experimental `testing.lua`. Level 1 rejects layout `root` and the confirm fields `preview`, `on_regenerate`, `arm_delay_ms`, `enabled` and `reason`. The [level 2 candidate](#v020) implements `toggle_zoom`, `mark_stale` and lazy `has_children` expansion.
+The Base UI implementation comprises **18 core modules**, type-only `types.lua`, and experimental `testing.lua`. Level 1 rejects layout `root` and the confirm fields `preview`, `on_regenerate`, `arm_delay_ms`, `enabled` and `reason`. The [level 2 API](#v020) implements `toggle_zoom`, `mark_stale` and lazy `has_children` expansion.
 
 - Ship [`:help devon`](../doc/devon.txt) (including recipes for `vim.g.have_nerd_font` wiring, file-icon `DevonFragment` composition, `blend()`, and `:tabnew` + split tabpage workspaces), complete `lua/devon/types.lua`, and `experimental` `devon.testing` headless snapshot/grid/fast-event helpers.
 - Freeze **Layer 0** (`theme`, `style`, `text`, `render`, `buf`, `guard`):
@@ -74,13 +74,15 @@ The Base UI implementation comprises **18 core modules**, type-only `types.lua`,
   - Cancel-default `confirm` (`DevonConfirmHandle`, independent `cancel_on` token and optional `bind`). Both modal handles dispatch terminal events after cleanup and eligible focus restoration, before `done(...)`. `DevonConfirmHandle.mark_stale?` is deferred to `v0.2.0`. [Widget contracts](DESIGN.md#layer-2-widgets)
 - Ship **Layer 3** (`init`, `status`, `health`, experimental `testing`):
   - `setup()` merge + render-time default resolution + `progress_sink` hook, `api_level = 1`, `features` (14 stable and 2 experimental), `has()`, `require()`, client-scoped `close_all(opts?)`, pure `status()`/`status_items()` + 0.12-aligned `DevonStatusItem` fields + `User DevonStatus`, and `:checkhealth devon` (version, isolation, missing `cterm*`, unknown hl keys, `ambiwidth=double` fallbacks).
-- Release step pending. Publish an immutable `v0.1.0` tag with clean-room MIT code (never replaced or deleted after publication) so `poryatlas/azalea.nvim` can pin the peeled commit SHA in `lazy-lock.json`.
+- Publish the clean-room implementation under the MIT license. Keep the `v0.1.0` tag immutable so downstream lockfiles resolve to the same commit.
 
 <a name="v010-exit-criteria"></a>
 
 ### Exit Criteria
 
-The original Base UI qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `0.12.0`, and `0.12.6`.
+**v0.1.0 release.** The immutable tag resolves to [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21). [PR #6 CI](https://github.com/poryatlas/devon.nvim/actions/runs/49133528716) and [post-merge CI](https://github.com/poryatlas/devon.nvim/actions/runs/49136789262) each passed all four jobs. The [release notes](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) cover the separate offline run on the tagged commit, including the additional `0.12.6` sample for host integration.
+
+**Historical checks.** The original Base UI qualification used network isolation (`unshare -rn`) on Neovim `0.11.0`, `0.12.0`, and `0.12.6`.
 
 | Local check | Result |
 | --- | --- |
@@ -105,7 +107,7 @@ The original Base UI qualification used network isolation (`unshare -rn`) on Neo
 
 ### Deliverables
 
-**Unpublished candidate for `poryatlas/azalea.nvim` and `poryatlas/Hoopa`’s `hoopa-ring.nvim`.** The addition of `preview.lua` brings the core to 19 modules, with type-only `types.lua` and experimental `testing.lua` counted separately. The 21 semantic highlights are unchanged.
+**API level 2 for `poryatlas/azalea.nvim` and `poryatlas/Hoopa`’s `hoopa-ring.nvim`.** The addition of `preview.lua` brings the core to 19 modules, with type-only `types.lua` and experimental `testing.lua` counted separately. The 21 semantic highlights are unchanged.
 
 - `devon.preview.follow` observes the selection source of a table or tree. It validates the committed snapshot, request and attachment before applying `lines`, `doc` or an already loaded `bufnr`. Users can scroll from the source via `<C-d>` and `<C-u>` without changing borrowed files.
 - `confirm.preview` accepts a `DevonReviewPreview` with the target and version. Borrowed previews also require `changedtick`. Refresh with `handle:mark_stale(reason?)`, `on_regenerate(handle, token)` and `handle:update({ preview = spec, enabled = true }, token)`. Apply `arm_delay_ms` to the current readable preview. Revalidate the `DevonReview` returned by `handle:approved()` before execution.
@@ -125,7 +127,9 @@ The **Candidate Pool** requires a named consumer to file an issue committing to 
 
 ### Exit Criteria
 
-Verify the [35 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases) against one candidate through its public API. Run the [unchanged level 1 client](../tests/fixture_level1_console.lua) and [level 2 client](../tests/fixture_level2_console.lua) on every fixed sample. Require 3/3 for each client across standalone, host-first and client-first runs. Preserve custom detail views when follow is missing and disable changes requiring unavailable previews. Check both exit orders and independent progress expiry. Record local, pull request, post-merge and real client results separately.
+[T050](../specs/004-v02-preview-telemetry/tasks.md#t050) records the checks on `5b5bad7` after [PR #8](https://github.com/poryatlas/devon.nvim/pull/8) merged. See the [release notes](https://github.com/poryatlas/devon.nvim/releases) for checks on tagged commits.
+
+Verify the [35 scenarios](../specs/004-v02-preview-telemetry/quickstart.md#cases) against a single revision through its public API. Run the [unchanged level 1 client](../tests/fixture_level1_console.lua) and [level 2 client](../tests/fixture_level2_console.lua) on every fixed sample. Require 3/3 for each client across standalone, host-first and client-first runs. Preserve custom detail views when follow is missing and disable changes requiring unavailable previews. Check both exit orders and independent progress expiry. Record local, pull request, post-merge and real client results separately.
 
 | Commitment | Exercise and expected result |
 | --- | --- |
@@ -233,6 +237,6 @@ Devon.nvim refuses features that violate SSH thrift, 16-color legibility, or ker
 - **Governance** took effect on `main` through [PR #4](https://github.com/poryatlas/devon.nvim/pull/4) at [`13f2036deed0e46f2f28cc4a45df97d288326bbf`](https://github.com/poryatlas/devon.nvim/commit/13f2036deed0e46f2f28cc4a45df97d288326bbf), the verified base of the separate B branch. The [constitution](../.specify/memory/constitution.md#governance) moved from `1.0.2` to `2.0.0`. An upstream release alone can no longer change the floor or retire level-1 progress.
 - **Stage B** may retire only adaptations proven exclusive to `0.11`. Keep the `0.12.0` paths for `buffer`, split resizing, target-tab measurement and named-mark restoration. Preserve level-1 progress in `status.lua`, including most-recent-first order, independent snapshots and expiry by full key and generation.
 - **Qualification** requires separate [four-tier results](../CONTRIBUTING.md#contributing-verification) for each stage. Run the Base UI checks and added regressions on every fixed sample. Check input and resizing on the ordinary attached UI. On each applicable `ui2` build, verify float stacking, prompt `<CR>` and geometry. Require passing pull request and post-merge CI, recording the actual checkout for each event. The clean local matrix and post-merge CI must pass on the same final `main` commit. Repeat local qualification if the revision changes.
-- **Public support** switches only when an authorized maintainer publishes the [passing record](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) for B’s final commit in its pull request discussion. Until then, including after a merge, failed checks, missing evidence or a revision mismatch, A’s accepted commit governs support. Users on `0.11` can pin A or upgrade to a target release before using B.
+- **Public support** switched under the [delivery contract](../specs/003-neovim-013-compatibility/contracts/qualification.md#交付记录与支持生效) when the authorized maintainer published the [stage B acceptance record](https://github.com/poryatlas/devon.nvim/pull/5#issuecomment-7650215813) for `30edc95`. Each release under this policy requires its own qualification.
 - Display panes default to `q` and `g?`. Borrowed code panes leave both keys to the editor. Set `close_keys = { "q" }` to restore the close shortcut. Set `close_keys` to `false` or `{}` to disable close keys.
 - Honor a nonempty `vim.o.winborder` as a read-only fallback between host `setup({ border })` and `"rounded"`. Layer 1 `chrome` remains the sole owner of titles, footers, focus cues and overflow counters across native UI changes. [Product requirements](PRD.md)
