@@ -52,9 +52,21 @@ jobs:
           if [ -f tests/run.sh ]; then
             sh -n tests/run.sh
           fi
+          if [ -f tests/check_nvim_compat.sh ]; then
+            sh -n tests/check_nvim_compat.sh
+            test -x tests/check_nvim_compat.sh
+          fi
           empty_tree=$(git hash-object -t tree --stdin </dev/null)
           ws_log=$(mktemp "${TMPDIR:-/tmp}/devon-ws.XXXXXX")
-          trap 'rm -f "$ws_log"' EXIT
+          pycache_dir=$(mktemp -d "${TMPDIR:-/tmp}/devon-pycache.XXXXXX")
+          trap 'rm -f "$ws_log"; rm -rf "$pycache_dir"' EXIT
+          if [ -f tests/run_pty.py ]; then
+            PYTHONPYCACHEPREFIX="$pycache_dir" python3 -m py_compile tests/run_pty.py
+          fi
+          if [ -f tests/run_tmux_pty.py ]; then
+            test -x tests/run_tmux_pty.py
+            PYTHONPYCACHEPREFIX="$pycache_dir" python3 -m py_compile tests/run_tmux_pty.py
+          fi
           if ! LC_ALL=C git diff-tree --no-color --check -r "$empty_tree" HEAD >"$ws_log" 2>&1; then
             # Emit only Git's diagnostic headers and skip flagged content lines so source text is never logged.
             LC_ALL=C awk '
@@ -572,9 +584,15 @@ jobs:
             esac
           }
 
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq tmux
+          fi
+          command -v tmux >/dev/null 2>&1
+          tmux -V
+
           scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-nvim-ci.XXXXXX")
           trap 'rm -rf "$scratch"' EXIT
-          PYTHONPYCACHEPREFIX="$scratch/pycache" python3 -m py_compile tests/run_pty.py
+          PYTHONPYCACHEPREFIX="$scratch/pycache" python3 -m py_compile tests/run_pty.py tests/run_tmux_pty.py
 
           # Neovim's official Linux x86_64 archives, pinned per version above.
           export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
@@ -734,3 +752,20 @@ jobs:
           run_offline 120 python3 tests/run_pty.py --nvim "$nvim_bin"
           run_offline 60 env "NVIM_BIN=$nvim_bin" sh tests/run.sh tests/test_testing_grid_preview.lua
           run_offline 60 env "NVIM_BIN=$nvim_bin" sh tests/run.sh tests/test_matrix_host.lua
+
+          ci_scope=ci_push
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            ci_scope=ci_pr
+          fi
+          compat_status=0
+          run_offline 240 env "NVIM_BIN=$nvim_bin" sh tests/check_nvim_compat.sh \
+            --nvim "$nvim_bin" --profile ci --mode strict --scope "$ci_scope" \
+            --skip-existing --network-isolated true --report-dir "$scratch/compat-report" || compat_status=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$scratch/compat-report/report.md" ]; then
+            {
+              printf '### Neovim %s (%s)\n\n' "$version" "$ci_scope"
+              cat "$scratch/compat-report/report.md"
+              printf '\n'
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
+          test "$compat_status" -eq 0
