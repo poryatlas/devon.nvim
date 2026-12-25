@@ -238,6 +238,16 @@ def run_case(nvim, directory, case, deadline):
             terminal.await_event("horizontal")
         elif action == "copy-key":
             terminal.send(b"]y")
+        elif action == "terminal-prompt":
+            if case.get("burst"):
+                terminal.send(b"\x1b[17~" + case["input"].encode("utf-8"))
+            else:
+                terminal.send(b"\x1b[17~")
+                terminal.await_event("prompt-insert")
+                terminal.send(case["input"].encode("utf-8"))
+                if "normal_key" in case:
+                    terminal.await_event("normal")
+                    terminal.send(case["normal_key"].encode("utf-8"))
         elif action != "yank":
             terminal.fail(f"unknown test case {action!r}")
         terminal.await_event("passed")
@@ -307,6 +317,47 @@ def level2_cases():
         }
 
 
+def terminal_cases():
+    yield "terminal float prompt submit burst", {
+        "action": "terminal-prompt",
+        "surface": "float",
+        "trigger": "sync",
+        "burst": True,
+        "default": "ab",
+        "input": "hello\r",
+        "expected": "abhello",
+    }
+    yield "terminal embedded prompt submit", {
+        "action": "terminal-prompt",
+        "surface": "embedded",
+        "trigger": "sync",
+        "default": "ab",
+        "input": "hello\r",
+        "expected": "abhello",
+    }
+    yield "terminal scheduled prompt submit", {
+        "action": "terminal-prompt",
+        "surface": "float",
+        "trigger": "schedule",
+        "input": "hello\r",
+        "expected": "hello",
+    }
+    yield "terminal float prompt normal escape", {
+        "action": "terminal-prompt",
+        "surface": "float",
+        "trigger": "sync",
+        "esc_behavior": "normal",
+        "input": "\x1b",
+        "normal_key": "q",
+    }
+    yield "terminal float prompt cancel", {
+        "action": "terminal-prompt",
+        "surface": "float",
+        "trigger": "sync",
+        "input": "draft\x1b",
+    }
+
+
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
@@ -323,8 +374,12 @@ def main():
         signal.signal(sig, interrupt)
     failed = 0
     original = list(cases())
-    groups = [("Original", original[:22], 40), ("Compatibility", original[22:], 20),
-              ("004", list(level2_cases()), 30)]
+    groups = [
+        ("Original", original[:22], 40),
+        ("Compatibility", original[22:], 20),
+        ("004", list(level2_cases()), 30),
+        ("Terminal", list(terminal_cases()), 20),
+    ]
     for label, group, budget in groups:
         suite_deadline = time.monotonic() + budget
         group_failed = run_group(nvim, group, suite_deadline)
