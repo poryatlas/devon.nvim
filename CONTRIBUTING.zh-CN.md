@@ -122,7 +122,8 @@ fix(prompt): dispatch on_change outside textlock
 | 普通附着界面 | 运行 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua plain`。验证实际输入、尺寸变化、预演批准和窗格放大。在 120×40 下与直接调用原生进度的对照组比较，确认 37% 的进度只显示一份并能成功撤下。 |
 | 附着 ui2 | 运行 `"$NVIM_BIN" --headless -u NONE -i NONE --noplugin -l tests/test_ui2_driver.lua`，设置 `cmdheight = 0`。验证命令行覆盖、浮窗层级、提示粘贴、预演可见性、焦点及窗格放大。 |
 | 实验网格 | 运行 `sh tests/run.sh tests/test_testing_grid_preview.lua`。分列原五组画面、单格往返、第 2 级新增内容、尺寸通知与句柄清理。 |
-| 本地 PTY 与真实 SSH | 在 `mouse = ""` 下运行 `python3 tests/run_pty.py --nvim "$NVIM_BIN"`。分列原有 22/22、兼容补充 5/5 和 004 新增场景（12/12）。保留同批粘贴与回车、补全、Ctrl-C、Esc、录制、搜索、复制、显式关闭、视口恢复和剪贴板隔离。验证预览滚动、批准、树单元格、共享日志暂停及窗格放大。另记真实 SSH 的终端设置与上下行字节。 |
+| 本地 PTY 与真实 SSH | 在 `mouse = ""` 下运行 `python3 tests/run_pty.py --nvim "$NVIM_BIN"`。分列原有 22/22、兼容补充 5/5、004 新增场景（12/12）与终端呼出场景（5/5）。保留同批粘贴与回车、补全、Ctrl-C、Esc、录制、搜索、复制、显式关闭、视口恢复和剪贴板隔离。验证预览滚动、批准、树单元格、共享日志暂停及窗格放大。另记真实 SSH 的终端设置与上下行字节。 |
+| 原生真实场景、`tmux` 与升级探针 | 运行 `sh tests/check_nvim_compat.sh --nvim "$NVIM_BIN" --profile ci --mode strict --skip-existing`（串联 `tests/test_real_scenarios.lua`、`tests/test_compat_ui2.lua`、`tests/bench_baseline.lua` 与 `python3 tests/run_tmux_pty.py`，覆盖离线 `tmux` 缩放零空闲字节与原生 `:terminal` 共存）。将 `ci`/`stress` 档位、5 类负载写入次数与耗时、`vim.deprecate` 发现以及定时/手动[扩展基准与哨兵工作流](.github/workflows/compat-bench.yml)（`stress`、Neovim `nightly` 预警与 `macos-latest` 校准）与 PR 必过门禁、真实 SSH 分别报告。 |
 | 独立客户端与宿主集成 | 运行 `sh tests/run.sh tests/test_matrix_host.lua`。分列未改动的[第 1 级客户端](tests/fixture_level1_console.lua)和[第 2 级客户端](tests/fixture_level2_console.lua)，每版各 3/3。覆盖不调 `setup()` 的独立模式、模拟宿主先加载和客户端先加载。核对配置合并、主题链接、进度、状态栏、健康报告、批准及清理。锁定版本的 `azalea.nvim`、真实客户端有无宿主的实测和 macOS 校准分别报告。 |
 
 单跑网格和宿主不重复计入九套。[第 2 级验收](specs/004-v02-preview-telemetry/quickstart.md#stages)覆盖完整公开接口与回退行为。依赖 `confirm.preview` 的客户端在缺少此能力时必须停用执行。验证六档布局（`40×12`、`60×20`、`80×24`、`70×55`、`120×40`，超宽档同时测 `220×65` 与 `320×80`），并覆盖 `notermguicolors` 和 `ambiwidth=double` 下的 `"unicode"`、`"nerd"` 预设。

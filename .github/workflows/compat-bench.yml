@@ -1,0 +1,382 @@
+name: Compat Bench & Nightly Sentinel
+
+# Non-blocking extended benchmark, nightly upgrade sentinel, and macOS calibration.
+# Intentionally triggered only on schedule and workflow_dispatch; never a PR gate.
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      stress_profile:
+        description: 'Scenario scale tier for the Linux stress benchmark job'
+        required: false
+        type: choice
+        default: stress
+        options:
+          - stress
+          - ci
+
+permissions:
+  contents: read
+
+jobs:
+  linux-stress:
+    name: Linux stress benchmark (Neovim 0.13.0)
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    timeout-minutes: 15
+    env:
+      REPORT_DIR: ${{ runner.temp }}/compat-report
+      STRESS_PROFILE: ${{ inputs.stress_profile || 'stress' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record event and checkout
+        shell: sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          printf 'event=%s base/before=%s head/after=%s checkout=%s\n' "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" "$actual"
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          test "$actual" = "$GITHUB_SHA"
+
+      - name: Ensure tmux is installed before network isolation
+        shell: sh
+        run: |
+          set -eu
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
+          tmux -V
+
+      - name: Run offline Linux stress compatibility and benchmark suite
+        env:
+          version: '0.13.0'
+          expected_sha: 'c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0'
+        shell: sh
+        run: |
+          set -eu
+          test -f tests/check_nvim_compat.sh || {
+            printf '%s\n' 'devon.nvim: tests/check_nvim_compat.sh is required.' >&2
+            exit 1
+          }
+
+          profile=${STRESS_PROFILE:-stress}
+          case "$profile" in
+            stress|ci) ;;
+            *)
+              printf 'devon.nvim: invalid stress_profile %s (expected stress|ci)\n' "$profile" >&2
+              exit 2
+              ;;
+          esac
+
+          ci_uid=$(id -u)
+          ci_gid=$(id -g)
+          if unshare -rn true >/dev/null 2>&1; then
+            offline_mode=userns
+          elif command -v sudo >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 \
+            && [ "$(sudo -n unshare -n -- setpriv --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- id -u 2>/dev/null || :)" = "$ci_uid" ]; then
+            offline_mode=sudo-netns
+          else
+            printf '%s\n' 'devon.nvim: offline network namespace isolation unavailable; refusing to skip offline network isolation.' >&2
+            exit 1
+          fi
+          printf 'devon.nvim: offline network isolation mode: %s\n' "$offline_mode"
+
+          run_offline() {
+            limit_sec=$1
+            shift
+            case "$offline_mode" in
+              userns)
+                timeout -k 5 "$limit_sec" unshare -rn -- "$@"
+                ;;
+              sudo-netns)
+                sudo -n unshare -n -- setpriv \
+                  --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- \
+                  env "HOME=$HOME" "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME" \
+                  "XDG_STATE_HOME=$XDG_STATE_HOME" "XDG_CACHE_HOME=$XDG_CACHE_HOME" "NVIM_LOG_FILE=$NVIM_LOG_FILE" \
+                  "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-C.UTF-8}" \
+                  timeout -k 5 "$limit_sec" "$@"
+                ;;
+            esac
+          }
+
+          scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-compat-stress.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+
+          # Report directory lives in runner.temp outside $scratch so artifacts survive EXIT cleanup.
+          mkdir -p "$REPORT_DIR"
+
+          # Official Neovim v0.13.0 Linux x86_64 archive, pinned by SHA-256.
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache" NVIM_LOG_FILE="$scratch/editor.log"
+          mkdir -p "$HOME"
+          tarball="nvim-linux-x86_64.tar.gz"
+          url="https://github.com/neovim/neovim/releases/download/v${version}/${tarball}"
+          curl -fsSL "$url" -o "$scratch/${tarball}"
+          printf '%s  %s\n' "$expected_sha" "$scratch/${tarball}" | sha256sum -c -
+          mkdir -p "$scratch/nvim-${version}"
+          tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-${version}" --strip-components=1
+          nvim_bin="$scratch/nvim-${version}/bin/nvim"
+
+          "$nvim_bin" --version | head -n 1
+          test "$("$nvim_bin" --version | head -n 1)" = "NVIM v$version"
+
+          rc=0
+          run_offline 420 sh tests/check_nvim_compat.sh \
+            --nvim "$nvim_bin" \
+            --profile "$profile" \
+            --mode strict \
+            --scope ci_push \
+            --skip-existing \
+            --network-isolated true \
+            --report-dir "$REPORT_DIR" || rc=$?
+          exit "$rc"
+
+      - name: Append report to job summary
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          if [ -f "$REPORT_DIR/report.md" ]; then
+            cat "$REPORT_DIR/report.md" >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Linux stress benchmark (Neovim 0.13.0)\n\n_No `report.md` produced at `%s`._\n' "$REPORT_DIR" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report-linux-stress
+          path: ${{ runner.temp }}/compat-report
+          if-no-files-found: warn
+          retention-days: 30
+
+  linux-nightly:
+    name: Neovim nightly upgrade sentinel
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    timeout-minutes: 15
+    env:
+      REPORT_DIR: ${{ runner.temp }}/compat-report
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record event and checkout
+        shell: sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          printf 'event=%s base/before=%s head/after=%s checkout=%s\n' "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" "$actual"
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          test "$actual" = "$GITHUB_SHA"
+
+      - name: Ensure tmux is installed before network isolation
+        shell: sh
+        run: |
+          set -eu
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
+          tmux -V
+
+      - name: Run offline Neovim nightly sentinel check
+        shell: sh
+        run: |
+          set -eu
+          test -f tests/check_nvim_compat.sh || {
+            printf '%s\n' 'devon.nvim: tests/check_nvim_compat.sh is required.' >&2
+            exit 1
+          }
+
+          ci_uid=$(id -u)
+          ci_gid=$(id -g)
+          if unshare -rn true >/dev/null 2>&1; then
+            offline_mode=userns
+          elif command -v sudo >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 \
+            && [ "$(sudo -n unshare -n -- setpriv --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- id -u 2>/dev/null || :)" = "$ci_uid" ]; then
+            offline_mode=sudo-netns
+          else
+            printf '%s\n' 'devon.nvim: offline network namespace isolation unavailable; refusing to skip offline network isolation.' >&2
+            exit 1
+          fi
+          printf 'devon.nvim: offline network isolation mode: %s\n' "$offline_mode"
+
+          run_offline() {
+            limit_sec=$1
+            shift
+            case "$offline_mode" in
+              userns)
+                timeout -k 5 "$limit_sec" unshare -rn -- "$@"
+                ;;
+              sudo-netns)
+                sudo -n unshare -n -- setpriv \
+                  --reuid="$ci_uid" --regid="$ci_gid" --clear-groups --no-new-privs -- \
+                  env "HOME=$HOME" "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME" \
+                  "XDG_STATE_HOME=$XDG_STATE_HOME" "XDG_CACHE_HOME=$XDG_CACHE_HOME" "NVIM_LOG_FILE=$NVIM_LOG_FILE" \
+                  "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-C.UTF-8}" \
+                  timeout -k 5 "$limit_sec" "$@"
+                ;;
+            esac
+          }
+
+          scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-compat-nightly.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+
+          # Report directory lives in runner.temp outside $scratch so artifacts survive EXIT cleanup.
+          mkdir -p "$REPORT_DIR"
+
+          # Official Neovim nightly Linux x86_64 build is rolling, so record its SHA-256 and version for provenance.
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache" NVIM_LOG_FILE="$scratch/editor.log"
+          mkdir -p "$HOME"
+          tarball="nvim-linux-x86_64.tar.gz"
+          url="https://github.com/neovim/neovim/releases/download/nightly/${tarball}"
+          curl -fsSL "$url" -o "$scratch/${tarball}"
+          printf 'devon.nvim: nightly tarball sha256: %s\n' "$(sha256sum "$scratch/${tarball}")"
+          mkdir -p "$scratch/nvim-nightly"
+          tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-nightly" --strip-components=1
+          nvim_bin="$scratch/nvim-nightly/bin/nvim"
+
+          "$nvim_bin" --version | head -n 5
+
+          # In --mode nightly, hard failures exit non-zero while deprecation-only findings emit ::warning:: and exit 0.
+          rc=0
+          run_offline 420 sh tests/check_nvim_compat.sh \
+            --nvim "$nvim_bin" \
+            --profile ci \
+            --mode nightly \
+            --scope ci_nightly \
+            --network-isolated true \
+            --report-dir "$REPORT_DIR" || rc=$?
+          exit "$rc"
+
+      - name: Append report to job summary
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          if [ -f "$REPORT_DIR/report.md" ]; then
+            cat "$REPORT_DIR/report.md" >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Neovim nightly upgrade sentinel\n\n_No `report.md` produced at `%s`._\n' "$REPORT_DIR" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report-linux-nightly
+          path: ${{ runner.temp }}/compat-report
+          if-no-files-found: warn
+          retention-days: 30
+
+  macos-calibration:
+    name: macOS native calibration (Neovim 0.13.0)
+    runs-on: macos-latest
+    continue-on-error: false
+    timeout-minutes: 15
+    env:
+      REPORT_DIR: ${{ runner.temp }}/compat-report
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record event and checkout
+        shell: sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          printf 'event=%s base/before=%s head/after=%s checkout=%s\n' "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" "$actual"
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          test "$actual" = "$GITHUB_SHA"
+
+      - name: Run macOS native calibration suite (network isolation unavailable)
+        env:
+          version: '0.13.0'
+          expected_sha: 'e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47'
+        shell: sh
+        run: |
+          set -eu
+          test -f tests/check_nvim_compat.sh || {
+            printf '%s\n' 'devon.nvim: tests/check_nvim_compat.sh is required.' >&2
+            exit 1
+          }
+          arch=$(uname -m)
+          test "$arch" = "arm64" || {
+            printf 'devon.nvim: expected arm64 macOS runner for nvim-macos-arm64.tar.gz, got %s\n' "$arch" >&2
+            exit 1
+          }
+
+          scratch=$(mktemp -d "${TMPDIR:-/tmp}/devon-compat-macos.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+
+          # Report directory lives in runner.temp outside $scratch so artifacts survive EXIT cleanup.
+          mkdir -p "$REPORT_DIR"
+
+          # Official Neovim v0.13.0 macOS arm64 archive, pinned by SHA-256.
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache" TMPDIR="$scratch/tmp"
+          export NVIM_LOG_FILE="$scratch/editor.log"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$TMPDIR"
+
+          tarball="nvim-macos-arm64.tar.gz"
+          url="https://github.com/neovim/neovim/releases/download/v${version}/${tarball}"
+          curl -fsSL "$url" -o "$scratch/${tarball}"
+          printf '%s  %s\n' "$expected_sha" "$scratch/${tarball}" | shasum -a 256 -c -
+          mkdir -p "$scratch/nvim-${version}"
+          tar -xzf "$scratch/${tarball}" -C "$scratch/nvim-${version}" --strip-components=1
+          nvim_bin="$scratch/nvim-${version}/bin/nvim"
+
+          "$nvim_bin" --version | head -n 1
+          test "$("$nvim_bin" --version | head -n 1)" = "NVIM v$version"
+
+          # macOS does not provide Linux unshare network namespaces; record --network-isolated false explicitly.
+          rc=0
+          sh tests/check_nvim_compat.sh \
+            --nvim "$nvim_bin" \
+            --profile ci \
+            --mode strict \
+            --scope ci_macos \
+            --skip-tmux \
+            --skip-terminal \
+            --network-isolated false \
+            --report-dir "$REPORT_DIR" || rc=$?
+          exit "$rc"
+
+      - name: Append report to job summary
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          if [ -f "$REPORT_DIR/report.md" ]; then
+            cat "$REPORT_DIR/report.md" >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf '## macOS native calibration (Neovim 0.13.0)\n\n_No `report.md` produced at `%s`._\n' "$REPORT_DIR" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report-macos-0.13.0
+          path: ${{ runner.temp }}/compat-report
+          if-no-files-found: warn
+          retention-days: 30
