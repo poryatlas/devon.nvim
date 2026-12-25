@@ -127,6 +127,7 @@ function Prompt:_stop_work()
     self.enter_observer()
     self.enter_observer = nil
   end
+  self:_stop_terminal_insert()
   if self.exit_observer then
     vim.on_key(nil, self.exit_observer)
     self.exit_observer = nil
@@ -147,6 +148,74 @@ function Prompt:_stop_work()
     self.timer:close()
     self.timer = nil
   end
+end
+
+function Prompt:_stop_terminal_insert()
+  if self.terminal_observer then
+    self.terminal_observer()
+    self.terminal_observer = nil
+  end
+  if self.terminal_insert_autocmds then
+    for _, id in ipairs(self.terminal_insert_autocmds) do
+      pcall(api.nvim_del_autocmd, id)
+    end
+    self.terminal_insert_autocmds = nil
+  end
+end
+
+-- Leaving :terminal mode unwinds terminal_enter() after open() returns,
+-- clearing an earlier :startinsert! and returning to Normal mode.
+function Prompt:_start_insert_after_terminal()
+  local armed = true
+  local function disarm()
+    if not armed then
+      return
+    end
+    armed = false
+    self:_stop_terminal_insert()
+  end
+  local function try_enter()
+    if not armed then
+      return
+    end
+    if
+      self.phase ~= "open"
+      or self.cancel_requested
+      or not self:_has_input()
+      or not self:_owns_buffer()
+      or (self.owner_win and not visible(self.owner_win))
+    then
+      disarm()
+      return
+    end
+    local mode = fn.mode()
+    if mode:sub(1, 1) == "t" then
+      return
+    end
+    disarm()
+    if mode ~= "n" then
+      return
+    end
+    vim.cmd.startinsert({ bang = true })
+    api.nvim_feedkeys(vim.keycode("<Cmd><CR>"), "ni", false)
+  end
+
+  self.terminal_insert_autocmds = {
+    api.nvim_create_autocmd("InsertEnter", {
+      group = self.augroup,
+      buffer = self.bufnr,
+      once = true,
+      callback = disarm,
+    }),
+    api.nvim_create_autocmd({ "TermLeave", "ModeChanged", "SafeState" }, {
+      group = self.augroup,
+      callback = try_enter,
+    }),
+  }
+  self.terminal_observer = guard._after_unwind(try_enter, function()
+    return api.nvim_get_mode().mode:sub(1, 1) ~= "t"
+  end)
+  try_enter()
 end
 
 function Prompt:_unregister()
@@ -643,6 +712,8 @@ function M.open(opts, done)
   assert(not vim.in_fast_event(), "prompt.open requires the main loop")
   local win_opts = validate(opts, done)
   local pane = opts.pane
+  local entry_mode = fn.mode(1)
+  local from_terminal = entry_mode:sub(1, 1) == "t" or (entry_mode == "nt" and fn.state("x") ~= "")
   local events = guard._modal_events({ "change", "submit", "cancel", "close" }, done)
   local self = setmetatable({
     phase = "opening",
@@ -740,7 +811,10 @@ function M.open(opts, done)
     local line = api.nvim_buf_get_lines(self.bufnr, last - 1, last, true)[1]
     api.nvim_win_set_cursor(self.winid, { last, #line })
     if api.nvim_get_current_win() == self.winid then
-      vim.cmd.startinsert({ bang = true })
+      from_terminal = from_terminal or fn.mode():sub(1, 1) == "t"
+      if not from_terminal then
+        vim.cmd.startinsert({ bang = true })
+      end
     end
   end)
   if not ok then
@@ -760,6 +834,8 @@ function M.open(opts, done)
   self.phase = "open"
   if self.cancel_requested or (self.owner_win and not visible(self.owner_win)) then
     self:_finish(nil)
+  elseif from_terminal and self:_has_input() then
+    self:_start_insert_after_terminal()
   end
   return self
 end

@@ -3,6 +3,7 @@ local case = vim.json.decode(vim.env.DEVON_PTY_CASE)
 local result = vim.env.DEVON_PTY_RESULT
 local devon
 local failed = false
+local cleanup_term_job
 
 local function report(name, value)
   assert(fn.writefile({ vim.json.encode({ name = name, value = value }) }, result, "a") == 0)
@@ -16,6 +17,10 @@ local function checked(work)
     local ok, err = xpcall(work, debug.traceback, ...)
     if not ok then
       failed = true
+      if cleanup_term_job then
+        pcall(fn.jobstop, cleanup_term_job)
+        cleanup_term_job = nil
+      end
       report("failure", err)
       vim.schedule(function()
         vim.cmd("qa!")
@@ -437,6 +442,141 @@ local function prompt_case()
   end
 end
 
+local function terminal_prompt_case()
+  local prompt = assert(devon.prompt, "devon.prompt is unavailable")
+  local debounce_ms = 60
+  vim.cmd("vsplit")
+  local term_win = api.nvim_get_current_win()
+  local term_buf = api.nvim_create_buf(false, true)
+  api.nvim_win_set_buf(term_win, term_buf)
+  local term_job = fn.jobstart({ "/bin/sh", "-c", "exec cat" }, { term = true })
+  assert(term_job > 0, "failed to start :terminal job")
+  cleanup_term_job = term_job
+  assert(
+    vim.wait(1000, function()
+      return vim.bo[term_buf].buftype == "terminal" and fn.jobwait({ term_job }, 0)[1] == -1
+    end),
+    "terminal buffer not ready"
+  )
+
+  local layout, pane, restore
+  if case.surface == "embedded" then
+    layout, pane, restore = embedded_pane()
+    api.nvim_set_current_win(term_win)
+  end
+  local tab = api.nvim_get_current_tabpage()
+  local initial_lines = api.nvim_buf_get_lines(term_buf, 0, -1, true)
+  local state = { done = 0, late_changes = 0 }
+
+  local function open_prompt()
+    expect("t", api.nvim_get_mode().mode, "trigger runs in terminal mode")
+    local opts = {
+      default = case.default,
+      esc_behavior = case.esc_behavior,
+      pane = pane,
+      debounce_ms = debounce_ms,
+      on_change = function()
+        if state.done > 0 or (state.handle and not state.handle:is_open()) then
+          state.late_changes = state.late_changes + 1
+        end
+      end,
+    }
+    state.handle = prompt(
+      opts,
+      checked(function(value)
+        state.done = state.done + 1
+        expect(1, state.done, "exactly one done callback")
+        expect(case.expected, value, "exact committed text or cancellation")
+        assert(not state.handle:is_open(), "done ran before the prompt closed")
+        expect(term_win, api.nvim_get_current_win(), "prompt restores terminal window")
+        expect(tab, api.nvim_get_current_tabpage(), "prompt restores terminal tab")
+        if restore then
+          restore()
+        end
+        vim.defer_fn(
+          checked(function()
+            expect(1, state.done, "exactly one done callback after settle")
+            expect(0, state.late_changes, "no on_change after settlement")
+            expect(term_win, api.nvim_get_current_win(), "focus remains on terminal window")
+            expect("nt", api.nvim_get_mode().mode, "closing prompt returns to terminal normal mode")
+            expect("nt", fn.mode(1), "fn.mode(1) stays nt after prompt closes")
+            expect(-1, fn.jobwait({ term_job }, 0)[1], "terminal job stays alive")
+            expect(
+              initial_lines,
+              api.nvim_buf_get_lines(term_buf, 0, -1, true),
+              "no input leaked into terminal buffer"
+            )
+            if layout then
+              layout:destroy()
+            end
+            cleanup_term_job = nil
+            fn.jobstop(term_job)
+            fn.jobwait({ term_job }, 2000)
+            if api.nvim_buf_is_valid(term_buf) then
+              api.nvim_buf_delete(term_buf, { force = true })
+            end
+            pass()
+          end),
+          debounce_ms + 50
+        )
+      end)
+    )
+    assert(state.handle:is_open(), "prompt did not open from terminal mode")
+    state.buf = api.nvim_get_current_buf()
+    expect("devon_prompt", vim.bo[state.buf].filetype, "focused prompt buffer")
+    if not case.burst then
+      at_safe_state(function()
+        return fn.mode() == "i" and api.nvim_get_current_buf() == state.buf
+      end, function()
+        if case.esc_behavior == "normal" then
+          at_safe_state(function()
+            return fn.mode() == "n" and api.nvim_get_current_buf() == state.buf
+          end, function()
+            vim.defer_fn(
+              checked(function()
+                expect("n", fn.mode(), "esc_behavior normal stays in Normal mode")
+                expect(0, state.done, "insert Escape does not settle normal-mode prompt")
+                assert(state.handle:is_open(), "insert Escape closed normal-mode prompt")
+                report("normal")
+              end),
+              30
+            )
+          end)
+        end
+        report("prompt-insert")
+      end)
+    end
+  end
+
+  vim.keymap.set(
+    "t",
+    "<F6>",
+    checked(function()
+      if case.trigger == "schedule" then
+        vim.schedule(checked(open_prompt))
+      else
+        open_prompt()
+      end
+    end),
+    { buffer = term_buf, silent = true }
+  )
+
+  local ready_sent = false
+  local function emit_ready()
+    if not ready_sent and api.nvim_get_mode().mode == "t" then
+      ready_sent = true
+      report("ready")
+    end
+  end
+  api.nvim_create_autocmd("ModeChanged", {
+    once = true,
+    callback = vim.schedule_wrap(checked(emit_ready)),
+  })
+  api.nvim_set_current_win(term_win)
+  vim.cmd.startinsert()
+  vim.schedule(checked(emit_ready))
+end
+
 api.nvim_create_autocmd("VimEnter", {
   once = true,
   callback = vim.schedule_wrap(checked(function()
@@ -463,6 +603,8 @@ api.nvim_create_autocmd("VimEnter", {
       resize_case()
     elseif case.action == "restore-rows" then
       restore_rows_case()
+    elseif case.action == "terminal-prompt" then
+      terminal_prompt_case()
     else
       prompt_case()
     end

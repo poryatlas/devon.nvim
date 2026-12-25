@@ -4621,6 +4621,198 @@ function cases.modal_option_validation()
   handle:close()
 end
 
+function cases.prompt_from_terminal_mode()
+  local scenarios = {
+    {
+      name = "float_sync_burst",
+      surface = "float",
+      trigger = "sync",
+      burst = true,
+      expected = "abhello",
+    },
+    { name = "float_timer", surface = "float", trigger = "timer", expected = "hello" },
+    { name = "float_schedule", surface = "float", trigger = "schedule", expected = "hello" },
+    {
+      name = "embedded_sync_burst",
+      surface = "embedded",
+      trigger = "sync",
+      burst = true,
+      expected = "abhello",
+    },
+    { name = "embedded_timer", surface = "embedded", trigger = "timer", expected = "hello" },
+    { name = "float_normal_esc", surface = "float", trigger = "sync", esc_behavior = "normal" },
+    {
+      name = "embedded_normal_esc",
+      surface = "embedded",
+      trigger = "sync",
+      esc_behavior = "normal",
+    },
+    { name = "float_imm_cancel", surface = "float", trigger = "sync", immediate = "cancel" },
+    { name = "embedded_imm_cancel", surface = "embedded", trigger = "sync", immediate = "cancel" },
+    {
+      name = "float_eventignore_all",
+      surface = "float",
+      trigger = "sync",
+      eventignore = "all",
+      expected = "hello",
+    },
+    {
+      name = "float_key_i_entry",
+      surface = "float",
+      trigger = "sync",
+      enter = "key_i",
+      burst = true,
+      expected = "abhello",
+    },
+  }
+  for _, spec in ipairs(scenarios) do
+    attached(function(ui)
+      ui.exec(
+        [[
+        local spec = ...
+        api, fn, d = vim.api, vim.fn, require("devon")
+        vim.cmd("vsplit")
+        term_win = api.nvim_get_current_win()
+        term_buf = api.nvim_create_buf(false, true)
+        api.nvim_win_set_buf(term_win, term_buf)
+        term_job = fn.jobstart({ "/bin/sh", "-c", "exec cat" }, { term = true })
+        assert(term_job > 0)
+        assert(vim.wait(1000, function()
+          return vim.bo[term_buf].buftype == "terminal" and fn.jobwait({ term_job }, 0)[1] == -1
+        end))
+        if spec.surface == "embedded" then
+          form = d.layout.new({ mode = "float", panes = { { name = "entry", title = "Entry" } } })
+          assert(form:open())
+          pane = form:pane("entry")
+          api.nvim_set_current_win(term_win)
+        end
+        init_lines = api.nvim_buf_get_lines(term_buf, 0, -1, true)
+        on_key_before = vim.on_key()
+        cmdline_events, insert_enters = 0, 0
+        api.nvim_create_autocmd({ "CmdlineEnter", "CmdlineLeave" }, {
+          callback = function()
+            cmdline_events = cmdline_events + 1
+          end,
+        })
+        api.nvim_create_autocmd("InsertEnter", {
+          callback = function()
+            insert_enters = insert_enters + 1
+          end,
+        })
+        function prepare_count()
+          local n = 0
+          vim.uv.walk(function(h)
+            if vim.uv.handle_get_type(h) == "prepare" then
+              n = n + 1
+            end
+          end)
+          return n
+        end
+        prep_before = prepare_count()
+        results = {}
+        function open_prompt()
+          if spec.eventignore then
+            vim.o.eventignore = spec.eventignore
+          end
+          local opts = {
+            title = "Terminal Prompt",
+            default = spec.burst and "ab" or nil,
+            esc_behavior = spec.esc_behavior,
+            pane = pane,
+          }
+          handle = d.prompt(opts, function(val)
+            vim.o.eventignore = ""
+            results[#results + 1] = val == nil and "NIL" or val
+          end)
+          pbuf = api.nvim_get_current_buf()
+          if spec.immediate == "cancel" then
+            handle:cancel()
+          end
+        end
+        vim.keymap.set("t", "<F6>", function()
+          if spec.trigger == "schedule" then
+            vim.schedule(open_prompt)
+          else
+            open_prompt()
+          end
+        end, { buffer = term_buf, silent = true })
+        api.nvim_set_current_win(term_win)
+        if spec.enter ~= "key_i" then
+          vim.cmd.startinsert()
+        end
+        ]],
+        spec
+      )
+      if spec.enter == "key_i" then
+        ui.input("i")
+      end
+      ui.eventually(
+        spec.name .. " terminal mode",
+        [[return { vim.api.nvim_get_mode().mode == "t" }]]
+      )
+      if spec.trigger == "timer" then
+        ui.exec([[vim.defer_fn(open_prompt, 10)]])
+      elseif spec.burst then
+        ui.input("<F6>hello<CR>")
+      else
+        ui.input("<F6>")
+      end
+      if spec.immediate == "cancel" then
+        ui.eventually(spec.name .. " immediate cancel", [[return { #results == 1 }]])
+      elseif spec.burst then
+        ui.eventually(spec.name .. " burst submit", [[return { #results == 1 }]])
+      elseif spec.esc_behavior == "normal" then
+        ui.eventually(spec.name .. " prompt insert", [[return { vim.fn.mode() == "i" }]])
+        ui.input("<Esc>")
+        ui.eventually(spec.name .. " prompt normal", [[return { vim.fn.mode() == "n" }]])
+        vim.wait(30)
+        expect(
+          { "n", true, 0 },
+          ui.exec([[return { vim.fn.mode(), handle:is_open(), #results }]]),
+          spec.name .. " stays in normal mode"
+        )
+        ui.input("q")
+        ui.eventually(spec.name .. " normal cancel", [[return { #results == 1 }]])
+      else
+        ui.eventually(spec.name .. " prompt insert", [[return { vim.fn.mode() == "i" }]])
+        ui.input("hello<CR>")
+        ui.eventually(spec.name .. " submit", [[return { #results == 1 }]])
+      end
+      ui.eventually(
+        spec.name .. " terminal nt mode",
+        [[return { vim.api.nvim_get_mode().mode == "nt" and vim.api.nvim_get_current_win() == term_win }]]
+      )
+      local expected_res = spec.expected or "NIL"
+      local expected_inserts = (spec.immediate == "cancel" or spec.eventignore == "all") and 0 or 1
+      expect(
+        { { expected_res }, true, "nt", true, true, true, 0, 0, expected_inserts },
+        ui.exec([[
+          local untouched = vim.deep_equal(init_lines, api.nvim_buf_get_lines(term_buf, 0, -1, true))
+          local alive = fn.jobwait({ term_job }, 0)[1] == -1
+          local out = {
+            results,
+            api.nvim_get_current_win() == term_win,
+            api.nvim_get_mode().mode,
+            untouched,
+            alive,
+            vim.on_key() == on_key_before,
+            prepare_count() - prep_before,
+            cmdline_events,
+            insert_enters,
+          }
+          if form then
+            form:destroy()
+          end
+          fn.jobstop(term_job)
+          fn.jobwait({ term_job }, 2000)
+          return out
+        ]]),
+        spec.name
+      )
+    end)
+  end
+end
+
 dofile(fn.fnamemodify(arg[0], ":p:h") .. "/helpers/review.lua").register(
   cases,
   keys,
