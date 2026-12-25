@@ -25,9 +25,6 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: false
     timeout-minutes: 15
-    env:
-      REPORT_DIR: ${{ runner.temp }}/compat-report
-      STRESS_PROFILE: ${{ inputs.stress_profile || 'stress' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,6 +54,8 @@ jobs:
 
       - name: Run offline Linux stress compatibility and benchmark suite
         env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
+          STRESS_PROFILE: ${{ inputs.stress_profile || 'stress' }}
           version: '0.13.0'
           expected_sha: 'c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0'
         shell: sh
@@ -141,6 +140,8 @@ jobs:
 
       - name: Append report to job summary
         if: always()
+        env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
         shell: sh
         run: |
           set -eu
@@ -164,8 +165,6 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: false
     timeout-minutes: 15
-    env:
-      REPORT_DIR: ${{ runner.temp }}/compat-report
     steps:
       - uses: actions/checkout@v4
         with:
@@ -194,6 +193,8 @@ jobs:
           tmux -V
 
       - name: Run offline Neovim nightly sentinel check
+        env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
         shell: sh
         run: |
           set -eu
@@ -266,6 +267,8 @@ jobs:
 
       - name: Append report to job summary
         if: always()
+        env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
         shell: sh
         run: |
           set -eu
@@ -289,8 +292,6 @@ jobs:
     runs-on: macos-latest
     continue-on-error: false
     timeout-minutes: 15
-    env:
-      REPORT_DIR: ${{ runner.temp }}/compat-report
     steps:
       - uses: actions/checkout@v4
         with:
@@ -310,6 +311,7 @@ jobs:
 
       - name: Run macOS native calibration suite (network isolation unavailable)
         env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
           version: '0.13.0'
           expected_sha: 'e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47'
         shell: sh
@@ -363,6 +365,8 @@ jobs:
 
       - name: Append report to job summary
         if: always()
+        env:
+          REPORT_DIR: ${{ runner.temp }}/compat-report
         shell: sh
         run: |
           set -eu
