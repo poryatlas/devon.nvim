@@ -92,7 +92,24 @@ do
   for _, name in ipairs(health_options) do
     expect_health(report, { "info " .. name .. " = " .. vim.inspect(vim.o[name]) })
   end
-  assert(not report:find("\nwarn ", 1, true) and not report:find("\nerror ", 1, true), report)
+  local version = vim.version()
+  local expected_warn
+  if version.prerelease then
+    local kind = version.prerelease:match("^dev") and "Development build" or "Pre-release build"
+    expected_warn = "warn " .. kind .. ", fixed sample: no"
+  elseif not (version.major == 0 and (version.minor == 12 or version.minor == 13)) then
+    expected_warn = "warn Outside target lines, fixed sample: no"
+  end
+  local warns, errors = {}, {}
+  for line in report:gmatch("[^\n]+") do
+    if vim.startswith(line, "warn ") then
+      warns[#warns + 1] = line
+    elseif vim.startswith(line, "error ") then
+      errors[#errors + 1] = line
+    end
+  end
+  assert(vim.deep_equal(warns, expected_warn and { expected_warn } or {}), report)
+  assert(#errors == 0, report)
 end
 
 do
