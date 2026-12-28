@@ -860,4 +860,5 @@ vim.cmd("mksession Session.vim")
 
 - **仓库与模块名：** `poryatlas/devon.nvim` · `require("devon")`
 - **命名寓意：** 取自宝可梦丰缘地区卡那兹市的精密仪器制造商 **Devon Corporation（得文公司 / 得文制造）**——宝可梦领航员、得文观测镜与得文零件的缔造者。5 字母小写 ASCII 简短干练，对外阅读像经典工程库，与 `poryatlas/azalea.nvim`（城都桧皮镇）形成统一的地区地标彩蛋。
-- **图标：** [assets/icon.png](../assets/icon.png) 描绘极简等距视角的得文公司总部，搭配祖母绿与海蓝色的分屏窗格、屋顶精密齿轮与观测镜圆顶，以及从屋顶探头的铁哑铃。
+- **图标** · 得文公司总部的窗格呼应 Devon 的界面窗格。屋顶上有一枚齿轮，后方露出铁哑铃的红眼。
+- **美术来源** · [assets/icon.png](../assets/icon.png) 由 Pory Atlas 的 [SVG 详稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/icons/detail/devon.svg)直接导出为 1024 × 1024 的 PNG，未改绘。两份 README 均以 72 × 72 px 显示，屋顶与红眼在深浅背景下仍清晰可辨。[旧图标](https://github.com/poryatlas/devon.nvim/blob/4cf867648d1e94c5e165c9962f5eead3babe3e5f/assets/icon.png)也使用此路径。[素材记录](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#素材记录)将其列为宝可梦同人作品，未单列复用许可。注明出处不代表已获原作权利人授权。

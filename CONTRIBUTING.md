@@ -4,11 +4,13 @@
 
 **English** · [简体中文](CONTRIBUTING.zh-CN.md) · [Back to README](README.md)
 
+For a quick offline check, run `sh tests/run.sh tests/test_entrypoint_theme.lua` from the repository root with a [supported Neovim](README.md#readme-platforms) on `PATH`. Expect `PASS tests/test_entrypoint_theme.lua`. See the [verification matrix](#contributing-verification) for the full checks.
+
 <a name="contributing-hooks"></a>
 
 ## Local Git Hooks
 
-Enable the hooks once per clone from the repository root.
+Enable the hooks once per clone from the repository root. Record the previous value of `git config --local --get core.hooksPath` first. To undo the change, restore that value or run `git config --local --unset core.hooksPath` if it was unset. Verify with the same lookup.
 
 ```sh
 git config --local core.hooksPath .githooks
@@ -134,7 +136,7 @@ Use the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) to separate lo
 
 [Historical results](specs/004-v02-preview-telemetry/research.md) apply only to their recorded revisions. Repeat the 004 matrix on the release commit. Preserve level-1 progress in most-recent-first order with independent snapshots and expiry by full key and generation. Native display requires explicit host opt-in and leaves business state under client control.
 
-Compare `git rev-parse 'v0.2.0^{commit}'` with the full commit SHA in the [release notes](https://github.com/poryatlas/devon.nvim/releases). For `v0.1.0`, compare `git rev-parse 'v0.1.0^{commit}'` with the [Base UI release results](docs/ROADMAP.md#v010-exit-criteria). Pin the verified commit in downstream lockfiles. Never move or delete a published tag. See [`:help devon`](doc/devon.txt) for the API.
+Compare `git rev-parse 'v0.2.1^{commit}'` with the full commit SHA in the [release notes](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1). For `v0.1.0`, compare `git rev-parse 'v0.1.0^{commit}'` with the [Base UI release results](docs/ROADMAP.md#v010-exit-criteria). Pin the verified commit in downstream lockfiles. Never move or delete a published tag. See [`:help devon`](doc/devon.txt) for the API.
 
 Update `README`, `docs/PRD`, `docs/DESIGN`, `docs/ROADMAP`, and `CONTRIBUTING` with their `.zh-CN.md` counterparts in the same change. Align section order, stable anchors, numbers, LuaCATS definitions, API contracts, and milestones. Check all relative links and fragments. Keep UTF-8, final newlines, and clean whitespace. Use generic examples and placeholder paths.
 
