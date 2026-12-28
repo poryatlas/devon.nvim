@@ -1,16 +1,8 @@
+<h1 align="center"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — 铁哑铃悬浮在得文公司总部上方"></h1>
+<p align="center">Devon.nvim 帮助 Neovim 插件作者用表格、树形列表和日志窗口展示命令输出。</p>
 <p align="center">
-  <img src="assets/banner.png" width="100%" alt="铁哑铃悬浮在卡那兹市得文公司总部上方">
+  <strong><a href="#readme-quick-start">快速开始</a></strong> · <a href="README.md">English</a> · 简体中文
 </p>
-<h1 align="center"><img src="assets/icon.png" width="72" height="72" align="middle" alt="圆章上的屋顶齿轮与铁哑铃的红眼">&nbsp;Devon.nvim</h1>
-<p align="center">
-  <strong>面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核。</strong>
-</p>
-<p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#readme-quick-start">快速开始</a><br>
-  <a href="docs/PRD.zh-CN.md">产品需求</a> · <a href="docs/DESIGN.zh-CN.md">架构与接口</a> · <a href="docs/ROADMAP.zh-CN.md">路线图</a> · <a href="CONTRIBUTING.zh-CN.md">贡献指南</a> · <a href="LICENSE">MIT 许可证</a>
-</p>
-
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。圆章上，铁哑铃从得文公司总部的屋顶后探出头来，露出标志性的红眼。[已发布的 `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1)（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
 
 <a name="readme-quick-start"></a>
 
@@ -31,9 +23,13 @@ LUA
 
 Neovim 输出 `Latency: 42ms` 后退出。新增的运行时路径仅对本次进程生效，现有配置保持不变。试用后可删除解压出的副本。
 
+[安装与回退](#readme-usage) · [项目文档](#readme-contributing) · [MIT 许可证](LICENSE)
+
 <a name="readme-design"></a>
 
 ## 项目设计
+
+[已发布的 `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1)（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
 
 1. **精简零依赖原生内核。** 基于 **Neovim >= 0.12.0** 洁净室构建，零第三方运行时依赖，不提供顶层 `plugin/` 目录，并将 `v1.0.0` 公共模块严格控制在 **<= 20 个**以内。`require("devon")`、`devon.has()`、`devon.require()`、纯格式化器 `text.compile`、`text.fit` 与 `kv.format` 以及状态读取接口均无副作用。21 个 `default = true` 的 `Devon*` 高亮组（上限 24）与唯一 `ColorScheme` augroup 仅在首次产生高亮的操作（或 `setup()`）时惰性初始化。
 2. **视觉质感、多分辨率适配与 SSH 隔离。** 在 `mouse = ""` 下完整可用且零空闲重绘。支持富样式标题（`DevonTitle`）、三种高亮自定义形态、`"ascii"` / `"unicode"` / 显式开启的 Nerd Font v3 `"nerd"` 图标预设（带运行期 `strdisplaywidth()` 与 `ambiwidth` 处理）、覆盖 `40×12` 至 `320×80` 终端的夹紧 `DevonSize` 尺寸、带迟滞的 `horizontal -> vertical -> single` 方向切换、L0–L5 chrome 降级与焦点提示以及真实文本增量补丁（`render`）。只读尊重 `vim.o.winborder`，绝不覆写 `vim.ui.input` / `vim.ui.select` / `vim.notify`，不绑定 `<leader>` 或遮蔽 `?`（展示窗格默认帮助键 `g?`，动作默认 `nowait = false`），拒绝动画、背景遮罩、`winblend`、滚动条浮窗与每帧重绘 Lua 回调。
@@ -178,5 +174,9 @@ local modal = devon.popup.new({
 ## 许可证
 
 代码采用 [MIT 许可证](LICENSE)。Copyright 2026 Pory Atlas。
+
+<img src="assets/icon.png" width="48" height="48" alt="圆章上的屋顶齿轮与铁哑铃的红眼">
+
+Devon.nvim 得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。圆章上，铁哑铃从得文公司总部的屋顶后探出头来，露出标志性的红眼。
 
 [横幅和图标](docs/DESIGN.zh-CN.md#naming)是 Pory Atlas 创作的宝可梦同人作品。代码许可不涵盖第三方角色或设计。

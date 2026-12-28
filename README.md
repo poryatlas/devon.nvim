@@ -1,16 +1,8 @@
+<h1 align="center"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — Beldum hovering above Devon Corporation Headquarters"></h1>
+<p align="center">Devon.nvim helps Neovim plugin authors show command output in tables, trees, and log windows.</p>
 <p align="center">
-  <img src="assets/banner.png" width="100%" alt="Beldum hovering above Devon Corporation Headquarters in Rustboro City">
+  <strong><a href="#readme-quick-start">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a>
 </p>
-<h1 align="center"><img src="assets/icon.png" width="72" height="72" align="middle" alt="Emblem with Beldum’s red eye above the rooftop gear">&nbsp;Devon.nvim</h1>
-<p align="center">
-  <strong>SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools.</strong>
-</p>
-<p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#readme-quick-start">Quick start</a><br>
-  <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
-</p>
-
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. In the circular emblem, Beldum peers over the roof of Devon Corporation Headquarters with its single red eye. [Release `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
 
 <a name="readme-quick-start"></a>
 
@@ -31,9 +23,13 @@ LUA
 
 Neovim prints `Latency: 42ms` and exits. The extra runtime path lasts only for this process. Your configuration stays unchanged. You can delete the extracted copy when finished.
 
+[Setup and rollback](#readme-usage) · [Documentation](#readme-contributing) · [MIT License](LICENSE)
+
 <a name="readme-design"></a>
 
 ## Project Design
+
+[Release `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
 
 1. **Small, zero-dependency native kernel.** Built clean-room on **Neovim >= 0.12.0** with zero third-party runtime dependencies, no top-level `plugin/` directory, and a hard **<= 20 public modules** cap at `v1.0.0`. `require("devon")`, `devon.has()`, `devon.require()`, the pure formatters `text.compile`, `text.fit` and `kv.format`, and the status getters have zero side effects. The 21 `default = true` `Devon*` highlight groups (cap 24) and a single `ColorScheme` augroup initialize lazily on the first highlight-applying operation (or `setup()`).
 2. **Visual craft, multi-resolution fit, and SSH isolation.** Works completely with `mouse = ""` and zero idle redraws. Supports styled titles (`DevonTitle`), three highlight customization forms, `"ascii"` / `"unicode"` / opt-in Nerd Font v3 `"nerd"` icon presets (with runtime `strdisplaywidth()` + `ambiwidth` handling), clamped `DevonSize` sizing across `40×12` to `320×80` terminals, fit-driven `horizontal -> vertical -> single` orientation with hysteresis, L0–L5 chrome degradation + focus cues, and real-text incremental patching (`render`). Respects `vim.o.winborder` read-only, never overrides `vim.ui.input` / `vim.ui.select` / `vim.notify`, never binds `<leader>` or shadows `?` (default display-pane help key `g?`, actions default `nowait = false`), and rejects animations, backdrop windows, `winblend`, scrollbar floats, and per-redraw Lua callbacks.
@@ -178,5 +174,9 @@ See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 ## License
 
 The code is licensed under the [MIT License](LICENSE). Copyright 2026 Pory Atlas.
+
+<img src="assets/icon.png" width="48" height="48" alt="Emblem with Beldum’s red eye above the rooftop gear">
+
+Devon.nvim takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. In the circular emblem, Beldum peers over the roof of Devon Corporation Headquarters with its single red eye.
 
 The [banner and icon](docs/DESIGN.md#naming) are Pokémon fan art by Pory Atlas. The code license grants no rights to third-party characters or designs.
