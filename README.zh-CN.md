@@ -1,7 +1,7 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Devon.nvim 圆章上的得文公司总部与铁哑铃的红眼">
+  <img src="assets/banner.png" width="100%" alt="铁哑铃悬浮在卡那兹市得文公司总部上方">
 </p>
-<h1 align="center">Devon.nvim</h1>
+<h1 align="center"><img src="assets/icon.png" width="72" height="72" align="middle" alt="圆章上的屋顶齿轮与铁哑铃的红眼">&nbsp;Devon.nvim</h1>
 <p align="center">
   <strong>面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核。</strong>
 </p>
@@ -179,4 +179,4 @@ local modal = devon.popup.new({
 
 代码采用 [MIT 许可证](LICENSE)。Copyright 2026 Pory Atlas。
 
-[项目图标](docs/DESIGN.zh-CN.md#naming)是 Pory Atlas 创作的宝可梦同人作品。代码许可不涵盖第三方角色或设计。
+[横幅和图标](docs/DESIGN.zh-CN.md#naming)是 Pory Atlas 创作的宝可梦同人作品。代码许可不涵盖第三方角色或设计。

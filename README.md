@@ -1,7 +1,7 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Devon.nvim emblem showing Beldum’s red eye above Devon Corporation Headquarters">
+  <img src="assets/banner.png" width="100%" alt="Beldum hovering above Devon Corporation Headquarters in Rustboro City">
 </p>
-<h1 align="center">Devon.nvim</h1>
+<h1 align="center"><img src="assets/icon.png" width="72" height="72" align="middle" alt="Emblem with Beldum’s red eye above the rooftop gear">&nbsp;Devon.nvim</h1>
 <p align="center">
   <strong>SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools.</strong>
 </p>
@@ -179,4 +179,4 @@ See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 
 The code is licensed under the [MIT License](LICENSE). Copyright 2026 Pory Atlas.
 
-The [project icon](docs/DESIGN.md#naming) is Pokémon fan art by Pory Atlas. The code license grants no rights to third-party characters or designs.
+The [banner and icon](docs/DESIGN.md#naming) are Pokémon fan art by Pory Atlas. The code license grants no rights to third-party characters or designs.
