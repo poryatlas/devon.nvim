@@ -8,7 +8,7 @@
 
 ## 1. 产品范围与当前状态
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation），[图标描绘了得文公司总部与探头的铁哑铃](../assets/icon.png)。项目采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 `v0.2.0` 新增第 2 级 API，19 个核心模块中包括 `preview.lua`。仅提供类型的 `types.lua` 和实验性 `testing.lua` 单列。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）。[项目图标](../assets/icon.png)中，得文公司总部的屋顶上方露出铁哑铃的红眼。代码采用 [MIT 许可证](../LICENSE)，Copyright 2026 Pory Atlas。[PR #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过原三版托管检查并合入，在已验证的 `v0.0.x` 底座（`api_level = 0`）上实现了 `v0.1.0` Base UI（`api_level = 1`）。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 `v0.2.0` 新增第 2 级 API，19 个核心模块中包括 `preview.lua`。仅提供类型的 `types.lua` 和实验性 `testing.lua` 单列。
 
 Devon.nvim 是**面向外部工具 Neovim 前端的、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**（首批具名消费方为编辑器宿主 `poryatlas/azalea.nvim` 与 `poryatlas/Hoopa` 的独立控制前端 `hoopa-ring.nvim`）：
 

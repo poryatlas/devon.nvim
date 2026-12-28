@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="得文公司总部">
+  <img src="assets/icon.png" width="72" height="72" alt="Devon.nvim 圆章上的得文公司总部与铁哑铃的红眼">
 </p>
 <h1 align="center">Devon.nvim</h1>
 <p align="center">
@@ -10,7 +10,7 @@
   <a href="docs/PRD.zh-CN.md">产品需求</a> · <a href="docs/DESIGN.zh-CN.md">架构与接口</a> · <a href="docs/ROADMAP.zh-CN.md">路线图</a> · <a href="CONTRIBUTING.zh-CN.md">贡献指南</a> · <a href="LICENSE">MIT 许可证</a>
 </p>
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。图标描绘了得文公司总部与探头的铁哑铃。`v0.2.0`（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。圆章上，铁哑铃从得文公司总部的屋顶后探出头来，露出标志性的红眼。`v0.2.0`（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
 
 <a name="readme-design"></a>
 
@@ -161,4 +161,6 @@ git config --local core.hooksPath .githooks
 
 ## 许可证
 
-[MIT 许可证](LICENSE)。Copyright 2026 Pory Atlas。
+代码采用 [MIT 许可证](LICENSE)。Copyright 2026 Pory Atlas。
+
+[项目图标](docs/DESIGN.zh-CN.md#naming)是 Pory Atlas 创作的宝可梦同人作品。代码许可不涵盖第三方角色或设计。

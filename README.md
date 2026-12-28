@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.png" width="72" height="72" alt="Devon Corporation Headquarters">
+  <img src="assets/icon.png" width="72" height="72" alt="Devon.nvim emblem showing Beldum’s red eye above Devon Corporation Headquarters">
 </p>
 <h1 align="center">Devon.nvim</h1>
 <p align="center">
@@ -10,7 +10,7 @@
   <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
 </p>
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. The icon depicts Devon Corporation Headquarters with a peeking Beldum. `v0.2.0` (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. In the circular emblem, Beldum peers over the roof of Devon Corporation Headquarters with its single red eye. `v0.2.0` (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
 
 <a name="readme-design"></a>
 
@@ -161,4 +161,6 @@ git config --local core.hooksPath .githooks
 
 ## License
 
-[MIT License](LICENSE). Copyright 2026 Pory Atlas.
+The code is licensed under the [MIT License](LICENSE). Copyright 2026 Pory Atlas.
+
+The [project icon](docs/DESIGN.md#naming) is Pokémon fan art by Pory Atlas. The code license grants no rights to third-party characters or designs.
