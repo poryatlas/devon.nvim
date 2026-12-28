@@ -4,7 +4,7 @@
 
 # Devon.nvim 路线图
 
-Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 `v0.2.0` 将 API 扩展至第 2 级。
+Devon.nvim 是**面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核**。Base UI（`api_level = 1`）基于已验证的 `v0.0.x` 底座（`api_level = 0`）。[合并请求 #2](https://github.com/poryatlas/devon.nvim/pull/2) 已通过变基合入 `main`。[`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) 发布后，[PR #8](https://github.com/poryatlas/devon.nvim/pull/8) 合入的 [`v0.2.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.0) 将 API 扩展至第 2 级。[`v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) 修复了从终端模式打开提示框时丢失输入的问题，保留第 2 级 API。
 
 本路线图遵循三条治理规则：
 

@@ -4,11 +4,13 @@
 
 [English](CONTRIBUTING.md) · **简体中文** · [返回 README](README.zh-CN.md)
 
+将[受支持的 Neovim](README.zh-CN.md#readme-platforms) 加入 `PATH`，在仓库根目录运行 `sh tests/run.sh tests/test_entrypoint_theme.lua` 做快速离线检查。预期输出为 `PASS tests/test_entrypoint_theme.lua`。完整检查见[验证矩阵](#contributing-verification)。
+
 <a name="contributing-hooks"></a>
 
 ## 本地 Git 钩子
 
-在仓库根目录启用钩子。每个克隆只需配置一次。
+在仓库根目录启用钩子，每个克隆只需配置一次。先用 `git config --local --get core.hooksPath` 记录原值。如需撤销，请恢复原值。若原先未设置，请运行 `git config --local --unset core.hooksPath`。再用同一查询命令确认。
 
 ```sh
 git config --local core.hooksPath .githooks
@@ -134,7 +136,7 @@ fix(prompt): dispatch on_change outside textlock
 
 [历史结果](specs/004-v02-preview-telemetry/research.md)仅适用于记录中的修订。发布提交须重跑 004 验收矩阵。保留第 1 级进度的最近更新优先顺序、独立快照及按完整业务键和代次过期。仅宿主显式启用后才显示原生进度，业务状态仍由客户端掌握。
 
-核对 `git rev-parse 'v0.2.0^{commit}'` 与[发布说明](https://github.com/poryatlas/devon.nvim/releases)中的完整提交 SHA。对于 `v0.1.0`，请比对 `git rev-parse 'v0.1.0^{commit}'` 与 [Base UI 发布验收](docs/ROADMAP.zh-CN.md#v010-exit-criteria)。下游锁文件使用核验过的提交。已发布的标签永不移动或删除。接口见 [`:help devon`](doc/devon.txt)。
+核对 `git rev-parse 'v0.2.1^{commit}'` 与[发布说明](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1)中的完整提交 SHA。对于 `v0.1.0`，请比对 `git rev-parse 'v0.1.0^{commit}'` 与 [Base UI 发布验收](docs/ROADMAP.zh-CN.md#v010-exit-criteria)。下游锁文件使用核验过的提交。已发布的标签永不移动或删除。接口见 [`:help devon`](doc/devon.txt)。
 
 在同一变更中同步更新 `README`、`docs/PRD`、`docs/DESIGN`、`docs/ROADMAP`、`CONTRIBUTING` 及其 `.zh-CN.md` 对应文档。保持章节顺序、稳定锚点、数字、LuaCATS 定义、API 契约和里程碑一致。检查全部相对链接和片段。使用 UTF-8，保留末尾换行，避免多余空白。使用通用示例和占位路径。
 

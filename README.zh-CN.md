@@ -6,11 +6,30 @@
   <strong>面向外部工具 Neovim 前端、SSH 安全、零依赖、带版本契约的原生 Lua UI 内核。</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong><br>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#readme-quick-start">快速开始</a><br>
   <a href="docs/PRD.zh-CN.md">产品需求</a> · <a href="docs/DESIGN.zh-CN.md">架构与接口</a> · <a href="docs/ROADMAP.zh-CN.md">路线图</a> · <a href="CONTRIBUTING.zh-CN.md">贡献指南</a> · <a href="LICENSE">MIT 许可证</a>
 </p>
 
-`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。圆章上，铁哑铃从得文公司总部的屋顶后探出头来，露出标志性的红眼。`v0.2.0`（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
+`poryatlas/devon.nvim`（`require("devon")`）得名于宝可梦丰缘地区卡那兹市的得文公司（Devon Corporation）——宝可梦领航员、得文观测镜与得文零件的精密制造商。圆章上，铁哑铃从得文公司总部的屋顶后探出头来，露出标志性的红眼。[已发布的 `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1)（`api_level = 2`）兼容 [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI 客户端（`api_level = 1`）。
+
+<a name="readme-quick-start"></a>
+
+## 快速开始
+
+用 [Neovim 0.12.x 或 0.13.x](#readme-platforms)（最低 0.12.0）和 POSIX shell 格式化一条延迟数据，无需安装插件或登录。
+
+将 [v0.2.1 源码包](https://github.com/poryatlas/devon.nvim/archive/refs/tags/v0.2.1.zip)解压到新目录。进入包含 `lua/devon/` 的目录，即可离线运行以下示例。
+
+```sh
+nvim --headless -u NONE -i NONE --noplugin -l - <<'LUA'
+vim.opt.runtimepath:prepend(vim.fn.getcwd())
+local ui = require("devon")
+local doc = ui.kv.format({ { label = "Latency", value = "42ms" } })
+print(doc.lines[1].text)
+LUA
+```
+
+Neovim 输出 `Latency: 42ms` 后退出。新增的运行时路径仅对本次进程生效，现有配置保持不变。试用后可删除解压出的副本。
 
 <a name="readme-design"></a>
 
@@ -24,7 +43,9 @@
 
 ## 宿主与独立客户端集成
 
-`v0.2.0` 发布后，在 Devon 仓库获取标签并运行 `git rev-parse 'v0.2.0^{commit}'`。将完整提交 SHA 与[发布说明](https://github.com/poryatlas/devon.nvim/releases)核对，再把 `main` 分支和该 SHA 写入 `lazy-lock.json`。
+如需长期使用，请先备份插件配置和锁文件，再将 `poryatlas/devon.nvim` 添加为依赖。`main` 分支跟踪开发进度。要在 `lazy-lock.json` 中锁定 [`v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1)，请使用 `main` 分支和提交 `4cf867648d1e94c5e165c9962f5eead3babe3e5f`。可在已获取标签的仓库中运行 `git rev-parse 'v0.2.1^{commit}'` 核对。
+
+如需回退，请恢复原有配置和锁文件，再根据锁文件还原插件。重启 Neovim，确认已恢复到原提交，或确认运行时路径中已移除本次新增的副本。
 
 如需锁定 `v0.1.0`，请在 `lazy-lock.json` 中使用 `main` 分支上 `v0.1.0` 标签指向的提交 [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21)。可在已获取标签的 Devon 仓库中运行 `git rev-parse 'v0.1.0^{commit}'` 核对。
 
@@ -150,12 +171,7 @@ local modal = devon.popup.new({
 - [路线图](docs/ROADMAP.zh-CN.md) · [English](docs/ROADMAP.md)
 - [贡献指南](CONTRIBUTING.zh-CN.md) · [English](CONTRIBUTING.md)
 - [安全策略](SECURITY.md) · [仓库协作规范](AGENTS.md)
-
-在仓库根目录启用 Git 钩子。
-
-```sh
-git config --local core.hooksPath .githooks
-```
+- [设置或恢复 Git 钩子](CONTRIBUTING.zh-CN.md#contributing-hooks) · [合并请求模板](.github/PULL_REQUEST_TEMPLATE.md)
 
 <a name="readme-license"></a>
 

@@ -4,7 +4,7 @@
 
 # Devon.nvim Roadmap
 
-Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. Base UI (`api_level = 1`) builds on the qualified `v0.0.x` substrate (`api_level = 0`). [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) merged into `main` by rebase. After the [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) release, [PR #8](https://github.com/poryatlas/devon.nvim/pull/8) introduced `v0.2.0`, which extends this API to level 2.
+Devon.nvim is **the SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools**. Base UI (`api_level = 1`) builds on the qualified `v0.0.x` substrate (`api_level = 0`). [PR #2](https://github.com/poryatlas/devon.nvim/pull/2) merged into `main` by rebase. After the [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) release, [PR #8](https://github.com/poryatlas/devon.nvim/pull/8) introduced [`v0.2.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.0), which extends this API to level 2. [`v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) fixes lost input when opening a prompt from Terminal mode and keeps API level 2.
 
 This roadmap follows three governance rules:
 

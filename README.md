@@ -6,11 +6,30 @@
   <strong>SSH-safe, zero-dependency, versioned native Lua UI kernel for Neovim frontends to external tools.</strong>
 </p>
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a><br>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#readme-quick-start">Quick start</a><br>
   <a href="docs/PRD.md">Product requirements</a> · <a href="docs/DESIGN.md">Architecture &amp; API</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">MIT License</a>
 </p>
 
-`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. In the circular emblem, Beldum peers over the roof of Devon Corporation Headquarters with its single red eye. `v0.2.0` (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
+`poryatlas/devon.nvim` (`require("devon")`) takes its name from Devon Corporation in Rustboro City, Hoenn—the precision instrument maker behind the PokéNav, Devon Scope, and Devon Parts. In the circular emblem, Beldum peers over the roof of Devon Corporation Headquarters with its single red eye. [Release `v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) (`api_level = 2`) supports existing [`v0.1.0`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.1.0) Base UI clients (`api_level = 1`).
+
+<a name="readme-quick-start"></a>
+
+## Quick start
+
+Try formatting a latency reading with [Neovim 0.12.x or 0.13.x](#readme-platforms) (minimum 0.12.0) and a POSIX shell. No plugin installation or sign-in is required.
+
+Extract the [v0.2.1 source archive](https://github.com/poryatlas/devon.nvim/archive/refs/tags/v0.2.1.zip) into a new directory. Run this offline from the folder containing `lua/devon/`.
+
+```sh
+nvim --headless -u NONE -i NONE --noplugin -l - <<'LUA'
+vim.opt.runtimepath:prepend(vim.fn.getcwd())
+local ui = require("devon")
+local doc = ui.kv.format({ { label = "Latency", value = "42ms" } })
+print(doc.lines[1].text)
+LUA
+```
+
+Neovim prints `Latency: 42ms` and exits. The extra runtime path lasts only for this process. Your configuration stays unchanged. You can delete the extracted copy when finished.
 
 <a name="readme-design"></a>
 
@@ -24,7 +43,9 @@
 
 ## Host and Standalone Integration
 
-Once `v0.2.0` is published, fetch the tag and run `git rev-parse 'v0.2.0^{commit}'` in the Devon checkout. Match the full commit SHA against the [release notes](https://github.com/poryatlas/devon.nvim/releases) and pin it on branch `main` in `lazy-lock.json`.
+For persistent use, back up your plugin configuration and lockfile before adding `poryatlas/devon.nvim` as a dependency. The `main` branch tracks development. To pin [`v0.2.1`](https://github.com/poryatlas/devon.nvim/releases/tag/v0.2.1) in `lazy-lock.json`, use branch `main` and commit `4cf867648d1e94c5e165c9962f5eead3babe3e5f`. Verify it with `git rev-parse 'v0.2.1^{commit}'` in a checkout with the tag.
+
+To roll back, restore the previous configuration and lockfile, then restore plugins from that lockfile. Restart Neovim and check that the previous commit is active or that a newly added copy is no longer on the runtime path.
 
 To pin `v0.1.0` in `lazy-lock.json`, use branch `main` and commit [`edddb3b8d8ca78729a8a92ef063f3004d76e8c21`](https://github.com/poryatlas/devon.nvim/commit/edddb3b8d8ca78729a8a92ef063f3004d76e8c21). Verify the commit with `git rev-parse 'v0.1.0^{commit}'` in a Devon checkout that has the tag.
 
@@ -150,12 +171,7 @@ See the [full architecture and LuaCATS API contract](docs/DESIGN.md).
 - [Roadmap](docs/ROADMAP.md) · [简体中文](docs/ROADMAP.zh-CN.md)
 - [Contributing](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md)
 - [Security policy](SECURITY.md) · [Repository guidelines](AGENTS.md)
-
-Enable the Git hooks from the repository root.
-
-```sh
-git config --local core.hooksPath .githooks
-```
+- [Set up or restore Git hooks](CONTRIBUTING.md#contributing-hooks) · [Pull request template](.github/PULL_REQUEST_TEMPLATE.md)
 
 <a name="readme-license"></a>
 

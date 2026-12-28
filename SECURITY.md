@@ -1,15 +1,24 @@
 # Security Policy
 
+## Version Information
+
+For the [current release](https://github.com/poryatlas/devon.nvim/releases/latest)
+or a development build from `main`, include the tag or exact commit and the
+[Neovim version](README.md#readme-platforms) in your private report. If you
+observed the issue on an older release, identify that release and mention
+whether you could reproduce it on the current one.
+
 ## Reporting a Vulnerability
 
-Use the repository host's private vulnerability reporting for
-`poryatlas/devon.nvim`. Open the repository's **Security** or
-**Security and quality** tab and select **Report a vulnerability**. Share
-vulnerability details in the private report.
+Open the repository's **Security** or **Security and quality** tab. If
+**Report a vulnerability** is available, use it to send a private report.
+Otherwise, ask the maintainers only how to contact them privately. Wait for
+confirmation of a private channel before sharing any details. Keep all
+report details out of public issues, pull requests and discussions.
 
 Include enough information for maintainers to reproduce and assess the report.
 
-- The affected `devon.nvim` version or commit, Neovim version, and platform.
+- The affected platform.
 - Clear reproduction steps, prerequisites, and minimal sanitized inputs.
 - The expected behavior, observed behavior, and potential impact.
 - The affected trust boundary, such as ANSI or control-character sanitization in
