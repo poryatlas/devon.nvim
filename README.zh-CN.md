@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — 铁哑铃悬浮在得文公司总部上方"></h1>
+<h1 align="center" id="devonnvim"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — 铁哑铃悬浮在得文公司总部上方"></h1>
 <p align="center">Devon.nvim 帮助 Neovim 插件作者用表格、树形列表和日志窗口展示命令输出。</p>
 <p align="center">
   <strong><a href="#readme-quick-start">快速开始</a></strong> · <a href="README.md">English</a> · 简体中文

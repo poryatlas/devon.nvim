@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — Beldum hovering above Devon Corporation Headquarters"></h1>
+<h1 align="center" id="devonnvim"><img src="assets/banner.webp" width="100%" alt="Devon.nvim — Beldum hovering above Devon Corporation Headquarters"></h1>
 <p align="center">Devon.nvim helps Neovim plugin authors show command output in tables, trees, and log windows.</p>
 <p align="center">
   <strong><a href="#readme-quick-start">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a>
